@@ -1,9 +1,10 @@
 # The tests
 
-`check.sh` in the root runs all of this but for `rustc/reproduce.sh`, which needs Docker. Each file begins with what it does and how to call it.
+`check.sh` in the root runs all of this but for `rustc/reproduce.sh`, which needs Docker, and `quick.sh`, whose parts it runs by itself. Each file begins with what it does and how to call it.
 
 | What | Where |
 |---|---|
+| What needs only Python and Rust, without proofs. GitHub runs it on every push | `quick.sh` |
 | The models: clean cache, both proof kernels, statements, broken copies | `model.sh` |
 | The reference ledger of the kernel, written from the rules and not from the code, and attacks on it | `cross_margin_reference.py`, `test_cross_margin_attacks.py` |
 | Cases for the Rust crate, and broken copies of it | `crate_steps.py`, `crate_mutations.py` |

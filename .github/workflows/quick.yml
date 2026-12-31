@@ -1,0 +1,21 @@
+# Only what an ordinary machine can check in minutes. It runs no proofs: see check.sh.
+name: Quick checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quick:
+    name: Reference ledger and Rust crate, no proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: tests/quick.sh

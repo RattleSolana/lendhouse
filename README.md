@@ -47,7 +47,7 @@ tools/setup.sh antt rattle bazel solana
 ./check.sh
 ```
 
-The first builds Rattle's compiler from its sources, by its own bootstrap, which proves itself on the way. That took about 10 hours here on 4 cores and 16 GB, once. Rattle's own instructions ask for 12 cores and 32 GB. The second proves and tests everything, down to a local validator, in about two hours. Together they need about 35 GB of disk, and GitHub, crates.io and PyPI. [The status page](docs/integration-status.md) has the last full run. **To only use the Rust crate you need none of this:** `cargo test --manifest-path rust/Cargo.toml` takes a minute.
+The first builds Rattle's compiler from its sources, by its own bootstrap, which proves itself on the way. That took about 10 hours here on 4 cores and 16 GB, once. Rattle's own instructions ask for 12 cores and 32 GB. The second proves and tests everything, down to a local validator, in about two hours. Together they need about 35 GB of disk, and GitHub, crates.io and PyPI. [The status page](docs/integration-status.md) has the last full run. **To only use the Rust crate you need none of this:** `cargo test --manifest-path rust/Cargo.toml` takes a minute. `tests/quick.sh` runs every check that needs only Python and Rust, and GitHub runs it on each push. It covers no proofs.
 
 ## License
 
