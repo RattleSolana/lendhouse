@@ -1,0 +1,8 @@
+//! The lending kernel: how pools, collateral and debts change, and when they may. It allocates nothing, and knows
+//! nothing of the program around it. docs/kernel.md has the rules.
+
+#![total]
+#![targets("x86_64-linux")]
+
+pub mod codes;
+pub mod ledger;

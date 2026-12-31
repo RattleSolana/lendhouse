@@ -1,0 +1,150 @@
+-- What the owner does: settings, prices and members
+from RattleGenerated.Prelude use ThisTarget
+mod Owning ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kernel.specs as kernel
+use Rattle.minimal.specs as specs
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.kernel.specs.Facts use ok_same
+from Rattle.kernel.types use ledger-Listing, ledger-Pool
+from Rattle.minimal.crate.needs use program-join-returns-goal, program-price-returns-goal, program-reset-returns-goal
+from Rattle.minimal.crate.proofs.Program use plain, plain_listing
+from Rattle.minimal.types use program-Flow
+from lendhouse.Health use ValidListing, ValidPool
+from lendhouse.Resets use reset-listing, reset-pool
+from lendhouse.Settings use settings
+from lendhouse.Spec use Listing, Pool, Quote, accruePool, debtShares, update
+from minimal.Book use Head, Seat, head-in, listing-at, pool-at, quote-in, seat-in
+from minimal.Turns use Money, Turn, asked-listing, asked-pool, joins, new-seat, prices, resets
+from minimal.Writing use Rewrites, counted_is, then_write, with-count, with-settings, with-total
+from solana.Bytes use piece
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The owner asks, and no tokens move.
+by_owner : {now : ℕ} {ix old new : List ℕ} {who : List ℕ} {after : Head} {seats : ℕ → Seat} {q : Quote} {b : ledger-Pool}
+    → (head-in old).owner ≡ who
+    → specs.pool q b ≡ (head-in old).pool
+    → specs.Sound b
+    → Turn now ix (head-in old) (seat-in old) (head-in old).owner after seats Money.stays
+    → Rewrites new after seats
+    → specs.Did now ix who old new program-Flow.Stays
+by_owner {now} {ix} {old} {after = after} {seats} owner pool sound turn wrote = record {
+  after = after;
+  seats = seats;
+  turn = subst (λ w. Turn now ix (head-in old) (seat-in old) w after seats Money.stays) owner turn;
+  wrote = wrote;
+  sound = subst (λ (h : Pool). 0 < h.index) pool (omega sound.index.0);
+}
+
+pub program-price-returns {𝓁} : program-price-returns-goal {𝓁}
+unfolding head-in
+program-price-returns known flow is =
+    let owner = known.holds_key.ensures.value.0 (known.check.ensures.ok known.in_ok-check.is) in
+    let (_, pool, S) = known.read_book.ensures.value _ known.in_ok-read_book.is in
+    let good = known.check-2.ensures.ok known.in_ok-check-2.is in
+    elim known.after-if-sensible.branch [
+      | inl way ↦
+        let (a, b, c) = known.sensible.ensures.value.0 way.if-sensible.is in
+        let (d, e, f) = way.sensible-then-sensible.ensures.value.0 way.if-sensible-then-sensible.is in
+        subst (specs.Did known.args.now known.args.data.now known.args.who.now known.args.raw.old known.args.raw.new) (ok_same is)
+          (by_owner owner pool S
+            (prices known.requires.2
+              (rw (sym known.read_u64.ensures.value, sym known.read_u64-2.ensures.value) (record { some-price = a; ordered = b; bounded = c }))
+              (rw (sym known.read_u64-3.ensures.value, sym known.read_u64-4.ensures.value) (record { some-price = d; ordered = e; bounded = f })))
+            (rw (sym known.read_u64.ensures.value, sym known.read_u64-2.ensures.value, sym known.read_u64-3.ensures.value, sym known.read_u64-4.ensures.value, known.end-raw) known.write_quotes.ensures.value))
+      | inr way ↦ absurd (grind_qf (good, way.value-is))
+    ]
+
+pub program-join-returns {𝓁} : program-join-returns-goal {𝓁}
+unfolding head-in
+program-join-returns known flow is =
+    let owner = known.holds_key.ensures.value.0 (known.check.ensures.ok known.in_ok-check.is) in
+    let (_, pool, S) = known.read_book.ensures.value _ known.in_ok-read_book.is in
+    let room = known.check-2.ensures.ok known.in_ok-check-2.is in
+    let count : known.read_u64-count.result ≡ (head-in known.args.raw.old).count = known.read_u64-count.ensures.value in
+    let h = head-in known.args.raw.old in
+    let seats = seat-in known.args.raw.old in
+    let two : Rewrites known.args.raw.new (record h { count = known.read_u64-count.result + 1 }) (update seats known.read_u64-count.result (new-seat known.read_key.result)) =
+      rw known.end-raw
+        (then_write (λ h. record h { count = known.read_u64-count.result + 1 }) known.write_new_seat.ensures.value known.write_count.ensures.value refl) in
+    subst (specs.Did known.args.now known.args.data.now known.args.who.now known.args.raw.old known.args.raw.new) (ok_same is)
+      (by_owner owner pool S (joins known.requires.2 (subst (λ n. n < 16) count (grind_qf room)))
+        (subst (λ n. Rewrites known.args.raw.new (record h { count = n + 1 }) (update seats n (new-seat (piece 1 32 known.args.data.now)))) count
+          (subst (λ k. Rewrites known.args.raw.new (record h { count = known.read_u64-count.result + 1 }) (update seats known.read_u64-count.result (new-seat k)))
+            known.read_key.ensures.value two)))
+
+listing_reset : (q : Quote) (ix : List ℕ) (l r new : ledger-Listing) (h : Listing)
+    → specs.listing q l ≡ h
+    → ((q : Quote) → specs.listing q r ≡ listing-at 1 ix q 0)
+    → new ≡ record l { weights = r.weights; limits = r.limits; cap = r.cap }
+    → (specs.listing q new ≡ reset-listing h (asked-listing ix))
+      × (with-total new.total (listing-at 1 ix h.quote h.total) ≡ reset-listing h (asked-listing ix))
+listing_reset q ix l r new h l-is r-is is =
+    let stored : specs.listing q new ≡ reset-listing h (asked-listing ix) =
+      ap (specs.listing q) is ∙ (λ i. reset-listing (l-is i) (r-is q i)) in
+    (stored, subst (λ (h : Listing). with-total new.total (listing-at 1 ix h.quote h.total) ≡ reset-listing h (asked-listing ix)) l-is
+      (ap (λ (n : ledger-Listing). with-total n.total (listing-at 1 ix q l.total)) is))
+
+pool_reset : (now : ℕ) (q : Quote) (ix : List ℕ) (b r new : ledger-Pool) (h : Pool)
+    → specs.pool q b ≡ h
+    → ((q : Quote) → specs.pool q r ≡ pool-at 1 ix q (specs.nothing_yet now))
+    → kernel.pool (specs.outside q) new
+      ≡ reset-pool (accruePool now (kernel.pool (specs.outside q) b)) (kernel.pool (specs.outside q) (record b { terms = r.terms; limits = r.limits }))
+    → specs.pool q new ≡ reset-pool (accruePool now h) (asked-pool now ix)
+pool_reset now q ix b r new h b-is r-is is =
+    sym (plain q new) ∙ is ∙ (λ i. reset-pool (accruePool now ((plain q b ∙ b-is) i)) (r-is q i))
+
+-- The settings alone decide whether a pool is valid.
+before : {now : ℕ} (h new : Pool) → ValidPool (reset-pool (accruePool now h) new) → ValidPool (reset-pool h new)
+before h new V = record {
+  weight = V.weight;
+  price = V.price;
+  age = V.age;
+  expiry = V.expiry;
+  kink = V.kink;
+  rate = V.rate;
+  cap = V.cap;
+  loss = V.loss;
+  least = V.least;
+  cut = V.cut;
+  flow = V.flow;
+}
+
+pub program-reset-returns {𝓁} : program-reset-returns-goal {𝓁}
+unfolding head-in
+program-reset-returns known flow is =
+    let now = known.args.now in
+    let ix = known.args.data.now in
+    let old = known.args.raw.old in
+    let new = known.args.raw.new in
+    let h = head-in old in
+    let owner = known.holds_key.ensures.value.0 (known.check.ensures.ok known.in_ok-check.is) in
+    let (read-l, read-b, S) = known.read_book-listing.ensures.value _ known.in_ok-listing.is in
+    let ql = quote-in 304 old in
+    let q = quote-in 328 old in
+    let l = known.in_ok-listing.field-0.0 in
+    let b = known.in_ok-listing.field-0.1 in
+    let l' = known.in_ok-listing-2.field-0 in
+    let b' = known.in_ok-pool.field-0 in
+    let (made, valid, fits) = known.reset-listing.ensures.value l' (specs.outside ql) known.in_ok-listing-2.is in
+    let (stored-l, kept-l) = listing_reset ql ix l known.read_listing.result l' h.listing read-l known.read_listing.ensures.value made in
+    let (made', valid', under, _) = known.reset-pool.ensures.value b' (specs.outside q) known.in_ok-pool.is in
+    let stored-b = pool_reset now q ix b known.read_new_pool.result b' h.pool read-b known.read_new_pool.ensures.value made' in
+    let kept-b : with-count (specs.count b') (with-settings ix h).pool ≡ reset-pool (accruePool now h.pool) (asked-pool now ix) =
+      counted_is (with-settings ix h).pool (specs.pool q b') (ap settings stored-b) refl ∙ stored-b in
+    let wrote : Rewrites new (record h { listing = reset-listing h.listing (asked-listing ix); pool = reset-pool (accruePool now h.pool) (asked-pool now ix) }) (seat-in old) =
+      rw known.end-raw
+        (then_write (specs.saved l'.total b') known.write_settings.ensures.value known.write_counts.ensures.value
+          (λ i. record h { listing = kept-l i; pool = kept-b i })) in
+    subst (specs.Did now ix known.args.who.now old new) (ok_same is)
+      (by_owner owner read-b S
+        (resets known.requires.2
+          (subst ValidListing (plain_listing ql l' ∙ stored-l) valid)
+          (subst (λ (h : Listing). h.total ≤ (asked-listing ix).cap) read-l
+            (subst (λ (x : Listing). l.total ≤ x.cap) (known.read_listing.ensures.value ql) fits))
+          (before {now = now} h.pool (asked-pool now ix) (subst ValidPool (plain q b' ∙ stored-b) valid'))
+          (subst (λ (h : Pool). debtShares h ≤ (asked-pool now ix).debtCap) read-b
+            (subst (λ (x : Pool). b.performing + b.flagged ≤ x.debtCap) (known.read_new_pool.ensures.value q) under)))
+        wrote)

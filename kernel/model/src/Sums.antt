@@ -1,0 +1,80 @@
+-- Sums and facts over a list, by index.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌≤◌
+from native.List use get_elem?, set
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+from lendhouse.Spec use sumOf
+
+-- `P` holds of each element.
+abbrev pub Everywhere : {A : Type 0} → (A → Type 0) → List A → Type 0
+Everywhere {A} P ps = (j : ℕ) (q : A) → get_elem? ps j ≡ some q → P q
+
+pub sumOf_append : {A : Type 0} (f : A → ℕ) (ps : List A) (p : A) → sumOf f (ps ++ [ p ]) ≡ sumOf f ps + f p
+sumOf_append f [] p = omega
+sumOf_append f (q ∷ qs) p = omega (sumOf_append f qs p)
+
+pub sumOf_set : {A : Type 0} (f : A → ℕ) (ps : List A) (i : ℕ) (p p' : A)
+    → get_elem? ps i ≡ some p
+    → sumOf f (set ps i p') + f p ≡ sumOf f ps + f p'
+sumOf_set f [] i p p' h = grind
+sumOf_set f (q ∷ qs) zero p p' h = grind
+sumOf_set f (q ∷ qs) (suc i) p p' h = omega (sumOf_set f qs i p p' h)
+
+pub le_sumOf : {A : Type 0} (f : A → ℕ) (ps : List A) (i : ℕ) (p : A) → get_elem? ps i ≡ some p → f p ≤ sumOf f ps
+le_sumOf f [] i p h = grind
+le_sumOf f (q ∷ qs) zero p h = grind
+le_sumOf f (q ∷ qs) (suc i) p h = omega (le_sumOf f qs i p h)
+
+pub sumOf_congr : {A : Type 0} (f g : A → ℕ) (ps : List A) → Everywhere (λ p. f p ≡ g p) ps → sumOf f ps ≡ sumOf g ps
+sumOf_congr f g [] h = refl
+sumOf_congr f g (q ∷ qs) h = omega (h zero q refl, sumOf_congr f g qs λ j. h (suc j))
+
+pub sumOf_add_mul : {A : Type 0} (f g : A → ℕ) (c : ℕ) (ps : List A)
+    → sumOf (λ p. f p + c * g p) ps ≡ sumOf f ps + c * sumOf g ps
+sumOf_add_mul f g c [] = omega
+sumOf_add_mul f g c (q ∷ qs) = grind (sumOf_add_mul f g c qs)
+
+pub get_set_same : {A : Type 0} (ps : List A) (i : ℕ) (p q : A)
+    → get_elem? ps i ≡ some p
+    → get_elem? (set ps i q) i ≡ some q
+get_set_same [] i p q h = grind
+get_set_same (r ∷ rs) zero p q h = refl
+get_set_same (r ∷ rs) (suc i) p q h = get_set_same rs i p q h
+
+pub get_set_cases : {A : Type 0} (ps : List A) (i j : ℕ) (p q : A)
+    → get_elem? (set ps i p) j ≡ some q
+    → (get_elem? ps j ≡ some q) ⊎ (q ≡ p)
+get_set_cases [] i j p q h = inl h
+get_set_cases (r ∷ rs) zero zero p q h = inr grind
+get_set_cases (r ∷ rs) zero (suc j) p q h = inl h
+get_set_cases (r ∷ rs) (suc i) zero p q h = inl h
+get_set_cases (r ∷ rs) (suc i) (suc j) p q h = get_set_cases rs i j p q h
+
+pub get_append_cases : {A : Type 0} (ps : List A) (j : ℕ) (p q : A)
+    → get_elem? (ps ++ [ p ]) j ≡ some q
+    → (get_elem? ps j ≡ some q) ⊎ (q ≡ p)
+get_append_cases [] zero p q h = inr grind
+get_append_cases [] (suc j) p q h = inl h
+get_append_cases (r ∷ rs) zero p q h = inl h
+get_append_cases (r ∷ rs) (suc j) p q h = get_append_cases rs j p q h
+
+pub everywhere_set : {A : Type 0} (P : A → Type 0) (ps : List A) (i : ℕ) (p : A)
+    → Everywhere P ps
+    → P p
+    → Everywhere P (set ps i p)
+everywhere_set P ps i p all one j q h = elim (get_set_cases ps i j p q h) [
+  | inl old ↦ all j q old
+  | inr new ↦ rw new one
+]
+
+pub everywhere_append : {A : Type 0} (P : A → Type 0) (ps : List A) (p : A)
+    → Everywhere P ps
+    → P p
+    → Everywhere P (ps ++ [ p ])
+everywhere_append P ps p all one j q h = elim (get_append_cases ps j p q h) [
+  | inl old ↦ all j q old
+  | inr new ↦ rw new one
+]

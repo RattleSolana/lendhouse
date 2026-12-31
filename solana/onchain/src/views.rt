@@ -1,0 +1,50 @@
+//! The accounts of the input, as the programs see them
+
+use crate::input::{shown_size, Head};
+use accounts::view::View;
+
+ghost { from Prim.Native.Nat use ◌≤◌, ℕ };
+ghost { from Rattle.accounts.specs use views as shown_views };
+ghost { from Rattle.onchain.specs.Input use size_to, view_to };
+ghost { from Rattle.onchain.specs.Shown use IsContentsTo, shown };
+ghost { from Rattle.onchain.specs.World use World };
+ghost { from native.List use get_elem?, length, take };
+ghost { from std.List use List, map };
+ghost { from std.Option use some };
+
+/// The accounts, as the kernel sees them
+pub fn views<'a, const MOST: usize, const EACH: usize>(
+    heads: &'a [Head],
+    contents: &'a [[u8; EACH]],
+    nobody: View<'a>,
+) -> [View<'a>; MOST]
+    requires { length heads.now ≤ MOST }
+    requires { length heads.now ≤ length contents.now }
+    requires { (i : ℕ) (c : List ℕ) → get_elem? contents.now i ≡ some c → length c ≡ EACH }
+    ensures {
+        (w : World)
+        → IsContentsTo EACH w heads.now contents.now (length heads.now)
+        → shown_views (take (length heads.now) result) ≡ map (view_to EACH w) (map shown heads.now)
+    }
+    ensures sized {
+        (i : ℕ) (v : _)
+        → get_elem? (take (length heads.now) result) i ≡ some v
+        → (h : _) × (get_elem? heads.now i ≡ some h) × (length v.«data».now ≡ size_to EACH h.place.long)
+    }
+{
+    let mut out = [nobody; MOST];
+    let mut i = 0;
+    while i < heads.len() {
+        let head = &heads[i];
+        out[i] = View {
+            key: &head.key,
+            owner: &head.owner,
+            signer: head.place.signer,
+            writable: head.place.writable,
+            lamports: head.lamports,
+            data: &contents[i][..shown_size(head.place.long, EACH)],
+        };
+        i += 1;
+    }
+    out
+}

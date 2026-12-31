@@ -1,0 +1,163 @@
+-- What holds at each turn of the kernel's loops. `now.x.old` is what a `&mut` has at that time, and
+-- `now.args.x.old` what it had at first. model/src/Loops.antt and Code.antt have the steps.
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kernel.crate.given as given
+use Rattle.kernel.specs as specs
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.kernel.types use
+    ledger-Standing, ledger-Collateral, ledger-Entry, ledger-Loan
+
+from lendhouse.Lists use replaced
+
+
+
+from lendhouse.Local use
+    Collateral, Loan, all-both, burden-term, credit-term, last-term, least-term, maintenance-term, proceeds-term, shown-term,
+    sum-both, sure-term, whole-burden-term, whole-term
+from lendhouse.Standing use Standing, local-reflag, local-write-off
+
+from lendhouse.Spec use closed, isEmpty
+
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, not, true
+from std.List use List, map
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- ledger.rt
+
+abbrev pub ledger-put {𝓁} : given.ledger-put-given {𝓁, _}
+ledger-put = record {
+  loop-i = λ now.
+      (now.i ≤ length now.entries.old)
+      × (now.entries.old ≡ now.args.entries.old)
+      × ((j : ℕ) (e : ledger-Entry)
+        → j < now.i
+        → get_elem? now.entries.old j ≡ some e
+        → (j ≡ now.place) ⊎ (e.amount ≡ 0) ⊎ (e.asset ≡ now.asset → ⊥));
+  loop-i-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub ledger-is_empty {𝓁} : given.ledger-is_empty-given {𝓁, _}
+ledger-is_empty = record {
+  loop-i = λ now.
+      (now.i ≤ length now.entries.now) × (isEmpty (take now.i (map specs.entry now.entries.now)) ≡ true);
+  loop-i-measure = λ now. length now.entries - now.i;
+}
+
+-- The sum over the first `i` debts, or collaterals
+abbrev pub over-debts : (ℕ → Loan → ℕ) → ledger-Standing → ℕ → ℕ → Type 0
+over-debts g a i sum =
+    (o : ℕ → specs.Outside)
+    → sum ≡ sum-both g (take i (map specs.entry a.portfolio.debts)) (take i (specs.loans o a.loans))
+
+abbrev pub over-held : (ℕ → Collateral → ℕ) → ledger-Standing → ℕ → ℕ → Type 0
+over-held g a i sum =
+    sum ≡ sum-both g (take i (map specs.entry a.portfolio.held)) (take i (map specs.collateral a.collateral))
+
+abbrev pub each-debt : (Loan → Bool) → ledger-Standing → ℕ → Type 0
+each-debt g a i =
+    (o : ℕ → specs.Outside)
+    → all-both g (take i (map specs.entry a.portfolio.debts)) (take i (specs.loans o a.loans)) ≡ true
+
+-- What the burden counts of a debt
+abbrev pub weighs : (whole : Bool) (spare : ℕ) → ℕ → Loan → ℕ
+weighs whole spare = cond whole (whole-burden-term spare) (burden-term spare)
+
+abbrev pub ledger-impl-Standing-burden {𝓁} : given.ledger-impl-Standing-burden-given {𝓁, _}
+ledger-impl-Standing-burden = record {
+  loop-i = λ now. (now.i ≤ 4) × over-debts (weighs now.whole now.spare) now.self.now now.i now.sum;
+  loop-i-measure = λ now. 4 - now.i;
+}
+
+abbrev pub ledger-impl-Standing-all_fresh {𝓁} : given.ledger-impl-Standing-all_fresh-given {𝓁, _}
+ledger-impl-Standing-all_fresh = record {
+  loop-i = λ now. (now.i ≤ 4) × each-debt (λ l. l.price.fresh) now.self.now now.i;
+  loop-i-measure = λ now. 4 - now.i;
+}
+
+abbrev pub ledger-impl-Standing-any_fresh {𝓁} : given.ledger-impl-Standing-any_fresh-given {𝓁, _}
+ledger-impl-Standing-any_fresh = record {
+  loop-i = λ now. (now.i ≤ 4) × each-debt (λ l. not l.price.fresh) now.self.now now.i;
+  loop-i-measure = λ now. 4 - now.i;
+}
+
+abbrev pub ledger-impl-Standing-require_healthy {𝓁} : given.ledger-impl-Standing-require_healthy-given {𝓁, _}
+ledger-impl-Standing-require_healthy = record {
+  loop-i = λ now. (now.i ≤ 4) × each-debt (λ l. l.price.within-limit) now.self.now now.i;
+  loop-i-measure = λ now. 4 - now.i;
+}
+
+-- What the credit counts of an amount
+abbrev pub counted : (initial sure : Bool) → ℕ → Collateral → ℕ
+counted initial sure = cond initial (cond sure credit-term last-term) (cond sure sure-term maintenance-term)
+
+abbrev pub ledger-impl-Standing-credit {𝓁} : given.ledger-impl-Standing-credit-given {𝓁, _}
+ledger-impl-Standing-credit = record {
+  loop-i = λ now. (now.i ≤ 8) × over-held (counted now.initial now.sure) now.self.now now.i now.credit;
+  loop-i-measure = λ now. 8 - now.i;
+}
+
+-- What the collateral would bring, with the least bonuses or with whole ones
+abbrev pub brings : (least : Bool) → ℕ → Collateral → ℕ
+brings least = cond least least-term proceeds-term
+
+abbrev pub ledger-impl-Standing-proceeds {𝓁} : given.ledger-impl-Standing-proceeds-given {𝓁, _}
+ledger-impl-Standing-proceeds = record {
+  loop-i = λ now. (now.i ≤ 8) × over-held (brings now.least) now.self.now now.i now.proceeds;
+  loop-i-measure = λ now. 8 - now.i;
+}
+
+abbrev pub ledger-impl-Standing-last_proceeds {𝓁} : given.ledger-impl-Standing-last_proceeds-given {𝓁, _}
+ledger-impl-Standing-last_proceeds = record {
+  loop-i = λ now. (now.i ≤ 8) × over-held (shown-term now.live) now.self.now now.i now.proceeds;
+  loop-i-measure = λ now. 8 - now.i;
+}
+
+abbrev pub ledger-impl-Standing-costs {𝓁} : given.ledger-impl-Standing-costs-given {𝓁, _}
+ledger-impl-Standing-costs = record {
+  loop-i = λ now. (now.i ≤ 4) × over-debts whole-term now.self.now now.i now.costs;
+  loop-i-measure = λ now. 4 - now.i;
+}
+
+abbrev pub ledger-impl-Standing-may_leave {𝓁} : given.ledger-impl-Standing-may_leave-given {𝓁, _}
+ledger-impl-Standing-may_leave = record {
+  loop-i = λ now. (now.i ≤ 4) × each-debt (λ l. not (closed l.pool)) now.self.now now.i;
+  loop-i-measure = λ now. 4 - now.i;
+}
+
+-- The loans that a loop has changed so far, of those that `after` has
+abbrev pub changing : (Standing → Standing) → (old now : ledger-Standing) → ℕ → Type 0
+changing after old now i =
+    (o : ℕ → specs.Outside)
+    → (length (after (specs.standing o old)).loans ≡ length old.loans)
+      × (specs.loans o now.loans ≡ replaced (after (specs.standing o old)).loans (specs.loans o old.loans) i)
+
+abbrev pub ledger-impl-Standing-set_flag {𝓁} : given.ledger-impl-Standing-set_flag-given {𝓁, _}
+ledger-impl-Standing-set_flag = record {
+  loop-i = λ now.
+      (now.i ≤ 4)
+      × (now.self.old.portfolio ≡ now.args.self.old.portfolio)
+      × (now.self.old.collateral ≡ now.args.self.old.collateral)
+      × changing (λ a. local-reflag a now.flag) now.args.self.old now.self.old now.i;
+  loop-i-measure = λ now. 4 - now.i;
+}
+
+abbrev pub ledger-impl-Standing-write_off {𝓁} : given.ledger-impl-Standing-write_off-given {𝓁, _}
+ledger-impl-Standing-write_off = record {
+  loop-i = λ now.
+      (now.i ≤ 4)
+      × (now.self.old.portfolio.held ≡ now.args.self.old.portfolio.held)
+      × (now.self.old.portfolio.flag ≡ now.args.self.old.portfolio.flag)
+      × (now.self.old.collateral ≡ now.args.self.old.collateral)
+      × ((o : ℕ → specs.Outside)
+        → let debts : _ = map specs.entry now.args.self.old.portfolio.debts in
+          map specs.entry now.self.old.portfolio.debts
+          ≡ replaced (local-write-off (specs.standing o now.args.self.old)).portfolio.debts debts now.i)
+      × changing local-write-off now.args.self.old now.self.old now.i;
+  loop-i-measure = λ now. 4 - now.i;
+}
+

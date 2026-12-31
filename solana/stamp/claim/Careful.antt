@@ -1,0 +1,49 @@
+-- Every call that `stamp` may make stays outside of its own memory.
+
+from Claim.Wanted use claim
+from Rattle.assembler.specs.Machine use load
+from Rattle.stamp.specs use Stamping
+from Rattle.std.specs.Lemmas.Claims use always_of_calls
+from RattleDenotation.Platform use Event, Exchange
+from RattleGuarantees.Calls use calls_of
+from RattleLanguage.Options use all
+from RattleMiniProof.Whole.Careful use is_careful, request_is_careful
+from Solana.Loaded use no_inputs
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev is_right : Exchange → Bool
+is_right call = request_is_careful call.request
+
+completed : (trace : List Event) → is_careful trace ≡ all is_right (calls_of trace)
+completed [] = refl
+completed (Event.requested _ _ ∷ rest) = completed rest
+completed (Event.replied _ call ∷ rest) = ap (λ others. is_right call && others) (completed rest)
+completed (Event.map_refused _ ∷ rest) = completed rest
+completed (Event.spawn_refused _ ∷ rest) = completed rest
+
+both : {a b : Bool} → a ≡ true → b ≡ true → a && b ≡ true
+both is others = ap₂ ◌&&◌ is others
+
+allowed : (calls : List Exchange) → Stamping calls → all is_right calls ≡ true
+unfolding load
+allowed [] _ = refl
+allowed [ first ] reads = both (ap request_is_careful reads) refl
+allowed [ first, second ] (reads, _, asks) =
+    both (ap request_is_careful reads) (both (ap request_is_careful asks) refl)
+allowed [ first, second, third ] (reads, _, asks, reads_clock) =
+    both (ap request_is_careful reads) (
+      both (ap request_is_careful asks) (both (ap request_is_careful reads_clock) refl))
+allowed [ first, second, third, fourth ] (reads, _, asks, reads_clock, writes) =
+    both (ap request_is_careful reads) (
+      both (ap request_is_careful asks) (
+        both (ap request_is_careful reads_clock) (both (ap request_is_careful writes) refl)))
+allowed (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) never = absurd never
+
+pub careful : (trace : List Event) → (claim no_inputs).always trace → is_careful trace ≡ true
+careful trace always = elim (always_of_calls Stamping trace always) [
+  | inl nothing ↦ completed trace ∙ ap (all is_right) (sym nothing)
+  | inr stamping ↦ completed trace ∙ allowed (calls_of trace) stamping
+]

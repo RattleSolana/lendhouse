@@ -1,0 +1,697 @@
+-- Property 5 of docs/kernel.md §12: no operation but a reset changes settings, or touches what
+-- it does not name; a listing gives no more credit than its exposure limit, and a closed pool lends
+-- nothing.
+from Prim.Native.Nat use min, suc, zero, zero-le, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.List use get_elem?, set
+from native.Nat use
+    add-mul, div-mul-le_self, le-div_iff_mul-le, le_trans, mul-le-mul, mul-le-mul_right
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Lists use get_left, some_injective
+from lendhouse.Spec use
+    short,
+    wholeBurden, BPS, Entry, Listing, ONE, Op, PRICE-ONE, Payment, Pool, Portfolio, Quote, Stake, Terms, World,
+    accrue, accruePool, addDebt, amountIn, borrow, borrows, ceilDiv, clearAll, closed, covered, deposit, deposits,
+    donate-listing, donate-pool, dropDebt, eachOwed, fresh, holding, insolvent, isEmpty, leave, lend, liquidate,
+    liquidates, mark, marks, mayLeave, only, open-portfolio, open-stake, owed-by, owing, pay, payIn, put,
+    quote-listing, quote-pool, redeem, redeems, reflag, repay, repays, setPortfolio, settle, step, strict,
+    strictPrice, sumOf, supplies, supply, sureCredit, takeOut, terms, tick, update, value, wantsFlag, withdraw,
+    withdraws, writeDown, writeOff
+from lendhouse.Sums use get_set_same
+from lendhouse.Arith use div_mono
+from lendhouse.Inv use Inv
+from lendhouse.Ops use at_update, bind_spec, guard_spec
+from lendhouse.Health use Valid
+
+-- Settings
+
+pub record SameListing (l l' : Listing) : Type 0 where
+  pub maxPrice : l'.maxPrice ≡ l.maxPrice
+  pub maxAge : l'.maxAge ≡ l.maxAge
+  pub expiry : l'.expiry ≡ l.expiry
+  pub initial : l'.initial ≡ l.initial
+  pub maintenance : l'.maintenance ≡ l.maintenance
+  pub bonus : l'.bonus ≡ l.bonus
+  pub leastBonus : l'.leastBonus ≡ l.leastBonus
+  pub cap : l'.cap ≡ l.cap
+
+pub record SamePool (b b' : Pool) : Type 0 where
+  pub maxPrice : b'.maxPrice ≡ b.maxPrice
+  pub maxAge : b'.maxAge ≡ b.maxAge
+  pub expiry : b'.expiry ≡ b.expiry
+  pub weight : b'.weight ≡ b.weight
+  pub base : b'.base ≡ b.base
+  pub kink : b'.kink ≡ b.kink
+  pub slope1 : b'.slope1 ≡ b.slope1
+  pub slope2 : b'.slope2 ≡ b.slope2
+  pub debtCap : b'.debtCap ≡ b.debtCap
+  pub lossLimit : b'.lossLimit ≡ b.lossLimit
+  pub minDebt : b'.minDebt ≡ b.minDebt
+  pub cut : b'.cut ≡ b.cut
+  pub outflow : b'.outflow ≡ b.outflow
+  pub window : b'.window ≡ b.window
+
+pub record SameSettings (w w' : World) : Type 0 where
+  pub listing : (k : ℕ) → SameListing (w.listings k) (w'.listings k)
+  pub pool : (k : ℕ) → SamePool (w.pools k) (w'.pools k)
+
+pub same_listing : (l : Listing) (q : Quote) (t v : ℕ)
+    → SameListing l (record l { quote = q; total = t; vault = v })
+same_listing l q t v = record {
+  maxPrice = refl;
+  maxAge = refl;
+  expiry = refl;
+  initial = refl;
+  maintenance = refl;
+  bonus = refl;
+  leastBonus = refl;
+  cap = refl;
+}
+
+-- Every change that an operation makes to a pool is of this form.
+pub same_pool : (b : Pool) (q : Quote) (cash performing flagged lost reserve index shares lastTime room vault : ℕ)
+    → SamePool b
+      (record b {
+        quote = q;
+        cash = cash;
+        performing = performing;
+        flagged = flagged;
+        lost = lost;
+        reserve = reserve;
+        index = index;
+        shares = shares;
+        lastTime = lastTime;
+        room = room;
+        vault = vault;
+      })
+same_pool b q cash performing flagged lost reserve index shares lastTime room vault = record {
+  maxPrice = refl;
+  maxAge = refl;
+  expiry = refl;
+  weight = refl;
+  base = refl;
+  kink = refl;
+  slope1 = refl;
+  slope2 = refl;
+  debtCap = refl;
+  lossLimit = refl;
+  minDebt = refl;
+  cut = refl;
+  outflow = refl;
+  window = refl;
+}
+
+pub pool_trans : {a b c : Pool} → SamePool a b → SamePool b c → SamePool a c
+pool_trans x y = record {
+  maxPrice = y.maxPrice ∙ x.maxPrice;
+  maxAge = y.maxAge ∙ x.maxAge;
+  expiry = y.expiry ∙ x.expiry;
+  weight = y.weight ∙ x.weight;
+  base = y.base ∙ x.base;
+  kink = y.kink ∙ x.kink;
+  slope1 = y.slope1 ∙ x.slope1;
+  slope2 = y.slope2 ∙ x.slope2;
+  debtCap = y.debtCap ∙ x.debtCap;
+  lossLimit = y.lossLimit ∙ x.lossLimit;
+  minDebt = y.minDebt ∙ x.minDebt;
+  cut = y.cut ∙ x.cut;
+  outflow = y.outflow ∙ x.outflow;
+  window = y.window ∙ x.window;
+}
+
+same_accrued : (c : Bool) (now : ℕ) (b : Pool) → SamePool b (cond c (accruePool now b) b)
+same_accrued true now b = same_pool b _ _ _ _ _ _ _ _ _ _ _
+same_accrued false now b = same_pool b _ _ _ _ _ _ _ _ _ _ _
+
+same_paid : (fl : Bool) (n c m v : ℕ) (b : Pool)
+    → SamePool b (record (dropDebt fl n b) { cash = c; room = m; vault = v })
+same_paid true n c m v b = same_pool b _ _ _ _ _ _ _ _ _ _ _
+same_paid false n c m v b = same_pool b _ _ _ _ _ _ _ _ _ _ _
+
+same_reflagged : (was fl : Bool) (n : ℕ) (b : Pool)
+    → SamePool b (addDebt fl n (dropDebt was n b))
+same_reflagged true true n b = same_pool b _ _ _ _ _ _ _ _ _ _ _
+same_reflagged true false n b = same_pool b _ _ _ _ _ _ _ _ _ _ _
+same_reflagged false true n b = same_pool b _ _ _ _ _ _ _ _ _ _ _
+same_reflagged false false n b = same_pool b _ _ _ _ _ _ _ _ _ _ _
+
+same_written : (c fl : Bool) (n : ℕ) (b : Pool) → SamePool b (cond c (writeDown fl n b) b)
+same_written true true n b = same_pool b _ _ _ _ _ _ _ _ _ _ _
+same_written true false n b = same_pool b _ _ _ _ _ _ _ _ _ _ _
+same_written false fl n b = same_pool b _ _ _ _ _ _ _ _ _ _ _
+
+pub accrue_same : (which : ℕ → Bool) (w : World) → SameSettings w (accrue which w)
+accrue_same which w = record {
+  listing = λ k. same_listing (w.listings k) _ _ _;
+  pool = λ k. same_accrued (which k) w.now (w.pools k);
+}
+
+listing_trans : {a b c : Listing} → SameListing a b → SameListing b c → SameListing a c
+listing_trans x y = record {
+  maxPrice = y.maxPrice ∙ x.maxPrice;
+  maxAge = y.maxAge ∙ x.maxAge;
+  expiry = y.expiry ∙ x.expiry;
+  initial = y.initial ∙ x.initial;
+  maintenance = y.maintenance ∙ x.maintenance;
+  bonus = y.bonus ∙ x.bonus;
+  leastBonus = y.leastBonus ∙ x.leastBonus;
+  cap = y.cap ∙ x.cap;
+}
+
+pub same_trans : {a b c : World} → SameSettings a b → SameSettings b c → SameSettings a c
+same_trans x y = record {
+  listing = λ k. listing_trans (x.listing k) (y.listing k);
+  pool = λ k. pool_trans (x.pool k) (y.pool k);
+}
+
+update_pool : (w : World) (n : ℕ) (b' : Pool) (ps : List Portfolio) (ss : List Stake)
+    → SamePool (w.pools n) b'
+    → SameSettings w
+      (record w { pools = update w.pools n b'; portfolios = ps; stakes = ss })
+update_pool w n b' ps ss h = record {
+  listing = λ k. same_listing (w.listings k) _ _ _;
+  pool =
+      λ k.
+        at_update (λ j b. SamePool (w.pools j) b) w.pools n b' k h
+          λ _. same_pool (w.pools k) _ _ _ _ _ _ _ _ _ _ _;
+}
+
+update_listing : (w : World) (n : ℕ) (l' : Listing) (ps : List Portfolio)
+    → SameListing (w.listings n) l'
+    → SameSettings w (record w { listings = update w.listings n l'; portfolios = ps })
+update_listing w n l' ps h = record {
+  listing =
+      λ k.
+        at_update (λ j l. SameListing (w.listings j) l) w.listings n l' k h
+          λ _. same_listing (w.listings k) _ _ _;
+  pool = λ k. same_pool (w.pools k) _ _ _ _ _ _ _ _ _ _ _;
+}
+
+same_all : (w : World) (ps : List Portfolio) (ss : List Stake) (now : ℕ)
+    → SameSettings w (record w { portfolios = ps; stakes = ss; now = now })
+same_all w ps ss now = record {
+  listing = λ k. same_listing (w.listings k) _ _ _;
+  pool = λ k. same_pool (w.pools k) _ _ _ _ _ _ _ _ _ _ _;
+}
+
+settle_same : (w : World) (i : ℕ) (p : Portfolio) → SameSettings w (settle w i p)
+unfolding settle writeOff reflag
+settle_same w i p = go (isEmpty p.held)
+  where
+    go : (c : Bool) → SameSettings w (cond c (writeOff w i p) (reflag w i p (wantsFlag w p)))
+    go true = record {
+      listing = λ k. same_listing (w.listings k) _ _ _;
+      pool = λ k. same_written (owed-by p k) p.flag (owing k p) (w.pools k);
+    }
+    go false = record {
+      listing = λ k. same_listing (w.listings k) _ _ _;
+      pool = λ k. same_reflagged p.flag (wantsFlag w p) (owing k p) (w.pools k);
+    }
+
+-- No operation changes a setting.
+pub step_settings : (op : Op) {w w' : World} → step op w ≡ some w' → SameSettings w w'
+unfolding step supply redeem deposit withdraw borrow repay liquidate mark reflag
+step_settings open-portfolio {w} h = rw (sym (some_injective h)) (same_all w _ _ _)
+step_settings (open-stake k) {w} h = rw (sym (some_injective h)) (same_all w _ _ _)
+step_settings (supplies i a least) {w} h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    let g = guard_spec _ s.2 in
+    rw (sym (some_injective g.1))
+      (same_trans (accrue_same (only s.0.pool) w)
+        (update_pool (accrue (only s.0.pool) w) s.0.pool _ _ _ (same_pool _ _ _ _ _ _ _ _ _ _ _ _)))
+step_settings (redeems i n least) {w} h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    let g = guard_spec _ s.2 in
+    rw (sym (some_injective g.1))
+      (same_trans (accrue_same (only s.0.pool) w)
+        (update_pool (accrue (only s.0.pool) w) s.0.pool _ _ _ (same_pool _ _ _ _ _ _ _ _ _ _ _ _)))
+step_settings (deposits i slot k a) {w} h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot k a) _ p.2 in
+    let g = guard_spec _ held.2 in
+    rw (sym (some_injective g.1)) (update_listing w k _ _ (same_listing _ _ _ _))
+step_settings (borrows i slot k a) {w} h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let w1 : World = accrue (λ j. owed-by p.0 j || only k j) w in
+    let debts = bind_spec (put p.0.debts slot k (ceilDiv (a * ONE) (w1.pools k).index)) _ p.2 in
+    let g = guard_spec _ debts.2 in
+    rw (sym (some_injective g.1))
+      (same_trans (accrue_same (λ j. owed-by p.0 j || only k j) w)
+        (update_pool w1 k _ _ _ (same_pool _ _ _ _ _ _ _ _ _ _ _ _)))
+step_settings (withdraws i slot a) {w} h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    let g = guard_spec _ e.2 in
+    rw (sym (some_injective g.1))
+      (same_trans (accrue_same (owed-by p.0) w)
+        (update_listing (accrue (owed-by p.0) w) e.0.asset _ _ (same_listing _ _ _ _)))
+step_settings (repays i slot limit) {w} h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    let g = guard_spec _ e.2 in
+    rw (sym (some_injective g.1))
+      (same_trans (accrue_same (only e.0.asset) w)
+        (update_pool (accrue (only e.0.asset) w) e.0.asset _ _ _
+          (same_paid p.0.flag _ _ _ _ ((accrue (only e.0.asset) w).pools e.0.asset))))
+step_settings (liquidates i dslot cslot limit least) {w} h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let d = bind_spec (get_elem? p.0.debts dslot) _ p.2 in
+    let c = bind_spec (get_elem? p.0.held cslot) _ d.2 in
+    let g = guard_spec _ c.2 in
+    let w1 : World = accrue (owed-by p.0) w in
+    let t : Terms = terms w1 p.0 d.0 c.0 limit in
+    let r : Payment = pay (w1.pools d.0.asset).index d.0.amount t.most in
+    let w2 : World = payIn w1 p.0.flag d.0 r in
+    rw (sym (some_injective g.1))
+      (same_trans (accrue_same (owed-by p.0) w)
+        (same_trans
+          (update_pool w1 d.0.asset _ _ _ (same_paid p.0.flag r.cleared _ _ _ (w1.pools d.0.asset)))
+          (same_trans (update_listing w2 c.0.asset _ _ (same_listing _ _ _ _))
+            (settle_same (takeOut w2 c.0 _) i _))))
+step_settings (marks i fl) {w} h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let g = guard_spec _ p.2 in
+    let w1 : World = accrue (owed-by p.0) w in
+    rw (sym (some_injective g.1))
+      (same_trans (accrue_same (owed-by p.0) w) (record {
+        listing = λ k. same_listing (w.listings k) _ _ _;
+        pool = λ k. same_reflagged p.0.flag fl (owing k p.0) (w1.pools k);
+      }))
+step_settings (quote-listing k q) {w} h =
+    rw (sym (some_injective h)) (update_listing w k _ _ (same_listing _ _ _ _))
+step_settings (quote-pool k q) {w} h =
+    rw (sym (some_injective h)) (update_pool w k _ _ _ (same_pool _ _ _ _ _ _ _ _ _ _ _ _))
+step_settings (donate-listing k a) {w} h =
+    rw (sym (some_injective h)) (update_listing w k _ _ (same_listing _ _ _ _))
+step_settings (donate-pool k a) {w} h =
+    rw (sym (some_injective h)) (update_pool w k _ _ _ (same_pool _ _ _ _ _ _ _ _ _ _ _ _))
+step_settings (tick t) {w} h =
+    let g = guard_spec _ h in rw (sym (some_injective g.1)) (same_all w _ _ _)
+
+pub valid_same : {w w' : World} → Valid w → SameSettings w w' → Valid w'
+valid_same {w} {w'} V s = record {
+  listing =
+      λ k.
+        let v = V.listing k in
+        let e = s.listing k in
+        record {
+          initial = rw (e.initial, e.maintenance) v.initial;
+          maintenance = rw e.maintenance v.maintenance;
+          bonus = rw e.bonus v.bonus;
+          least = rw (e.bonus, e.leastBonus) v.least;
+          room = rw (e.maintenance, e.bonus) v.room;
+          price = rw e.maxPrice v.price;
+          age = rw e.maxAge v.age;
+          expiry = rw (e.maxAge, e.expiry) v.expiry;
+          cap = rw e.cap v.cap;
+        };
+  pool =
+      λ k.
+        let v = V.pool k in
+        let e = s.pool k in
+        record {
+          weight = rw e.weight v.weight;
+          price = rw e.maxPrice v.price;
+          age = rw e.maxAge v.age;
+          expiry = rw (e.maxAge, e.expiry) v.expiry;
+          kink = rw e.kink v.kink;
+          rate = rw (e.base, e.slope1, e.slope2) v.rate;
+          cap = rw e.debtCap v.cap;
+          loss = rw (e.lossLimit, e.debtCap) v.loss;
+          least = rw (e.minDebt, e.debtCap) v.least;
+          cut = rw e.cut v.cut;
+          flow = rw (e.outflow, e.window) v.flow;
+        };
+}
+
+-- Exposure
+
+-- The credit that the listing `k` gives for a new loan against `n` atoms.
+abbrev pub creditOf : World → ℕ → ℕ → ℕ
+creditOf w k n = value (strictPrice (w.listings k) w.now) n * (w.listings k).initial / BPS
+
+abbrev pub creditFrom : World → ℕ → Portfolio → ℕ
+creditFrom w k p = sumOf (λ e. creditOf w k (amountIn k e)) p.held
+
+pub exposure-limit : Listing → ℕ
+exposure-limit l = l.cap * l.maxPrice / PRICE-ONE * l.initial / BPS
+
+pub div_add : (x y k : ℕ) → 0 < k → x / k + y / k ≤ (x + y) / k
+div_add x y k pos =
+    (le-div_iff_mul-le {k = k} pos).1
+      (omega (add-mul (x / k) (y / k) k, div-mul-le_self x k, div-mul-le_self y k))
+
+credit_add : (w : World) (k m n : ℕ) → creditOf w k m + creditOf w k n ≤ creditOf w k (m + n)
+credit_add w k m n =
+    let q : ℕ = strictPrice (w.listings k) w.now in
+    let i : ℕ = (w.listings k).initial in
+    le_trans (div_add (value q m * i) (value q n * i) BPS omega)
+      (div_mono BPS
+        (le_trans (omega (add-mul (value q m) (value q n) i))
+          (mul-le-mul_right i
+            (le_trans (div_add (m * q) (n * q) PRICE-ONE omega)
+              (div_mono PRICE-ONE (omega (add-mul m n q)))))))
+
+credit_held : (w : World) (k : ℕ) (es : List Entry)
+    → sumOf (λ e. creditOf w k (amountIn k e)) es ≤ creditOf w k (sumOf (amountIn k) es)
+credit_held w k [] = zero-le
+credit_held w k (e ∷ es) =
+    omega (credit_held w k es, credit_add w k (amountIn k e) (sumOf (amountIn k) es))
+
+credit_all : (w : World) (k : ℕ) (ps : List Portfolio)
+    → sumOf (creditFrom w k) ps ≤ creditOf w k (sumOf (holding k) ps)
+credit_all w k [] = zero-le
+credit_all w k (p ∷ ps) =
+    omega (credit_all w k ps, credit_held w k p.held,
+      credit_add w k (holding k p) (sumOf (holding k) ps))
+
+strict_le_max : (l : Listing) (now : ℕ) → strictPrice l now ≤ l.maxPrice
+unfolding strict
+strict_le_max l now = go (fresh l.quote l.maxAge now)
+  where
+    go : (c : Bool) → cond c (min l.quote.low l.maxPrice) 0 ≤ l.maxPrice
+    go true = omega
+    go false = zero-le
+
+-- All portfolios together get no more credit from a listing than its exposure limit, whatever its
+-- price.
+pub exposure : {w : World}
+    → Inv w
+    → (k : ℕ)
+    → sumOf (creditFrom w k) w.portfolios ≤ exposure-limit (w.listings k)
+unfolding exposure-limit
+exposure {w} I k =
+    let l : Listing = w.listings k in
+    le_trans (credit_all w k w.portfolios)
+      (div_mono BPS
+        (mul-le-mul_right l.initial
+          (div_mono PRICE-ONE
+            (mul-le-mul (omega (I.total k, I.capped k)) (strict_le_max l w.now)))))
+
+-- What an operation doesn't name
+
+-- The portfolio and the stake that an operation is about.
+pub portfolio-of : Op → Option ℕ
+portfolio-of (deposits i slot k a) = some i
+portfolio-of (borrows i slot k a) = some i
+portfolio-of (withdraws i slot a) = some i
+portfolio-of (repays i slot limit) = some i
+portfolio-of (liquidates i d c limit least) = some i
+portfolio-of (marks i fl) = some i
+portfolio-of _ = none
+
+pub stake-of : Op → Option ℕ
+stake-of (supplies i a least) = some i
+stake-of (redeems i n least) = some i
+stake-of _ = none
+
+pub get_set_other : {A : Type 0} (xs : List A) (i j : ℕ) (x : A)
+    → (some i ≡ some j → ⊥)
+    → get_elem? (set xs i x) j ≡ get_elem? xs j
+get_set_other [] i j x h = refl
+get_set_other (y ∷ ys) zero zero x h = absurd (h refl)
+get_set_other (y ∷ ys) zero (suc j) x h = refl
+get_set_other (y ∷ ys) (suc i) zero x h = refl
+get_set_other (y ∷ ys) (suc i) (suc j) x h = get_set_other ys i j x λ e. h (ap suc-in e)
+  where
+    suc-in : Option ℕ → Option ℕ
+    suc-in (some n) = some (suc n)
+    suc-in none = none
+
+settle_others : (w : World) (i : ℕ) (p : Portfolio) (j : ℕ)
+    → (some i ≡ some j → ⊥)
+    → get_elem? (settle w i p).portfolios j ≡ get_elem? w.portfolios j
+unfolding settle writeOff reflag
+settle_others w i p j h = go (isEmpty p.held)
+  where
+    go : (c : Bool)
+        → get_elem? (cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).portfolios j
+          ≡ get_elem? w.portfolios j
+    go true = get_set_other w.portfolios i j _ h
+    go false = get_set_other w.portfolios i j _ h
+
+settle_stakes : (w : World) (i : ℕ) (p : Portfolio) → (settle w i p).stakes ≡ w.stakes
+unfolding settle writeOff reflag
+settle_stakes w i p = go (isEmpty p.held)
+  where
+    go : (c : Bool)
+        → (cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).stakes ≡ w.stakes
+    go true = refl
+    go false = refl
+
+-- A portfolio that an operation doesn't name stays as it is.
+pub other_portfolios : (op : Op) {w w' : World} (j : ℕ) (q : Portfolio)
+    → step op w ≡ some w'
+    → (portfolio-of op ≡ some j → ⊥)
+    → get_elem? w.portfolios j ≡ some q
+    → get_elem? w'.portfolios j ≡ some q
+unfolding step supply redeem deposit withdraw borrow repay liquidate mark reflag portfolio-of
+other_portfolios open-portfolio {w} j q h other at =
+    rw (sym (some_injective h)) (get_left w.portfolios _ j q at)
+other_portfolios (open-stake k) j q h other at = rw (sym (some_injective h)) at
+other_portfolios (supplies i a least) {w} j q h other at =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    rw (sym (some_injective (guard_spec _ s.2).1)) at
+other_portfolios (redeems i n least) {w} j q h other at =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    rw (sym (some_injective (guard_spec _ s.2).1)) at
+other_portfolios (deposits i slot k a) {w} j q h other at =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot k a) _ p.2 in
+    rw (sym (some_injective (guard_spec _ held.2).1)) (get_set_other w.portfolios i j _ other ∙ at)
+other_portfolios (borrows i slot k a) {w} j q h other at =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let debts = bind_spec (put p.0.debts slot k _) _ p.2 in
+    rw (sym (some_injective (guard_spec _ debts.2).1)) (get_set_other w.portfolios i j _ other ∙ at)
+other_portfolios (withdraws i slot a) {w} j q h other at =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1)) (get_set_other w.portfolios i j _ other ∙ at)
+other_portfolios (repays i slot limit) {w} j q h other at =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1)) (get_set_other w.portfolios i j _ other ∙ at)
+other_portfolios (liquidates i dslot cslot limit least) {w} j q h other at =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let d = bind_spec (get_elem? p.0.debts dslot) _ p.2 in
+    let c = bind_spec (get_elem? p.0.held cslot) _ d.2 in
+    rw (sym (some_injective (guard_spec _ c.2).1)) (settle_others _ i _ j other ∙ at)
+other_portfolios (marks i fl) {w} j q h other at =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    rw (sym (some_injective (guard_spec _ p.2).1)) (get_set_other w.portfolios i j _ other ∙ at)
+other_portfolios (quote-listing k r) j q h other at = rw (sym (some_injective h)) at
+other_portfolios (quote-pool k r) j q h other at = rw (sym (some_injective h)) at
+other_portfolios (donate-listing k a) j q h other at = rw (sym (some_injective h)) at
+other_portfolios (donate-pool k a) j q h other at = rw (sym (some_injective h)) at
+other_portfolios (tick t) j q h other at = rw (sym (some_injective (guard_spec _ h).1)) at
+
+pub other_stakes : (op : Op) {w w' : World} (j : ℕ) (s : Stake)
+    → step op w ≡ some w'
+    → (stake-of op ≡ some j → ⊥)
+    → get_elem? w.stakes j ≡ some s
+    → get_elem? w'.stakes j ≡ some s
+unfolding step supply redeem deposit withdraw borrow repay liquidate mark reflag stake-of
+other_stakes open-portfolio {w} j q h other at = rw (sym (some_injective h)) at
+other_stakes (open-stake k) {w} j q h other at =
+    rw (sym (some_injective h)) (get_left w.stakes _ j q at)
+other_stakes (supplies i a least) {w} j q h other at =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    rw (sym (some_injective (guard_spec _ s.2).1)) (get_set_other w.stakes i j _ other ∙ at)
+other_stakes (redeems i n least) {w} j q h other at =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    rw (sym (some_injective (guard_spec _ s.2).1)) (get_set_other w.stakes i j _ other ∙ at)
+other_stakes (deposits i slot k a) {w} j q h other at =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot k a) _ p.2 in
+    rw (sym (some_injective (guard_spec _ held.2).1)) at
+other_stakes (borrows i slot k a) {w} j q h other at =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let debts = bind_spec (put p.0.debts slot k _) _ p.2 in
+    rw (sym (some_injective (guard_spec _ debts.2).1)) at
+other_stakes (withdraws i slot a) {w} j q h other at =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1)) at
+other_stakes (repays i slot limit) {w} j q h other at =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1)) at
+other_stakes (liquidates i dslot cslot limit least) {w} j q h other at =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let d = bind_spec (get_elem? p.0.debts dslot) _ p.2 in
+    let c = bind_spec (get_elem? p.0.held cslot) _ d.2 in
+    rw (sym (some_injective (guard_spec _ c.2).1))
+      (ap (λ ss. get_elem? ss j) (settle_stakes _ i _) ∙ at)
+other_stakes (marks i fl) {w} j q h other at =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    rw (sym (some_injective (guard_spec _ p.2).1)) at
+other_stakes (quote-listing k r) j q h other at = rw (sym (some_injective h)) at
+other_stakes (quote-pool k r) j q h other at = rw (sym (some_injective h)) at
+other_stakes (donate-listing k a) j q h other at = rw (sym (some_injective h)) at
+other_stakes (donate-pool k a) j q h other at = rw (sym (some_injective h)) at
+other_stakes (tick t) j q h other at = rw (sym (some_injective (guard_spec _ h).1)) at
+
+-- Closed pools
+
+-- Who borrows, or withdraws with a debt left, owes no closed pool afterwards.
+pub record Unharmed (w : World) (p : Portfolio) : Type 0 where
+  pub no-flag : p.flag ≡ false
+  pub all-open : eachOwed w (λ b. not (closed b)) p ≡ true
+
+abbrev pub OpenAt : World → ℕ → Type 0
+OpenAt w i =
+    (p : Portfolio)
+    × (get_elem? w.portfolios i ≡ some p)
+    × ((isEmpty p.debts ≡ true) ⊎ Unharmed w p)
+
+may_leave_open : (w : World) (p : Portfolio)
+    → mayLeave w p ≡ true
+    → (isEmpty p.debts ≡ true) ⊎ Unharmed w p
+unfolding mayLeave
+may_leave_open w p h = go (isEmpty p.debts) refl
+  where
+    go : (c : Bool) → isEmpty p.debts ≡ c → (isEmpty p.debts ≡ true) ⊎ Unharmed w p
+    go true e = inl e
+    go false e = inr (record { no-flag = grind; all-open = grind })
+
+leaves_open : (w : World) (i : ℕ) (p p' : Portfolio)
+    → get_elem? w.portfolios i ≡ some p
+    → mayLeave w p' ≡ true
+    → OpenAt (setPortfolio w i p') i
+leaves_open w i p p' at ok =
+    (p', get_set_same w.portfolios i p p' at, elim (may_leave_open w p' ok) [
+      | inl e ↦ inl e
+      | inr e ↦ inr (record { no-flag = e.no-flag; all-open = e.all-open })
+    ])
+
+-- Nobody supplies to a closed pool. That includes its debts up to the moment.
+pub supply_open : (i a least : ℕ) {w w' : World}
+    → supply w i a least ≡ some w'
+    → (s : Stake)
+      × (get_elem? w.stakes i ≡ some s)
+      × (closed ((accrue (only s.pool) w).pools s.pool) ≡ false)
+unfolding supply
+supply_open i a least {w} h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    let g = guard_spec _ s.2 in
+    let done = some_injective g.1 in
+    (s.0, s.1, grind_qf)
+
+pub borrow_open : (i slot k a : ℕ) {w w' : World} → borrow w i slot k a ≡ some w' → OpenAt w' i
+unfolding borrow
+borrow_open i slot k a {w = w0} h =
+    let p = bind_spec (get_elem? w0.portfolios i) _ h in
+    let w : World = accrue (λ j. owed-by p.0 j || only k j) w0 in
+    let s : ℕ = ceilDiv (a * ONE) (w.pools k).index in
+    let debts = bind_spec (put p.0.debts slot k s) _ p.2 in
+    let g = guard_spec _ debts.2 in
+    let p' : Portfolio = record p.0 { debts = debts.0 } in
+    rw (sym (some_injective g.1))
+      (leaves_open (lend w k a s) i p.0 p' p.1 grind_qf)
+
+pub withdraw_open : (i slot a : ℕ) {w w' : World} → withdraw w i slot a ≡ some w' → OpenAt w' i
+unfolding withdraw
+withdraw_open i slot a {w = w0} h =
+    let p = bind_spec (get_elem? w0.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    let g = guard_spec _ e.2 in
+    let w : World = accrue (owed-by p.0) w0 in
+    let p' : Portfolio = record p.0 { held = leave p.0.held slot e.0 (e.0.amount - a) } in
+    rw (sym (some_injective g.1))
+      (leaves_open (takeOut w e.0 a) i p.0 p' p.1 grind_qf)
+
+-- A flag that is set goes away only when the portfolio is covered, or owes nothing. So nobody opens
+-- a closed pool again, or lets lenders leave at the whole value of a doubtful debt, with a price that
+-- jumps up and down or that stops.
+
+abbrev pub Settled : World → ℕ → Type 0
+Settled w i =
+    (p : Portfolio)
+    × (get_elem? w.portfolios i ≡ some p)
+    × ((p.flag ≡ true) ⊎ (isEmpty p.debts ≡ true) ⊎ (covered w p ≡ true))
+
+covered_reflagged : (w : World) (i : ℕ) (p : Portfolio) (fl : Bool)
+    → covered (reflag w i p fl) (record p { flag = fl }) ≡ covered w p
+unfolding covered reflag wholeBurden sureCredit
+covered_reflagged w i p fl = go fl p.flag
+  where
+    go : (a b : Bool)
+        → covered
+          (record w {
+            pools = λ j. addDebt a (owing j p) (dropDebt b (owing j p) (w.pools j));
+            portfolios = set w.portfolios i (record p { flag = a });
+          }) (record p { flag = a })
+          ≡ covered w p
+    go true true = refl
+    go true false = refl
+    go false true = refl
+    go false false = refl
+
+reflag_settled : (w : World) (i : ℕ) (p q : Portfolio) (fl : Bool)
+    → get_elem? w.portfolios i ≡ some q
+    → (fl ≡ true) ⊎ (isEmpty p.debts ≡ true) ⊎ (covered w p ≡ true)
+    → Settled (reflag w i p fl) i
+unfolding reflag
+reflag_settled w i p q fl at why =
+    (record p { flag = fl }, get_set_same w.portfolios i q _ at, elim why [
+      | inl t ↦ inl t
+      | inr (inl t) ↦ inr (inl t)
+      | inr (inr t) ↦ inr (inr (covered_reflagged w i p fl ∙ t))
+    ])
+
+pub mark_settled : (i : ℕ) (fl : Bool) {w w' : World} → mark w i fl ≡ some w' → Settled w' i
+unfolding mark
+mark_settled i fl {w = w0} h =
+    let p = bind_spec (get_elem? w0.portfolios i) _ h in
+    let g = guard_spec _ p.2 in
+    let w : World = accrue (owed-by p.0) w0 in
+    rw (sym (some_injective g.1)) (reflag_settled w i p.0 p.0 fl p.1 (why fl g.0))
+  where
+    why : {p : Portfolio} {w : World} (fl : Bool)
+        → cond fl (not p.flag && short w p) (p.flag && covered w p) ≡ true
+        → (fl ≡ true) ⊎ (isEmpty p.debts ≡ true) ⊎ (covered w p ≡ true)
+    why true t = inl refl
+    why false t = inr (inr grind)
+
+clear_empty : (es : List Entry) → isEmpty (clearAll es) ≡ true
+clear_empty [] = refl
+clear_empty (e ∷ es) = clear_empty es
+
+settle_settled : (w : World) (i : ℕ) (p q : Portfolio)
+    → get_elem? w.portfolios i ≡ some q
+    → p.flag ≡ true
+    → Settled (settle w i p) i
+unfolding settle writeOff wantsFlag
+settle_settled w i p q at was = go (isEmpty p.held)
+  where
+    go : (c : Bool) → Settled (cond c (writeOff w i p) (reflag w i p (wantsFlag w p))) i
+    go true =
+        (record p { debts = clearAll p.debts; flag = false },
+          get_set_same w.portfolios i q _ at, inr (inl (clear_empty p.debts)))
+    go false = reflag_settled w i p q (wantsFlag w p) at (split (isEmpty p.debts) (covered w p) refl refl)
+      where
+        split : (e s : Bool)
+            → isEmpty p.debts ≡ e
+            → covered w p ≡ s
+            → (wantsFlag w p ≡ true) ⊎ (isEmpty p.debts ≡ true) ⊎ (covered w p ≡ true)
+        split true s a b = inr (inl a)
+        split false true a b = inr (inr b)
+        split false false a b = inl grind
+
+pub liquidate_settled : (i dslot cslot limit least : ℕ) {w w' : World} (p : Portfolio)
+    → liquidate w i dslot cslot limit least ≡ some w'
+    → get_elem? w.portfolios i ≡ some p
+    → p.flag ≡ true
+    → Settled w' i
+unfolding liquidate
+liquidate_settled i dslot cslot limit least {w = w0} p0 h at was =
+    let p = bind_spec (get_elem? w0.portfolios i) _ h in
+    let d = bind_spec (get_elem? p.0.debts dslot) _ p.2 in
+    let c = bind_spec (get_elem? p.0.held cslot) _ d.2 in
+    let g = guard_spec _ c.2 in
+    let same : p.0 ≡ p0 = some_injective (sym p.1 ∙ at) in
+    rw (sym (some_injective g.1)) (settle_settled _ i _ p.0 p.1 (ap (λ q. q.flag) same ∙ was))

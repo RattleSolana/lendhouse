@@ -1,0 +1,79 @@
+-- The members' portfolios and stakes as lists, when one seat changes or a new one is taken
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Lists use get_last, get_left
+from lendhouse.Spec use update
+from minimal.Book use alone, rows
+
+long_append : {A : Type 0} (xs : List A) (y : A) → length (xs ++ [ y ]) ≡ suc (length xs)
+long_append [] y = refl
+long_append (x ∷ xs) y = ap suc (long_append xs y)
+
+pub rows_long : {A : Type 0} (n : ℕ) (f : ℕ → A) → length (rows n f) ≡ n
+rows_long zero f = refl
+rows_long (suc n) f = long_append (rows n f) (f n) ∙ ap suc (rows_long n f)
+
+later : {i n : ℕ} → i < suc n → (i < n) ⊎ (i ≡ n)
+later {i} {n} h = go (native.Bool.ltb i n) refl
+  where
+    go : (c : Bool) → native.Bool.ltb i n ≡ c → (i < n) ⊎ (i ≡ n)
+    go true e = inl grind_qf
+    go false e = inr (omega (h, few e))
+      where
+        few : native.Bool.ltb i n ≡ false → Prim.Native.Nat.◌≤◌ n i
+        few e = grind_qf
+
+pub rows_get : {A : Type 0} (n : ℕ) (f : ℕ → A) (i : ℕ) → i < n → get_elem? (rows n f) i ≡ some (f i)
+rows_get zero f i h = absurd (omega h)
+rows_get (suc n) f i h = elim (later h) [
+    | inl less ↦ get_left (rows n f) (f n) i (f i) (rows_get n f i less)
+    | inr e ↦ rw e (subst (λ k. get_elem? (rows n f ++ [ f n ]) k ≡ some (f n)) (rows_long n f) (get_last (rows n f) (f n)))
+  ]
+
+pub rows_same : {A : Type 0} (n : ℕ) (f g : ℕ → A) → ((j : ℕ) → j < n → g j ≡ f j) → rows n g ≡ rows n f
+rows_same zero f g same = refl
+rows_same (suc n) f g same = rw (rows_same n f g λ j less. same j (omega less), same n omega) refl
+
+set_left : {A : Type 0} (xs : List A) (y a : A) (i : ℕ) → i < length xs → set (xs ++ [ y ]) i a ≡ set xs i a ++ [ y ]
+set_left [] y a i h = absurd (omega h)
+set_left (x ∷ xs) y a zero h = refl
+set_left (x ∷ xs) y a (suc i) h = ap (λ l. x ∷ l) (set_left xs y a i (omega h))
+
+set_last : {A : Type 0} (xs : List A) (y a : A) → set (xs ++ [ y ]) (length xs) a ≡ xs ++ [ a ]
+set_last [] y a = refl
+set_last (x ∷ xs) y a = ap (λ l. x ∷ l) (set_last xs y a)
+
+pub rows_set : {A : Type 0} (n : ℕ) (f g : ℕ → A) (i : ℕ)
+    → i < n
+    → ((j : ℕ) → eqb j i ≡ false → g j ≡ f j)
+    → rows n g ≡ set (rows n f) i (g i)
+rows_set zero f g i h same = absurd (omega h)
+rows_set (suc n) f g i h same = elim (later h) [
+    | inl less ↦
+      let other : eqb n i ≡ false = let far : i < n = less in grind_qf in
+      rw (rows_set n f g i less same, same n other)
+        (sym (set_left (rows n f) (f n) (g i) i (rw (rows_long n f) less)))
+    | inr e ↦
+      let before : rows n g ≡ rows n f = rows_same n f g λ j less. same j (let far : j < i = omega (less, e) in grind_qf) in
+      rw (before, e) (sym (subst (λ k. set (rows n f ++ [ f n ]) k (g n) ≡ rows n f ++ [ g n ]) (rows_long n f) (set_last (rows n f) (f n) (g n))))
+  ]
+
+pub update_here : {A : Type 0} (f : ℕ → A) (i : ℕ) (a : A) → update f i a i ≡ a
+update_here f i a = let e : eqb i i ≡ true = grind_qf in rw e refl
+
+pub update_other : {A : Type 0} (f : ℕ → A) (i j : ℕ) (a : A) → eqb j i ≡ false → update f i a j ≡ f j
+update_other f i j a e = rw e refl
+
+pub alone_new : {A : Type 0} (other old new : A) → alone other new ≡ update (alone other old) 0 new
+alone_new other old new = fun_ext λ k. go (eqb k 0)
+  where
+    go : (c : Bool) → cond c new other ≡ cond c new (cond c old other)
+    go true = refl
+    go false = refl

@@ -1,0 +1,10 @@
+-- How a Solana program in Rattle speaks with Solana, and what its contracts say of that
+pub mod World
+pub mod Calls
+pub mod Input
+pub mod Steps
+pub mod Stories
+pub mod Shown
+pub mod Naming
+pub mod Facts
+pub mod Paying

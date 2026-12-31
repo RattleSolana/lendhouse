@@ -1,0 +1,5 @@
+{
+  "name": "minimal",
+  "mounts": {"lendhouse": "../../../kernel/model", "solana": "../../../solana/accounts/model", "std": "../../../antt/lib", "native": "../../../antt/lib/native"},
+  "native-extensions": ["nat"]
+}

@@ -1,0 +1,26 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== 
+-- The quick forms of instructions have the spec's bytes.
+
+from Prim use grind_qf, omega
+…
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from native.Nat use pow-succ'
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+---- becomes
+-- A number's bytes, in two parts.
+
+from Prim use omega
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Lemmas.Bytes use low_bytes-suc
+from Rattle.object.specs.Code use little_endian
+from native.Nat use pow-succ'
+from std.List use [], ◌++◌, ◌∷◌
+==== 
+-- It is invalid, or the instruction's bytes.
+…
+---- becomes

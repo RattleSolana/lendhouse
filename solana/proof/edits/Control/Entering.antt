@@ -1,0 +1,184 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== A function's frame grows downward, and one that isn't compiled has no code at all.
+pub mod Referring
+---- becomes
+==== 
+from Rattle.assembler.specs.Instructions use Alu, Cmp, Jump, JumpIf, Lea, Less, R15, Rax, Reg, Rsp
+---- becomes
+==== 
+use assume_valid, forget_instruction, forget_step, from_state, has_aborted, has_faulted, run_branch, run_jump, same_address, take_step, world_of
+---- becomes
+use assume_valid, forget_step, from_state, has_aborted, has_faulted, same_address, take_step, world_of
+==== 
+from Rattle.assembler.specs.Machine use effective, flip_sign
+---- becomes
+==== 
+from RattleLanguage.Bytes use end_of
+---- becomes
+from RattleLanguage.Bytes use Range, end_of
+==== 
+from RattleMini.Code use Code, assemble, below, nothing, size_of, ◌++◌
+---- becomes
+from RattleMini.Code use Code, size_of, ◌++◌
+==== 
+from RattleMini.Statements.Calls use or_invalid, prologue, receive_all, spill_registers, stub, to_overflow
+---- becomes
+from RattleMini.Statements.Calls use or_invalid
+from Solana.Calls use go_to, keep_all, least_pointer, prologue, receive_all
+from Solana.Frames use result_depth
+use Solana.Isa as I
+from RattleMiniProof.Solana.Instructions use step_if, step_number
+from RattleMiniProof.Solana.Station use keeps
+==== 
+    IsOpen, ends_after, first_heap, is_laid_out, runs_opening, runs_spills
+---- becomes
+    IsOpen, first_heap, no_locals, runs_keeps, runs_opening
+==== 
+from RattleMiniProof.Control.Entering.Referring use refers_to_overflow
+---- becomes
+==== 
+from RattleMiniProof.Control.Running use run_command
+---- becomes
+from RattleMiniProof.Control.Running use go_to_runs, run_command
+==== 
+    first_of, not_invalid, past, past-join, rest_of, size_of-join, size_of-nothing
+---- becomes
+    first_of, not_invalid, past, past-join, rest_of
+==== 
+from RattleMiniProof.Machine.X64.Steps use step
+---- becomes
+==== 
+-- The test passes only if the frame fits above the limit.
+…
+mod _ {linked : Linked} (host : Host linked) (site : CallSite)
+---- becomes
+mod _ {linked : Linked} (host : Host linked) (site : CallSite)
+==== 
+    (is_at : host.chip.program_counter start.cpu.registers ≡ linked.start + offset) where
+---- becomes
+    (is_at : start.cpu.registers.counter ≡ linked.start + offset) where
+==== 
+  overflows : (target : ℕ) (s : Core)
+      → host.places (routine_item Runtime.Overflow) ≡ some target
+…
+  mod _ {pc : ℕ} {s : Core} where
+---- becomes
+  overflows : (from : ℕ) (s : Core)
+      → Placed.At linked.text (go_to host.places (routine_item Runtime.Overflow)) from
+      → From goal (world_of (runner_of host) start) from s
+  overflows from _ code =
+      let (next, same) = waits_in (host.setting.program.functions site.callee.id) in
+      go_to_runs host overflow (routine_item Runtime.Overflow) refl code λ address _ is_there.
+        has_aborted (host.entry overflow _ _ refl is_there)
+          (inr (inl (ap runs_out (is_waiting next same))))
+
+  mod _ {pc : ℕ} {s : Core} where
+==== 
+    has_command : (found : Option Command) {from : ℕ}
+---- becomes
+    has_code : (found : Option Code) {from : ℕ}
+        → Placed.At linked.text (or_invalid found) from
+        → (code : Code) × (found ≡ some code)
+    has_code (some code) _ = (code, refl)
+    has_code none never = absurd (not_invalid never)
+
+    has_command : (found : Option Command) {from : ℕ}
+==== 
+      receives : (from : ℕ) (s : Core) (tree : Computation)
+          → let count = length planned.f.parameters in
+…
+  pub prologue_runs :
+---- becomes
+      receives : (from : ℕ) (s : Core) (tree : Computation)
+          → let count = length planned.f.parameters in
+            let first = or_invalid (keep_all planned.plan count) in
+            let last = receiving (receive_all planned.plan count) in
+            have_types planned.context site.arguments planned.f.parameters ≡ true
+            → Placed.At linked.text (first ++ last) from
+            → IsOpen this 0 (no_locals this) s
+            → ((t : Core)
+                → Ready this (outermost this) (get_elem? site.arguments) start.memory t
+                → Running tree (past (first ++ last) from) t)
+            → Running tree from s
+      receives from s _ typed code opened rest =
+          let count = length planned.f.parameters in
+          let order = is_ordered this in
+          let (kept, is_kept) = has_code _ (first_of code) in
+          let (command, found) = has_command _ (rest_of code) in
+          let same = ap receiving found in
+          let first = or_invalid (keep_all planned.plan count) in
+          let is_first : first ≡ kept = ap or_invalid is_kept in
+          let middle = past first from in
+          runs_keeps this typed count from kept s is_kept omega
+            (subst (λ it. Placed.At linked.text it from) is_first (first_of code)) opened
+            λ t locals now. same_address (ap (λ it. past it from) is_first) (
+              assume_valid λ valid.
+                let (can_run, frame) =
+                  receives_all this typed locals t now valid.well_formed command found in
+                run_command command now.frame.is_laid_out
+                  (subst (λ it. Placed.At linked.text it middle) same (rest_of code)) now.registers
+                  can_run
+                  λ u registers agrees.
+                    same_address
+                      (past-join first (receiving (receive_all planned.plan count)) from
+                        ∙ ap (λ it. past it middle) same)
+                      (rest u (record {
+                        registers = registers;
+                        frame = with_scratch frame valid.well_formed u.bytes λ address.
+                            by_test (is_temporary this address)
+                              (λ is. inr (inr (grind_qf only (is, order.has_frame, order.has_plan))))
+                              λ is_not. inl (agrees address is_not);
+                      })))
+
+  pub prologue_runs :
+==== 
+      → let code = prologue host.places planned.plan (length planned.f.parameters) offset in
+---- becomes
+      → let code = prologue host.places planned.plan (length planned.f.parameters) in
+==== 
+  prologue_runs planned code rest =
+      let from = linked.start + offset in
+…
+                        same_address (past-join test jump from) (
+---- becomes
+  prologue_runs planned code rest =
+      let from = linked.start + offset in
+      let first = core_of start.cpu in
+      let size = planned.plan.size in
+      let least = least_pointer + size in
+      let fails = go_to host.places (routine_item Runtime.Overflow) in
+      let jump = I.jump_if I.ge I.frame (I.reg 0) (size_of fails) in
+      let after_number = rest_of code in
+      let after_jump = rest_of after_number in
+      let opening = rest_of after_jump in
+      from_state goal start counts (
+        same_address (sym is_at) (
+          assume_valid λ valid.
+            step_number 0 least (first_of code) omega (omega only planned.is_planned.is_ordered) (
+              step_if I.ge 9 (I.reg 0) (size_of fails) _ (first_of after_number) omega refl
+                (λ holds.
+                      let has_room : 2 ^ 33 + 512 + size ≤ first.register 9 = grind_qf only holds in
+                      begins planned λ has_result typed.
+                        let entered : Entered host site start is_entry planned = record {
+                          is_valid = valid.well_formed;
+                          has_result = has_result;
+                          has_room = has_room;
+                        } in
+                        let this = activation_of host site start is_entry planned entered in
+                        runs_opening this _ (set_register 0 least first) (first_of opening)
+                          (λ r inside. keeps 0 least r first (omega only inside)) refl refl
+                          λ t opened.
+                            receives planned entered _ t _ typed (rest_of opening) opened
+                              λ u ready.
+                                same_address
+                                  (past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _
+                                    ∙ past-join _ _ _)
+                                  (rest entered (first_heap this) u ready).from)
+                λ _. overflows _ _ (first_of after_jump))))
+==== 
+                          runs_opening this _ _ _ _ (omega only) (rest_of code)
+…
+                                    (rest entered (first_heap this) u ready).from))))))
+---- becomes

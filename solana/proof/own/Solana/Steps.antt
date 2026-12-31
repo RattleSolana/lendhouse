@@ -1,0 +1,156 @@
+-- Parts of this are Rattle's, from its bootstrap/proof/src/Machine/X64/Steps.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- One instruction at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Loaded use IsUserAddress, sign_extend
+from Rattle.assembler.specs.Machine use byte_count, load, wrap
+from RattleFunction.Agreement use IsWellFormed, has_byte
+from RattleFunction.Operations use is_writable
+from RattleFunction.Processor use Access, reads, updates, writes
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use any
+use RattleMachine.History
+from RattleMemory.Memory use Block
+from RattleMini.Code use Code, given, size_of
+from RattleMiniProof.Machine.Meaning use AllIn
+from RattleMiniProof.Machine.Placed use At, ends_low, first_of, given_code, past, rest_of, size_of-join, was_given
+from RattleMiniProof.Solana.Running use
+    AllPass, Allows, From, Goal, Linked, Runner, World, after_an_instruction, assume_valid,
+    forget_instruction, may_read, rights_of, run_counted, same_address
+from RattleMiniProof.Solana.Slots use Fields, size_of_slot, slot_is
+use Solana.Isa as I
+from SolanaMachine.Machine use
+    Alu, Core, Operation, Outcome, Slot, Step, Test, access_by, access_of, alu, alu_word, goes,
+    is_division, operation_of, outcome, perform, set_bytes, set_register, slot_at
+use SolanaMachine.Machine as M
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ---- What an access needs
+
+mod _ {linked : Linked} {runner : Runner linked} (w : World runner) where
+  abbrev pub may_write : (address : ℕ) → Bool
+  may_write = is_writable runner.setting w.memory w.touched
+
+  -- As in Rattle's `RattleMiniProof.Machine.X64.Steps`, up to `writable_is_low`
+  pub writable_is_readable : (address : ℕ) → may_write address ≡ true → may_read w address ≡ true
+  writable_is_readable a can_write =
+      by_test
+        (any (λ (it : History.Access). it.writes && in_range it.location.addresses a) w.touched)
+        (λ is_written.
+          let (index, it, is_at, has_it) =
+            any_found (λ (it : History.Access). it.writes && in_range it.location.addresses a)
+              w.touched is_written in
+          grind_qf only (can_write,
+            any_at (λ (other : History.Access). in_range other.location.addresses a) w.touched index
+              it is_at (grind_qf only has_it)))
+        λ is_not. grind_qf only (is_not, can_write)
+
+  abbrev pub MayAccess : Option Access → Type 0
+  MayAccess none = Unit
+  MayAccess (some (reads part)) = AllIn (may_read w) part.start part.size
+  MayAccess (some (writes part)) = AllIn may_write part.start part.size
+  MayAccess (some (updates _)) = ⊥
+
+  mod _ {bytes : ℕ → ℕ} (well_formed : IsWellFormed runner.setting w.memory bytes) where
+    pub readable_is_low : (address : ℕ) → may_read w address ≡ true → address + 4096 < 2 ^ 47
+    readable_is_low address can_read =
+        (well_formed.is_mapped address (
+          by_test (any (λ (it : Block). has_byte address it && not it.writable) w.memory)
+            (λ is_constant.
+              let (id, it, is_at, has_it) = any_found _ w.memory is_constant in
+              grind_qf only (any_at (has_byte address) w.memory id it is_at (grind_qf only has_it)))
+            λ is_not. grind_qf only (is_not, can_read))).1
+
+    pub writable_is_low : (address : ℕ) → may_write address ≡ true → address + 4096 < 2 ^ 47
+    writable_is_low address can_write = (well_formed.is_mapped address (grind_qf only can_write)).1
+
+    pub allows : (access : Option Access) → MayAccess access → Allows (rights_of w) access
+    allows none _ = tt
+    allows (some (reads part)) can = record {
+      each = can;
+      is_low = λ has_bytes.
+          let last = part.start + part.size - 1 in
+          omega only (has_bytes,
+            readable_is_low last (can last (omega only has_bytes) (omega only has_bytes)));
+    }
+    allows (some (writes part)) can = record {
+      each = can;
+      is_low = λ has_bytes.
+          let last = part.start + part.size - 1 in
+          omega only (has_bytes,
+            writable_is_low last (can last (omega only has_bytes) (omega only has_bytes)));
+    }
+    allows (some (updates _)) never = absurd never
+
+-- ---- Any instruction that goes on
+
+mod _ {linked : Linked} {runner : Runner linked} {goal : Goal runner} {w : World runner}
+    {pc : ℕ} {s : Core} where
+  pub step_to : {next : ℕ} {t : Core} (access : Option Access)
+      → access_of linked.text pc s ≡ access
+      → outcome linked.text pc s ≡ goes next t
+      → MayAccess w access
+      → From (after_an_instruction goal) w next t
+      → From goal w pc s
+  step_to {next} {t} access is_access goes_there may rest = assume_valid λ valid.
+      run_counted
+        (rw (is_access, goes_there) (allows w valid.well_formed access may))
+        λ counter after went.
+          let there : (counter ≡ next) × (after ≡ t) =
+            subst (λ how. M.Goes how s counter after) goes_there went in
+          subst⁻¹ (λ (at : ℕ × Core). From (after_an_instruction goal) w at.0 at.1)
+            (λ i. (there.0 i, there.1 i)) rest
+
+  -- `o` is the operation, and what it does holds by `refl`.
+  pub step_counted : (operation to from offset number : ℕ) (o : Operation) {next : ℕ} {t : Core}
+      → At linked.text (I.slot operation to from offset number) pc
+      → Fields operation to from
+      → operation_of operation ≡ o
+      → let it : Slot = record {
+          operation = operation;
+          to = to;
+          from = from;
+          offset = offset % 2 ^ 16;
+          number = number % 2 ^ 32;
+        } in
+        perform o it (slot_at linked.text (pc + 8)).number (pc + 8) s ≡ goes next t
+        → MayAccess w (access_by o it s)
+        → From (after_an_instruction goal) w next t
+        → From goal w pc s
+  unfolding outcome
+  step_counted operation to from offset number o at small is_operation does may rest =
+      let it = slot_is operation to from offset number at small in
+      step_to _
+        (ap (λ (it : Slot). access_by (operation_of it.operation) it s) it
+          ∙ ap (λ o. access_by o _ s) is_operation)
+        (ap (λ (it : Slot).
+              perform (operation_of it.operation) it (slot_at linked.text (pc + 8)).number (pc + 8) s)
+            it
+          ∙ ap (λ o. perform o _ _ _ s) is_operation
+          ∙ does)
+        may rest
+
+  pub step : (operation to from offset number : ℕ) (o : Operation) {next : ℕ} {t : Core}
+      → At linked.text (I.slot operation to from offset number) pc
+      → Fields operation to from
+      → operation_of operation ≡ o
+      → let it : Slot = record {
+          operation = operation;
+          to = to;
+          from = from;
+          offset = offset % 2 ^ 16;
+          number = number % 2 ^ 32;
+        } in
+        perform o it (slot_at linked.text (pc + 8)).number (pc + 8) s ≡ goes next t
+        → MayAccess w (access_by o it s)
+        → From goal w next t
+        → From goal w pc s
+  step operation to from offset number o at small is_operation does may rest =
+      step_counted operation to from offset number o at small is_operation does may
+        (forget_instruction rest)

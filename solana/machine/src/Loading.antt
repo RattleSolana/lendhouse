@@ -1,0 +1,35 @@
+-- A program that Solana has loaded and is about to run.
+--
+-- This is trusted. In version 3 of SBPF, a file's constants are at the address 0 and its code is at 2^32.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Loaded use Text
+from SolanaMachine.Machine use Core
+from native.Bool use ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use cond
+from std.List use List, []
+from std.Option use none
+from std.Path use ◌≡◌
+
+pub record Program : Type 0 where
+  pub constants : List ℕ
+  pub code : List ℕ
+
+-- It starts with the first instruction.
+abbrev pub code_start : ℕ
+code_start = 2 ^ 32
+
+abbrev pub text_of : Program → Text
+text_of program address =
+    cond (ltb address code_start) none (get_elem? program.code (address - code_start))
+
+-- What the loader promises. The registers and the rest of memory may hold anything. `s.bytes` is what a read of each
+-- address would give: Solana's input at its place, and zeros where an account's data may grow.
+pub record Starts (program : Program) (s : Core) : Type 0 where
+  pub are_words : (r : ℕ) → s.register r < 2 ^ 64
+  pub are_bytes : (address : ℕ) → s.bytes address < 256
+  pub no_calls : s.calls ≡ []
+  pub has_constants : (i : ℕ)
+      → i < length program.constants
+      → s.bytes i ≡ get_or program.constants i 0

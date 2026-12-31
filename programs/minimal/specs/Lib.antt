@@ -1,0 +1,83 @@
+-- What the program's values stand for in the model
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+use Rattle.kernel.specs as kernel
+pub from Rattle.kernel.specs use Outside, Ready, Sound, portfolio, price, standing, trade
+pub from Rattle.accounts.specs use derivation, maybe, move, view, views
+from Rattle.kernel.types use ledger-Listing, ledger-Pool
+from Rattle.accounts.types use transfer-Transfer
+from Rattle.minimal.types use layout-Seat, program-Flow
+from RattleGenerated.Prelude use Option, Some
+from lendhouse.Spec use Listing, Pool, Quote
+from native.Bool use eqb
+from native.List use get_elem?, length
+from solana.Bytes use field
+from solana.Chain use Derivation, Key, View
+pub from solana.Chain use TOKEN
+from solana.Transfer use Effects
+from std.Bool use cond
+from std.List use List
+from std.Option use none, some
+from std.Path use ◌≡◌
+from minimal.Book use Count, Head, SIZE, Seat, TAG, head-in, seat-in, u64
+from minimal.Turns use Money, Turn
+from minimal.Writing use Rewrites, with-count, with-total
+pub from minimal.Book use nothing-yet as nothing_yet
+
+-- Donated tokens aren't counted here, so there is no surplus.
+abbrev pub outside : Quote → Outside
+outside q = record { quote = q; surplus = 0 }
+
+abbrev pub listing : Quote → ledger-Listing → Listing
+listing q l = record (kernel.listing (outside q) l) { vault = l.total }
+
+abbrev pub pool : Quote → ledger-Pool → Pool
+pool q p = record (kernel.pool (outside q) p) { vault = p.cash }
+
+abbrev pub count : ledger-Pool → Count
+count p = record {
+  cash = p.cash;
+  performing = p.performing;
+  flagged = p.flagged;
+  lost = p.lost;
+  index = p.index;
+  shares = p.shares;
+  time = p.last_time;
+  reserve = p.reserve;
+  room = p.room;
+}
+
+abbrev pub seat : Key → layout-Seat → Seat
+seat who s = record { who = who; held = s.held; debt = s.debt; shares = s.shares; flag = s.flag }
+
+-- What is outside of the only pool, and of the three that aren't there
+abbrev pub lone : Quote → ℕ → Outside
+lone q i = cond (eqb i 0) (outside q) kernel.nothing
+
+pub record Circle (xs : List ℕ) : Type 0 where
+  pub long : length xs ≡ SIZE
+  pub tag : u64 0 xs ≡ TAG
+
+-- What `save` leaves of a head
+abbrev pub saved : ℕ → ledger-Pool → Head → Head
+saved total p h = record h { listing = with-total total h.listing; pool = with-count (count p) h.pool }
+
+abbrev pub money : Head → program-Flow → Money
+money h program-Flow.Stays = Money.stays
+money h (program-Flow.In cash n) = Money.brings (cond cash h.cash-vault h.collateral-vault) n
+money h (program-Flow.Out cash n) = Money.gives (cond cash h.cash-vault h.collateral-vault) n
+
+-- What one instruction made of the account
+pub record Did (now : ℕ) (ix : List ℕ) (who : Key) (old new : List ℕ) (flow : program-Flow) : Type 0 where
+  pub after : Head
+  pub seats : ℕ → Seat
+  pub turn : Turn now ix (head-in old) (seat-in old) who after seats (money (head-in old) flow)
+  pub wrote : Rewrites new after seats
+  pub sound : 0 < (head-in old).pool.index
+
+abbrev pub effects : Option transfer-Transfer → List ℕ → Effects
+effects t new = record { first = maybe move t; second = none; written = λ place. cond (eqb place 0) (some new) none }
+
+-- That `authority` is what the chain derives from the circle and the bump, when one is created
+abbrev pub Answers : Derivation → List View → List ℕ → Option Key → Type 0
+Answers derive vs ix authority =
+    (v : View) (k : Key) → get_elem? vs 0 ≡ some v → authority ≡ Some k → derive v.key (field 1 105 ix) ≡ some k

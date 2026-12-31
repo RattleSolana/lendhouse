@@ -1,0 +1,336 @@
+-- When kernel/src/ledger.rt refuses, for its promises that it refuses no more than the model does
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Lists use get_set_other, some_injective
+from lendhouse.Arith use ceilDiv_bounds
+from lendhouse.Ops use bind_spec, guard_spec
+from lendhouse.Local use Collateral, Loan, local-covered, local-short
+from lendhouse.Standing use
+    sale-price, Standing, Trade, advance, local-borrow, local-deposit, local-liquidate, local-mark,
+    local-may-leave, local-may-liquidate, local-redeem, local-repay, local-supply, local-terms, local-withdraw,
+    with-pool
+from lendhouse.Spec use
+    DEAD, Entry, Listing, MAX-BOOK, MAX-SHARES, ONE, Payment, Pool, Portfolio, Terms, amountIn, ceilDiv, closed,
+    debtShares, enoughLeft, entryBook, exitBook, grossBook, isEmpty, leave, owedAt, pay, put, roomier, seizure,
+    sumOf
+from lendhouse.Sums use le_sumOf
+
+-- An offer of nothing clears nothing, and one that is below a share doesn't either.
+pub pays_nothing : (index s limit : ℕ)
+    → 0 < s
+    → ONE ≤ index
+    → limit ≡ 0
+    → (pay index s limit).cleared ≡ 0
+unfolding pay owedAt
+pays_nothing index s limit more big no-offer = go (leb (owedAt index s) limit) refl
+  where
+    go : (c : Bool) → leb (owedAt index s) limit ≡ c → cond c s (limit * ONE / index) ≡ 0
+    go true e =
+        let up : _ = ceilDiv_bounds (s * index) ONE omega in
+        let least : s * ONE ≤ s * index = grind big in
+        let nothing : owedAt index s ≡ 0 = grind_qf (e, no-offer) in
+        omega (up.0, least, nothing)
+    go false e = rw no-offer grind
+
+-- What the model asks for, where it accepts
+
+pub repay_asks : (p : Portfolio) (b : Pool) (place limit : ℕ) (e : Entry) {y : (Portfolio × Pool) × ℕ}
+    → get_elem? p.debts place ≡ some e
+    → local-repay p b place limit ≡ some y
+    → let r : Payment = pay b.index e.amount limit in
+      (0 < r.cleared) × (enoughLeft b (e.amount - r.cleared) ≡ true)
+unfolding local-repay
+repay_asks p b place limit e at accepts =
+    let (x, at-x, run) = bind_spec (get_elem? p.debts place) _ accepts in
+    let same : x ≡ e = some_injective (sym at-x ∙ at) in
+    let all : _ = (guard_spec (ltb 0 (pay b.index x.amount limit).cleared
+      && enoughLeft b (x.amount - (pay b.index x.amount limit).cleared)) run).0 in
+    subst (λ (x : Entry). (0 < (pay b.index x.amount limit).cleared)
+      × (enoughLeft b (x.amount - (pay b.index x.amount limit).cleared) ≡ true)) same (grind_qf all, grind_qf all)
+
+pub withdraw_asks : (a : Standing) (place amount : ℕ) (e : Entry) {y : Standing}
+    → get_elem? a.portfolio.held place ≡ some e
+    → local-withdraw a place amount ≡ some y
+    → (0 < amount)
+      × (amount ≤ e.amount)
+      × (local-may-leave (record a {
+        portfolio = record a.portfolio { held = leave a.portfolio.held place e (e.amount - amount) };
+      }) ≡ true)
+unfolding local-withdraw
+withdraw_asks a place amount e at accepts =
+    let (x, at-x, run) = bind_spec (get_elem? a.portfolio.held place) _ accepts in
+    let same : x ≡ e = some_injective (sym at-x ∙ at) in
+    let may : Bool = local-may-leave (record a {
+      portfolio = record a.portfolio { held = leave a.portfolio.held place x (x.amount - amount) };
+    }) in
+    let all : _ = three (ltb 0 amount) (leb amount x.amount) may
+      (guard_spec (ltb 0 amount && leb amount x.amount && may) run).0 in
+    subst (λ (x : Entry). (0 < amount) × (amount ≤ x.amount) × (local-may-leave (record a {
+      portfolio = record a.portfolio { held = leave a.portfolio.held place x (x.amount - amount) };
+    }) ≡ true)) same (grind_qf all.0, grind_qf all.1, all.2)
+  where
+    three : (x y z : Bool) → x && y && z ≡ true → (x ≡ true) × (y ≡ true) × (z ≡ true)
+    three x y z h = (grind_qf h, grind_qf h, grind_qf h)
+
+pub redeem_asks : (b : Pool) (staked n least : ℕ) {y : Pool × ℕ}
+    → local-redeem b staked n least ≡ some y
+    → let out : ℕ = n * (exitBook b / ONE) / b.shares in
+      (n ≤ staked) × (0 < out) × (least ≤ out) × (out ≤ b.cash) × (out ≤ b.room)
+unfolding local-redeem
+redeem_asks b staked n least accepts =
+    let out : ℕ = n * (exitBook b / ONE) / b.shares in
+    let all : _ = (guard_spec (leb n staked && ltb 0 out && leb least out && leb out b.cash && leb out b.room) accepts).0 in
+    (grind_qf all, grind_qf all, grind_qf all, grind_qf all, grind_qf all)
+
+pub mark_asks : (a : Standing) (fl : Bool) {y : Standing}
+    → local-mark a fl ≡ some y
+    → cond fl
+      (not a.portfolio.flag && local-short a.portfolio.held a.collateral a.portfolio.debts a.loans)
+      (a.portfolio.flag && local-covered a.portfolio.held a.collateral a.portfolio.debts a.loans) ≡ true
+unfolding local-mark
+mark_asks a fl accepts = (guard_spec _ accepts).0
+
+-- What a liquidation of these entries has to pass. `got` is what the liquidator gets.
+pub record Allowed (a : Standing) (owed held limit least got : ℕ) (d c : Entry) (l : Loan) (x : Collateral) : Type 0 where
+  pub owes : 0 < d.amount
+  pub holds : 0 < c.amount
+  pub may : local-may-liquidate a ≡ true
+  pub fresh-debt : l.price.fresh ≡ true
+  pub fresh-held : x.price.fresh ≡ true
+  pub clears : 0 < (pay l.pool.index d.amount (local-terms a d c l x limit).most).cleared
+  pub buys : 0 < got
+  pub enough : least * (pay l.pool.index d.amount (local-terms a d c l x limit).most).cost ≤ got * limit
+  pub rest : eqb got c.amount || enoughLeft l.pool (d.amount - (pay l.pool.index d.amount (local-terms a d c l x limit).most).cleared) ≡ true
+
+-- It counts the collateral at 0 if the price isn't fresh.
+unfoldable pub gets : Standing → (owed limit : ℕ) → Entry → Entry → Loan → Collateral → ℕ
+gets a owed limit d c l x =
+    let t : Terms = local-terms a d c l x limit in
+    let r : Payment = pay l.pool.index d.amount t.most in
+    seizure (a.portfolio.flag && isEmpty (leave a.portfolio.debts owed d (d.amount - r.cleared))) r.cost l.price.high
+      t.bonus (sale-price x) c.amount
+
+pub liquidate_asks : (a : Standing) (owed held limit least : ℕ) (d c : Entry) (l : Loan) (x : Collateral)
+    {y : Standing × Trade}
+    → get_elem? a.portfolio.debts owed ≡ some d
+    → get_elem? a.portfolio.held held ≡ some c
+    → get_elem? a.loans owed ≡ some l
+    → get_elem? a.collateral held ≡ some x
+    → local-liquidate a owed held limit least ≡ some y
+    → Allowed a owed held limit least (gets a owed limit d c l x) d c l x
+unfolding local-liquidate gets
+liquidate_asks a owed held limit least d c l x at-d at-c at-l at-x accepts =
+    let (d', is-d, run1) = bind_spec (get_elem? a.portfolio.debts owed) _ accepts in
+    let (c', is-c, run2) = bind_spec (get_elem? a.portfolio.held held) _ run1 in
+    let (some-of, run3) = guard_spec _ run2 in
+    let (l', is-l, run4) = bind_spec (get_elem? a.loans owed) _ run3 in
+    let (x', is-x, run5) = bind_spec (get_elem? a.collateral held) _ run4 in
+    let all : _ = (guard_spec _ run5).0 in
+    let base : Allowed a owed held limit least (gets a owed limit d' c' l' x') d' c' l' x' =
+      parts d' c' l' x' some-of all in
+    let e1 : d' ≡ d = some_injective (sym is-d ∙ at-d) in
+    let e2 : c' ≡ c = some_injective (sym is-c ∙ at-c) in
+    let e3 : l' ≡ l = some_injective (sym is-l ∙ at-l) in
+    let e4 : x' ≡ x = some_injective (sym is-x ∙ at-x) in
+    subst (λ d. Allowed a owed held limit least (gets a owed limit d c l x) d c l x) e1
+      (subst (λ c. Allowed a owed held limit least (gets a owed limit d' c l x) d' c l x) e2
+        (subst (λ l. Allowed a owed held limit least (gets a owed limit d' c' l x) d' c' l x) e3
+          (subst (λ x. Allowed a owed held limit least (gets a owed limit d' c' l' x) d' c' l' x) e4 base)))
+  where
+    split : (m f g q r s t : Bool)
+        → m && f && g && q && r && s && t ≡ true
+        → (m ≡ true) × (f ≡ true) × (g ≡ true) × (q ≡ true) × (r ≡ true) × (s ≡ true) × (t ≡ true)
+    split m f g q r s t h = (grind_qf h, grind_qf h, grind_qf h, grind_qf h, grind_qf h, grind_qf h, grind_qf h)
+
+    parts : (d c : Entry) (l : Loan) (x : Collateral)
+        → ltb 0 d.amount && ltb 0 c.amount ≡ true
+        → local-may-liquidate a
+            && l.price.fresh
+            && x.price.fresh
+            && ltb 0 (pay l.pool.index d.amount (local-terms a d c l x limit).most).cleared
+            && ltb 0 (gets a owed limit d c l x)
+            && leb (least * (pay l.pool.index d.amount (local-terms a d c l x limit).most).cost)
+              (gets a owed limit d c l x * limit)
+            && (eqb (gets a owed limit d c l x) c.amount
+              || enoughLeft l.pool (d.amount - (pay l.pool.index d.amount (local-terms a d c l x limit).most).cleared)) ≡ true
+        → Allowed a owed held limit least (gets a owed limit d c l x) d c l x
+    parts d c l x some-of all =
+        let s : _ = split _ _ _ _ _ _ _ all in
+        record {
+          owes = grind_qf some-of;
+          holds = grind_qf some-of;
+          may = s.0;
+          fresh-debt = s.1;
+          fresh-held = s.2;
+          clears = grind_qf s.3;
+          buys = grind_qf s.4;
+          enough = grind_qf s.5;
+          rest = s.6;
+        }
+
+-- Money that comes in, and loans
+
+six : (m f g q r s : Bool)
+    → m && f && g && q && r && s ≡ true
+    → (m ≡ true) × (f ≡ true) × (g ≡ true) × (q ≡ true) × (r ≡ true) × (s ≡ true)
+six m f g q r s h = (grind_qf h, grind_qf h, grind_qf h, grind_qf h, grind_qf h, grind_qf h)
+
+seven : (m n f g q r s : Bool)
+    → m && n && f && g && q && r && s ≡ true
+    → (m ≡ true) × (n ≡ true) × (f ≡ true) × (g ≡ true) × (q ≡ true) × (r ≡ true) × (s ≡ true)
+seven m n f g q r s h = (grind_qf h, grind_qf h, grind_qf h, grind_qf h, grind_qf h, grind_qf h, grind_qf h)
+
+-- What a lender gets, and the shares of the pool after it
+unfoldable pub minted : Pool → ℕ → ℕ
+minted b a = cond (eqb b.shares 0) (a - DEAD) (a * b.shares / ceilDiv (entryBook b) ONE)
+
+-- What the code works out in two ways
+pub minted_is : (b : Pool) (a all credited : ℕ)
+    → ((b.shares ≡ 0) × (all ≡ a) × (credited ≡ a - DEAD))
+      ⊎ ((0 < b.shares)
+        × (0 < ceilDiv (entryBook b) ONE)
+        × (all ≡ a * b.shares / ceilDiv (entryBook b) ONE)
+        × (credited ≡ all))
+    → (credited ≡ minted b a) × (b.shares + all ≡ cond (eqb b.shares 0) a (b.shares + minted b a))
+unfolding minted
+minted_is b a all credited way = elim way [
+  | inl f ↦
+    let first : eqb b.shares 0 ≡ true = grind_qf in
+    rw first (f.2, omega (f.0, f.1))
+  | inr f ↦
+    let later : eqb b.shares 0 ≡ false = grind_qf in
+    rw later (f.3 ∙ f.2, ap (λ n. b.shares + n) f.2)
+]
+
+pub supply_asks : (b : Pool) (a least : ℕ) {y : Pool × ℕ}
+    → ONE ≤ b.index
+    → local-supply b a least ≡ some y
+    → (0 < minted b a)
+      × (least ≤ minted b a)
+      × (closed b ≡ false)
+      × (0 < b.shares → 0 < ceilDiv (entryBook b) ONE)
+      × (ceilDiv (grossBook (record b { cash = b.cash + a })) ONE ≤ MAX-BOOK)
+      × (cond (eqb b.shares 0) a (b.shares + minted b a) ≤ MAX-SHARES)
+      × (b.cash + a + (b.performing + b.flagged) ≤ MAX-BOOK)
+unfolding local-supply minted grossBook
+supply_asks b a least big accepts =
+    let book-after : ℕ = grossBook (record b {
+      cash = b.cash + a;
+      shares = cond (eqb b.shares 0) a (b.shares + minted b a);
+      room = roomier b.room a;
+      vault = b.vault + a;
+    }) in
+    let all : _ = six (ltb 0 (minted b a)) (leb least (minted b a)) (not (closed b))
+      (eqb b.shares 0 || ltb 0 (entryBook b)) (leb (ceilDiv book-after ONE) MAX-BOOK)
+      (leb (cond (eqb b.shares 0) a (b.shares + minted b a)) MAX-SHARES) (guard_spec _ accepts).0 in
+    let book : ℕ = (b.cash + a) * ONE + (b.performing + b.flagged) * b.index in
+    let up : _ = ceilDiv_bounds book ONE omega in
+    let debt : (b.performing + b.flagged) * ONE ≤ (b.performing + b.flagged) * b.index = grind big in
+    let most : ceilDiv book ONE ≤ MAX-BOOK = grind_qf all.4 in
+    (grind_qf all.0, grind_qf all.1, grind_qf all.2, λ some-shares. worth some-shares all.3, most, grind_qf all.5,
+      omega (up.0, debt, most))
+  where
+    worth : 0 < b.shares
+        → eqb b.shares 0 || ltb 0 (entryBook b) ≡ true
+        → 0 < ceilDiv (entryBook b) ONE
+    worth some-shares h =
+        let more : 0 < entryBook b = grind_qf (some-shares, h) in
+        omega (more, (ceilDiv_bounds (entryBook b) ONE omega).0)
+
+pub put_asks : (es : List Entry) (slot k a : ℕ) (e : Entry) {y : List Entry}
+    → get_elem? es slot ≡ some e
+    → put es slot k a ≡ some y
+    → (eqb e.amount 0 || eqb e.asset k ≡ true)
+      × ((i : ℕ) (x : Entry) → (i ≡ slot → ⊥) → get_elem? es i ≡ some x → amountIn k x ≡ 0)
+unfolding put
+put_asks es slot k a e at accepts =
+    let (x, at-x, run) = bind_spec (get_elem? es slot) _ accepts in
+    let same : x ≡ e = some_injective (sym at-x ∙ at) in
+    let rest : List Entry = set es slot (record { asset = k; amount = 0 }) in
+    let all : _ = (guard_spec ((eqb x.amount 0 || eqb x.asset k) && eqb (sumOf (amountIn k) rest) 0) run).0 in
+    let none : sumOf (amountIn k) rest ≡ 0 = grind_qf all in
+    let fits : eqb x.amount 0 || eqb x.asset k ≡ true = grind_qf all in
+    (subst (λ (x : Entry). eqb x.amount 0 || eqb x.asset k ≡ true) same fits,
+      λ i z other at-z. omega (none, le_sumOf (amountIn k) rest i z (get_set_other es slot i _ other ∙ at-z)))
+
+pub deposit_asks : (p : Portfolio) (l : Listing) (slot k amount : ℕ) {y : Portfolio × Listing}
+    → local-deposit p l slot k amount ≡ some y
+    → (0 < amount)
+      × (l.total + amount ≤ l.cap)
+      × ((held : List Entry) × (put p.held slot k amount ≡ some held))
+unfolding local-deposit
+deposit_asks p l slot k amount accepts =
+    let (held, is, run) = bind_spec (put p.held slot k amount) _ accepts in
+    let all : _ = (guard_spec (ltb 0 amount && leb (l.total + amount) l.cap) run).0 in
+    (grind_qf all, grind_qf all, (held, is))
+
+pub record Lent (a : Standing) (slot k amount : ℕ) (l : Loan) : Type 0 where
+  pub debts : List Entry
+  pub e : Entry
+  pub placed : put a.portfolio.debts slot k (ceilDiv (amount * ONE) l.pool.index) ≡ some debts
+  pub at-e : get_elem? debts slot ≡ some e
+  pub some-of : 0 < amount
+  pub cash : amount ≤ l.pool.cash
+  pub room : amount ≤ l.pool.room
+  pub no-flag : a.portfolio.flag ≡ false
+  pub least : l.pool.minDebt ≤ owedAt l.pool.index e.amount
+  pub cap : owedAt l.pool.index (debtShares l.pool + ceilDiv (amount * ONE) l.pool.index) + l.pool.lost ≤ l.pool.debtCap
+  pub may : local-may-leave (record a {
+      portfolio = record a.portfolio { debts = debts };
+      loans = set a.loans slot (with-pool (advance amount (ceilDiv (amount * ONE) l.pool.index)) l);
+    }) ≡ true
+
+pub borrow_asks : (a : Standing) (slot k amount : ℕ) (l : Loan) {y : Standing}
+    → get_elem? a.loans slot ≡ some l
+    → local-borrow a slot k amount ≡ some y
+    → Lent a slot k amount l
+unfolding local-borrow
+borrow_asks a slot k amount l at accepts =
+    let (x, at-x, run) = bind_spec (get_elem? a.loans slot) _ accepts in
+    let s : ℕ = ceilDiv (amount * ONE) x.pool.index in
+    let (debts, placed, run1) = bind_spec (put a.portfolio.debts slot k s) _ run in
+    let (e, at-e, run2) = bind_spec (get_elem? debts slot) _ run1 in
+    let all : _ = seven (ltb 0 amount) (leb amount x.pool.cash) (leb amount x.pool.room) (not a.portfolio.flag)
+      (leb x.pool.minDebt (owedAt x.pool.index e.amount))
+      (leb (owedAt x.pool.index (debtShares x.pool + s) + x.pool.lost) x.pool.debtCap)
+      (local-may-leave (record a {
+        portfolio = record a.portfolio { debts = debts };
+        loans = set a.loans slot (with-pool (advance amount s) x);
+      })) (guard_spec _ run2).0 in
+    subst (λ x. Lent a slot k amount x) (some_injective (sym at-x ∙ at)) (record {
+      debts = debts;
+      e = e;
+      placed = placed;
+      at-e = at-e;
+      some-of = grind_qf all.0;
+      cash = grind_qf all.1;
+      room = grind_qf all.2;
+      no-flag = grind_qf all.3;
+      least = grind_qf all.4;
+      cap = grind_qf all.5;
+      may = all.6;
+    })
+
+-- If the code hasn't read the loan yet
+pub borrow_place : (a : Standing) (slot k amount : ℕ) {y : Standing}
+    → local-borrow a slot k amount ≡ some y
+    → (l : Loan) × (get_elem? a.loans slot ≡ some l) × Lent a slot k amount l
+unfolding local-borrow
+borrow_place a slot k amount accepts =
+    let (l, at, run) = bind_spec (get_elem? a.loans slot) _ accepts in
+    (l, at, borrow_asks a slot k amount l at accepts)
+
+-- An index of 1 or more: so many shares are worth at least as many atoms.
+pub shares_within : (index s cap : ℕ) → ONE ≤ index → owedAt index s ≤ cap → s ≤ cap
+unfolding owedAt
+shares_within index s cap big h =
+    let up : _ = ceilDiv_bounds (s * index) ONE omega in
+    let least : s * ONE ≤ s * index = grind big in
+    omega (up.0, least, h)

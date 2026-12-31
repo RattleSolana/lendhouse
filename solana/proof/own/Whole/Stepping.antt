@@ -1,0 +1,256 @@
+-- One step of the machine: words stay words, and only bytes that the instruction may write change.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Loaded use Text, sign_extend
+from Rattle.assembler.specs.Machine use byte_count, is_negative, load, signed_shr, stored
+from RattleFunction.Processor use Access, plain, reads, writes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleMiniProof.Solana.Effects use stored_is_written
+from RattleMiniProof.Solana.Running use AllPass, Allows, GoesOn
+use SolanaMachine.Machine as M
+from SolanaMachine.Machine use Core, Goes, Operation, Outcome, Saved, Slot, Step
+from native.Bits use bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.Bool use eqb, ltb
+from native.Nat use div-le_self, mod-le
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub AreWords : (ℕ → ℕ) → Type 0
+AreWords register = (r : ℕ) → register r < 2 ^ 64
+
+abbrev pub HaveWords : List Saved → Type 0
+HaveWords [] = Unit
+HaveWords (first ∷ rest) = AreWords first.register × HaveWords rest
+
+-- The real machine can't hold anything else.
+pub record IsReal (s : Core) : Type 0 where
+  pub registers : AreWords s.register
+  pub calls : HaveWords s.calls
+  pub bytes : (address : ℕ) → s.bytes address < 256
+
+number-lt : (n : ℕ) → sign_extend 32 n < 2 ^ 64
+unfolding sign_extend
+number-lt n =
+    by_test (ltb (n % 2 ^ 32) (2 ^ 31)) (λ low. rw low (omega only)) λ high. rw high (omega only)
+
+alu-lt : (op : M.Alu) (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → M.alu_word op a b < 2 ^ 64
+unfolding signed_shr
+alu-lt M.add _ _ _ _ = omega only
+alu-lt M.subtract _ _ _ _ = omega only
+alu-lt M.multiply _ _ _ _ = omega only
+alu-lt M.divide a b small _ = omega only (div-le_self a b, small)
+alu-lt M.remainder a b small _ = omega only (mod-le a b, small)
+alu-lt M.or a b small small_b = bit_or-lt-two-pow 64 a b small small_b
+alu-lt M.and a b small _ = omega only (bit_and-le_left a b, small)
+alu-lt M.xor a b small small_b = bit_xor-lt-two-pow 64 a b small small_b
+alu-lt M.shift_left _ _ _ _ = omega only
+alu-lt M.shift_right a b small _ = omega only (div-le_self a (2 ^ (b % 64)), small)
+alu-lt M.move _ _ _ small_b = small_b
+alu-lt M.shift_right_signed a b small _ =
+    by_test (is_negative a) (λ negative. rw negative (omega only))
+      λ positive. rw positive (omega only (div-le_self a (2 ^ (b % 64)), small))
+
+set-lt : (r word : ℕ) (s : Core) → IsReal s → word < 2 ^ 64 → IsReal (M.set_register r word s)
+set-lt r word s real is_word = record {
+  registers = λ other.
+      by_test (eqb other r) (λ same. rw same is_word) λ differs. rw differs (real.registers other);
+  calls = real.calls;
+  bytes = real.bytes;
+}
+
+operand-lt : (by_register : Bool) (it : Slot) (s : Core) → IsReal s → M.operand by_register it s < 2 ^ 64
+operand-lt true it s real = real.registers it.from
+operand-lt false it _ _ = number-lt it.number
+
+stored-lt : (count address word : ℕ) (s : Core) → IsReal s → IsReal (M.set_bytes count address word s)
+unfolding stored
+stored-lt count address word s real = record {
+  registers = real.registers;
+  calls = real.calls;
+  bytes = each count address word;
+}
+  where
+    each : (count address word a : ℕ) → stored count address word s.bytes a < 256
+    each zero _ _ a = real.bytes a
+    each (suc count) address word a =
+        by_test (eqb a address) (λ here. rw here (omega only))
+          λ elsewhere. rw elsewhere (each count (address + 1) (word / 256) a)
+
+load_fits : (w : Width) (address : ℕ) (bytes : ℕ → ℕ) → load (byte_count w) address bytes < 2 ^ 64
+load_fits Bits8 address bytes = omega only (load-lt 1 address bytes)
+load_fits Bits16 address bytes = omega only (load-lt 2 address bytes)
+load_fits Bits32 address bytes = omega only (load-lt 4 address bytes)
+load_fits Bits64 address bytes = omega only (load-lt 8 address bytes)
+
+-- What an outcome's next state keeps, if there is one
+abbrev pub KeepsReal : Core → Outcome → Type 0
+KeepsReal _ (M.goes _ after) = IsReal after
+KeepsReal _ _ = Unit
+
+back_is_real : (calls : List Saved) (s : Core) → s.calls ≡ calls → IsReal s → KeepsReal s (M.returned calls s)
+back_is_real [] _ _ _ = tt
+back_is_real (last ∷ others) s same real =
+    let saved = rw same at real.calls in
+    record {
+      registers = λ r.
+          by_test (M.is_kept r) (λ kept. rw kept (saved.0 r)) λ not_kept. rw not_kept (real.registers r);
+      calls = saved.1;
+      bytes = real.bytes;
+    }
+
+perform_is_real : (o : Operation) (it : Slot) (more next : ℕ) (s : Core)
+    → it.number < 2 ^ 32
+    → more < 2 ^ 32
+    → IsReal s
+    → KeepsReal s (M.perform o it more next s)
+perform_is_real (M.alu op by_register) it _ next s _ _ real =
+    let b = M.operand by_register it s in
+    by_test (M.is_division op && eqb b 0) (λ fails. rw fails tt)
+      λ goes. rw goes (
+        set-lt it.to (M.alu_word op (s.register it.to) b) s real
+          (alu-lt op (s.register it.to) b (real.registers it.to) (operand-lt by_register it s real)))
+perform_is_real M.move_low it _ _ s _ _ real =
+    set-lt it.to (s.register it.from % 2 ^ 32) s real (omega only)
+perform_is_real M.load_long it more _ s low high real =
+    set-lt it.to (it.number + 2 ^ 32 * more) s real (omega only (low, high))
+perform_is_real (M.loads w) it _ _ s _ _ real =
+    set-lt it.to _ s real (load_fits w (M.effective (s.register it.from) it) s.bytes)
+perform_is_real (M.stores w) it _ _ s _ _ real = stored-lt (byte_count w) _ _ s real
+perform_is_real (M.stores_number w) it _ _ s _ _ real = stored-lt (byte_count w) _ _ s real
+perform_is_real M.jumps _ _ _ _ _ _ real = real
+perform_is_real (M.jumps_if _ _) _ _ _ _ _ _ real = real
+perform_is_real M.calls_register it _ next s _ _ real = record {
+  registers = λ r.
+      by_test (eqb r 10) (λ here. rw here (omega only)) λ elsewhere. rw elsewhere (real.registers r);
+  calls = (real.registers, real.calls);
+  bytes = real.bytes;
+}
+perform_is_real M.calls_number it _ _ s _ _ _ =
+    by_test (eqb it.from 0) (λ asks. rw asks tt) λ unknown. rw unknown tt
+perform_is_real M.leaves _ _ _ s _ _ real = back_is_real s.calls s refl real
+perform_is_real M.fails_at_once _ _ _ _ _ _ _ = tt
+perform_is_real M.other _ _ _ _ _ _ _ = tt
+
+-- ---- Which bytes change
+
+-- An outcome's next state differs only where the access may write.
+abbrev pub ChangesOnly : (may_write : (address : ℕ) → Bool) → Core → Outcome → Type 0
+ChangesOnly may_write s (M.goes _ after) =
+    (address : ℕ) → (after.bytes address ≡ s.bytes address) ⊎ (may_write address ≡ true)
+ChangesOnly _ _ _ = Unit
+
+mod _ (readable writable : (address : ℕ) → Bool) where
+  stores_only : (count address word : ℕ) (s : Core)
+      → AllPass writable (range address count)
+      → (a : ℕ) → (stored count address word s.bytes a ≡ s.bytes a) ⊎ (writable a ≡ true)
+  stores_only count address word s pass a =
+      by_test (in_range (range address count) a)
+        (λ inside. inr (pass.each a (grind_qf only inside) (grind_qf only inside)))
+        λ outside. inl (stored_is_written count address word s.bytes a ∙ rw outside refl)
+
+  back_changes : (calls : List Saved) (s : Core) → ChangesOnly writable s (M.returned calls s)
+  back_changes [] _ = tt
+  back_changes (_ ∷ _) _ = λ _. inl refl
+
+  perform_changes : (o : Operation) (it : Slot) (more next : ℕ) (s : Core)
+      → GoesOn (plain readable writable) s (M.access_by o it s) (M.perform o it more next s)
+      → ChangesOnly writable s (M.perform o it more next s)
+  perform_changes (M.alu op by_register) it _ _ s _ =
+      by_test (M.is_division op && eqb (M.operand by_register it s) 0) (λ fails. rw fails tt)
+        λ goes. rw goes λ _. inl refl
+  perform_changes M.move_low _ _ _ _ _ = λ _. inl refl
+  perform_changes M.load_long _ _ _ _ _ = λ _. inl refl
+  perform_changes (M.loads _) _ _ _ _ _ = λ _. inl refl
+  perform_changes (M.stores w) it _ _ s may = stores_only (byte_count w) _ _ s may
+  perform_changes (M.stores_number w) it _ _ s may = stores_only (byte_count w) _ _ s may
+  perform_changes M.jumps _ _ _ _ _ = λ _. inl refl
+  perform_changes (M.jumps_if _ _) _ _ _ _ _ = λ _. inl refl
+  perform_changes M.calls_register _ _ _ _ _ = λ _. inl refl
+  perform_changes M.calls_number it _ _ _ _ =
+      by_test (eqb it.from 0) (λ asks. rw asks tt) λ unknown. rw unknown tt
+  perform_changes M.leaves _ _ _ s _ = back_changes s.calls s
+  perform_changes M.fails_at_once _ _ _ _ _ = tt
+  perform_changes M.other _ _ _ _ _ = tt
+
+  -- The two system calls that a command makes
+  answers : (call : M.SystemCall) (s after : Core)
+      → IsReal s
+      → elim call as (λ _. Type 0) [
+          | M.moves_bytes ↦
+              Allows (plain readable writable) (some (reads (range (s.register 2) (s.register 3))))
+              × Allows (plain readable writable) (some (writes (range (s.register 1) (s.register 3))))
+          | M.fills_bytes ↦
+              Allows (plain readable writable) (some (writes (range (s.register 1) (s.register 3))))
+          | _ ↦ ⊥
+        ]
+      → M.MayAnswer call s after
+      → IsReal after
+        × ((address : ℕ) → (after.bytes address ≡ s.bytes address) ⊎ (writable address ≡ true))
+  answers M.aborts _ _ _ never _ = absurd never
+  answers (M.other_call _) _ _ _ never _ = absurd never
+  answers M.moves_bytes s after real may it =
+      (record {
+          registers = it.are_words;
+          calls = subst HaveWords (sym it.calls) real.calls;
+          bytes = λ a.
+              rw it.bytes (
+                by_test (in_range (range (s.register 1) (s.register 3)) a)
+                  (λ here. rw here (real.bytes _)) λ elsewhere. rw elsewhere (real.bytes a));
+        },
+        λ a.
+          rw it.bytes (
+            by_test (in_range (range (s.register 1) (s.register 3)) a)
+              (λ here. inr (may.1.each a (grind_qf only here) (grind_qf only here)))
+              λ elsewhere. inl (rw elsewhere refl)))
+  answers M.fills_bytes s after real may it =
+      (record {
+          registers = it.are_words;
+          calls = subst HaveWords (sym it.calls) real.calls;
+          bytes = λ a.
+              rw it.bytes (
+                by_test (in_range (range (s.register 1) (s.register 3)) a)
+                  (λ here. rw here (omega only)) λ elsewhere. rw elsewhere (real.bytes a));
+        },
+        λ a.
+          rw it.bytes (
+            by_test (in_range (range (s.register 1) (s.register 3)) a)
+              (λ here. inr (may.each a (grind_qf only here) (grind_qf only here)))
+              λ elsewhere. inl (rw elsewhere refl)))
+
+  -- A step that keeps to its rights
+  goes_well : (outcome : Outcome) (access : Option Access) (s after : Core) (counter : ℕ)
+      → IsReal s
+      → GoesOn (plain readable writable) s access outcome
+      → KeepsReal s outcome
+      → ChangesOnly writable s outcome
+      → Goes outcome s counter after
+      → IsReal after
+        × ((address : ℕ) → (after.bytes address ≡ s.bytes address) ⊎ (writable address ≡ true))
+  goes_well (M.goes _ new) _ _ after _ _ _ is_real changes (_, same) =
+      (subst IsReal (sym same) is_real, λ a. rw same (changes a))
+  goes_well (M.asks hash _) _ s after _ real may _ _ (_, answer) =
+      answers (M.system_call_of hash) s after real may answer
+  goes_well (M.ends _) _ _ _ _ _ never _ _ _ = absurd never
+  goes_well M.fails _ _ _ _ _ never _ _ _ = absurd never
+  goes_well M.unknown _ _ _ _ _ never _ _ _ = absurd never
+
+  pub step_keeps : (text : Text) (pc counter : ℕ) (s after : Core)
+      → IsReal s
+      → GoesOn (plain readable writable) s (M.access_of text pc s) (M.outcome text pc s)
+      → Step text (pc, s) (counter, after)
+      → IsReal after
+        × ((address : ℕ) → (after.bytes address ≡ s.bytes address) ⊎ (writable address ≡ true))
+  unfolding M.outcome M.operation_of
+  step_keeps text pc counter s after real may step =
+      let it = M.slot_at text pc in
+      let o = M.operation_of it.operation in
+      let more = (M.slot_at text (pc + 8)).number in
+      goes_well (M.outcome text pc s) (M.access_of text pc s) s after counter real may
+        (perform_is_real o it more (pc + 8) s (omega only) (omega only) real)
+        (perform_changes o it more (pc + 8) s may) step

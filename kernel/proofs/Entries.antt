@@ -1,0 +1,138 @@
+-- Entries of a portfolio, deposits and repayments of `ledger.rs`, as the model has them
+from RattleGenerated.Prelude use ThisTarget
+mod Entries ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kernel.specs as specs
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.kernel.crate.needs use
+    ledger-impl-Portfolio-deposit-returns-goal, ledger-impl-Portfolio-repay-returns-goal,
+    ledger-is_empty-loop-i-preserved-goal, ledger-is_empty-returns-goal,
+    ledger-is_empty-returns-then-amount-ne0-goal, ledger-put-returns-goal
+from Rattle.kernel.specs.Facts use ok_same
+from Rattle.kernel.types use ledger-Entry
+from RattleGenerated.Prelude use Some
+from lendhouse.Lists use get_map
+from lendhouse.Code use deposit_runs, empty_next, empty_stop, none_elsewhere, repay_runs
+from lendhouse.Spec use Entry, amountIn, cost, enoughLeft, free, isEmpty, put, sumOf
+from lendhouse.Lists use get_inside, map_there
+from native.Bool use eqb
+from native.List use get_elem?, length, length-map, map-set, set, take
+from std.Bool use not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+entries_of : List ledger-Entry → List Entry
+entries_of es = map specs.entry es
+
+all-taken : {A : Type 0} (xs : List A) (n : ℕ) → length xs ≤ n → take n xs ≡ xs
+all-taken [] n h = grind
+all-taken (x ∷ xs) zero h = absurd (omega h)
+all-taken (x ∷ xs) (suc n) h = ap (λ l. x ∷ l) (all-taken xs n (omega h))
+
+pub ledger-is_empty-loop-i-preserved {𝓁} : ledger-is_empty-loop-i-preserved-goal {𝓁}
+ledger-is_empty-loop-i-preserved known =
+    rw known.i.is
+      (omega (known.loop-i-test.is, known.len.ensures.value),
+        next (empty_next (map specs.entry known.args.entries.now) known.loop-i.i (specs.entry known.element-entries.value)
+          (map_there specs.entry known.args.entries.now known.loop-i.i known.element-entries.value known.element-entries.is)))
+  where
+    next : isEmpty (take (suc known.loop-i.i) (map specs.entry known.args.entries.now))
+          ≡ (isEmpty (take known.loop-i.i (map specs.entry known.args.entries.now)) && eqb known.element-entries.value.amount 0)
+        → isEmpty (take (known.loop-i.i + 1) (map specs.entry known.args.entries.now)) ≡ true
+    next h = grind_qf (h, known.loop-i.invariant.1, known.if-amount-ne0.is)
+
+pub ledger-is_empty-returns-then-amount-ne0 {𝓁} : ledger-is_empty-returns-then-amount-ne0-goal {𝓁}
+ledger-is_empty-returns-then-amount-ne0 known =
+    sym (empty_stop (map specs.entry known.args.entries.now) known.loop-i.i (specs.entry known.element-entries.value)
+      (map_there specs.entry known.args.entries.now known.loop-i.i known.element-entries.value known.element-entries.is)
+      (omega known.if-amount-ne0.is))
+
+pub ledger-is_empty-returns {𝓁} : ledger-is_empty-returns-goal {𝓁}
+ledger-is_empty-returns known =
+    let all : length (map specs.entry known.args.entries.now) ≤ known.loop-i.i =
+      omega (length-map known.args.entries.now specs.entry, known.len.ensures.value, known.loop-i-test.is) in
+    sym (ap isEmpty (sym (all-taken _ known.loop-i.i all)) ∙ known.loop-i.invariant.1)
+
+-- What `put` does, from what its checks have found
+puts : (es : List ledger-Entry) (place asset amount : ℕ) (old : ledger-Entry)
+    → get_elem? es place ≡ Some old
+    → (old.amount ≡ 0) ⊎ (old.asset ≡ asset)
+    → ((j : ℕ) (e : ledger-Entry)
+      → get_elem? es j ≡ some e
+      → (j ≡ place) ⊎ (e.amount ≡ 0) ⊎ (e.asset ≡ asset → ⊥))
+    → put (map specs.entry es) place asset amount
+      ≡ some (map specs.entry (set es place record { asset = asset; amount = old.amount + amount }))
+unfolding put
+puts es place asset amount old at free others =
+    rw (map_there specs.entry es place old at, passes)
+      (ap some (sym (map-set specs.entry es place _)))
+  where
+    none-left : sumOf (amountIn asset) (set (map specs.entry es) place (record { asset = asset; amount = 0 })) ≡ 0
+    none-left = none_elsewhere (map specs.entry es) place asset λ i e there other.
+      let (x, at-x, is) = get_map specs.entry es i e there in
+      elim (others i x at-x) [
+        | inl same ↦ absurd (other (ap some (sym same)))
+        | inr (inl zero-amount) ↦ inl (rw (sym is) zero-amount)
+        | inr (inr differs) ↦ inr (rw (sym is) (grind_qf differs))
+      ]
+
+    passes : (eqb old.amount 0 || eqb old.asset asset)
+          && eqb (sumOf (amountIn asset) (set (map specs.entry es) place (record { asset = asset; amount = 0 }))) 0
+        ≡ true
+    passes = elim free [ inl a ↦ grind_qf (a, none-left) | inr b ↦ grind_qf (b, none-left) ]
+
+pub ledger-put-returns {𝓁} : ledger-put-returns-goal {𝓁}
+ledger-put-returns known is =
+    rw (known.end-entries, known.plus.ensures.ok _ known.in_ok-plus.is)
+      (puts known.args.entries.old known.args.place known.args.asset known.args.amount known.element-entries.value
+        known.element-entries.is
+        (elim known.after-if-amount-eq0.branch [
+          | inl way ↦ elim way.after-if-amount-eq0-2.branch [
+            | inl a ↦ inl a.if-amount-eq0.is
+            | inr b ↦ inr b.if-asset-asset.is
+          ]
+          | inr way ↦ absurd (grind_qf (known.check-2.ensures.ok known.in_ok-check-2.is, way.value-is))
+        ])
+        (λ j e at. known.loop-i.invariant.2 j e
+          (omega (known.loop-i-test.is, known.len-2.ensures.value, get_inside known.args.entries.old j e at)) at))
+
+pub ledger-impl-Portfolio-deposit-returns {𝓁} : ledger-impl-Portfolio-deposit-returns-goal {𝓁}
+ledger-impl-Portfolio-deposit-returns known new o is =
+    let total : _ = known.plus-total.ensures.ok _ known.in_ok-total.is in
+    let cap : known.in_ok-total.field-0 ≤ known.args.listing.cap = grind_qf (known.check-2.ensures.ok known.in_ok-check-2.is) in
+    let pos : 0 < known.args.amount = grind_qf (known.check.ensures.ok known.in_ok-check.is) in
+    let moved : known.args.listing.total + o.surplus + known.args.amount
+        ≡ known.args.listing.total + known.args.amount + o.surplus = omega in
+    rw (sym (ok_same is), known.end-self, total, sym moved)
+      (deposit_runs (specs.portfolio known.args.self.old) (specs.listing o known.args.listing) known.args.place
+        known.args.asset known.args.amount (map specs.entry known.borrow-put.new) pos
+        (known.put.ensures.value known.in_ok-put.is) (omega (total, cap)))
+
+pub ledger-impl-Portfolio-repay-returns {𝓁} : ledger-impl-Portfolio-repay-returns-goal {𝓁}
+ledger-impl-Portfolio-repay-returns known new cost o is =
+    let both : _ = ok_same is in
+    let (paid, limit, less, clears) = known.payment-payment.ensures.value _ known.in_ok-payment.is in
+    let owed : 0 < known.element-self-debts.value.amount = grind_qf (known.check-2.ensures.ok known.in_ok-check-2.is) in
+    let (left, _) = known.minus-left.ensures.ok _ known.in_ok-left.is in
+    let enough : enoughLeft (specs.pool o known.args.pool) known.in_ok-left.field-0 ≡ true =
+      sym (known.enough_left.ensures.value o) ∙ known.check-3.ensures.ok known.in_ok-check-3.is in
+    let pool : _ = known.collect-pool.ensures.value _ o known.in_ok-pool.is in
+    let after : List Entry = map specs.entry
+      (set known.args.self.old.debts known.args.place record {
+        asset = known.element-self-debts.value.asset;
+        amount = known.in_ok-left.field-0;
+      }) in
+    let flag : known.after-if-flag.value ≡ known.args.self.old.flag && not (isEmpty after) =
+      elim known.after-if-flag.branch [
+        | inl way ↦ grind_qf (way.value-is, way.if-flag.is, way.owes.ensures.value, way.if-owes.is)
+        | inr way ↦ elim way.not-then-flag.branch [
+          | inl a ↦ grind_qf (way.value-is, a.if-flag.is)
+          | inr b ↦ grind_qf (way.value-is, b.if-flag.is, b.owes.ensures.value, b.if-owes.is)
+        ]
+      ] in
+    rw (sym (ap (λ x. x.0) both), sym (ap (λ x. x.1) both), pool, known.end-self, flag, map-set specs.entry known.args.self.old.debts known.args.place _, left)
+      (repay_runs (specs.portfolio known.args.self.old) (specs.pool o known.args.pool) known.args.place known.args.limit
+        (specs.entry known.element-self-debts.value) (specs.payment known.in_ok-payment.field-0)
+        (map_there specs.entry known.args.self.old.debts known.args.place known.element-self-debts.value known.element-self-debts.is) paid (clears owed) (rw (sym left) enough))

@@ -1,0 +1,787 @@
+-- The cross-margin kernel: the pure specification of docs/kernel.md, revision 12.
+--
+-- A model over ℕ of one book of loans. It says nothing about a compiled program by itself.
+--
+-- Listings and pools are functions of their number, so an operation on all the pools that a
+-- portfolio owes changes them pointwise. An operation that must fail gives `none`. Who asks, and
+-- what tokens people have themselves, is left out. Fixed-width overflow is not modelled: the executable
+-- rejects it, and Bounds.antt is to show that it doesn't occur.
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- Constants
+
+abbrev pub BPS : ℕ
+BPS = 10000
+
+-- The debt index at creation, 2^48, and where interest stops, 2^55.
+abbrev pub ONE : ℕ
+ONE = 281474976710656
+
+abbrev pub MAX-INDEX : ℕ
+MAX-INDEX = 36028797018963968
+
+-- Prices are quote units for an atom, times 2^24, and below 2^56.
+abbrev pub PRICE-ONE : ℕ
+PRICE-ONE = 16777216
+
+abbrev pub PRICE-BOUND : ℕ
+PRICE-BOUND = 72057594037927936
+
+abbrev pub RATE-ONE : ℕ
+RATE-ONE = 1000000000000
+
+-- Shares of a pool that nobody owns.
+abbrev pub DEAD : ℕ
+DEAD = 1000
+
+abbrev pub U64MAX : ℕ
+U64MAX = 18446744073709551615
+
+-- The most atoms that a pool may have and be owed after a supply, 2^62.
+abbrev pub MAX-BOOK : ℕ
+MAX-BOOK = 4611686018427387904
+
+-- The most shares that a pool may have after a supply, 2^63.
+abbrev pub MAX-SHARES : ℕ
+MAX-SHARES = 9223372036854775808
+
+-- The most that a reserve may be, in atoms times ONE. No pool gets there.
+abbrev pub MAX-RESERVE : ℕ
+MAX-RESERVE = 2 ^ 122
+
+-- State
+
+-- What is known of a price. `formed` is that there is one at all, and `settled` that the price
+-- hasn't jumped lately.
+pub record Quote : Type 0 where
+  pub formed : Bool
+  pub low : ℕ
+  pub high : ℕ
+  pub time : ℕ
+  pub settled : Bool
+
+pub record Listing : Type 0 where
+  pub quote : Quote
+  pub maxPrice : ℕ
+  pub maxAge : ℕ
+  pub expiry : ℕ
+  pub initial : ℕ
+  pub maintenance : ℕ
+  pub bonus : ℕ
+  pub leastBonus : ℕ  -- what is left of it for whoever can't pay all that they owe
+  pub cap : ℕ
+  pub total : ℕ
+  pub vault : ℕ
+
+pub record Pool : Type 0 where
+  pub quote : Quote
+  pub maxPrice : ℕ
+  pub maxAge : ℕ
+  pub expiry : ℕ
+  pub weight : ℕ
+  pub base : ℕ
+  pub kink : ℕ
+  pub slope1 : ℕ
+  pub slope2 : ℕ
+  pub debtCap : ℕ
+  pub lossLimit : ℕ
+  pub minDebt : ℕ
+  pub cut : ℕ  -- what goes to the reserve, in basis points of the interest
+  pub outflow : ℕ  -- the most atoms by which a window may leave the pool with less cash
+  pub window : ℕ  -- how long that is, in seconds
+  pub cash : ℕ
+  pub performing : ℕ  -- the debt shares of portfolios without a flag
+  pub flagged : ℕ  -- and of those with one
+  pub lost : ℕ  -- atoms ever written off
+  pub reserve : ℕ  -- atoms times ONE that are nobody's, and pay losses first
+  pub index : ℕ
+  pub shares : ℕ
+  pub lastTime : ℕ
+  pub room : ℕ  -- the atoms that may still go in the window of `lastTime`
+  pub vault : ℕ
+
+-- An amount of collateral, with its listing, or debt shares, with their pool. Free if `amount` is 0.
+pub record Entry : Type 0 where
+  pub asset : ℕ
+  pub amount : ℕ
+
+pub record Portfolio : Type 0 where
+  pub held : List Entry
+  pub debts : List Entry
+  pub flag : Bool
+
+pub record Stake : Type 0 where
+  pub pool : ℕ
+  pub shares : ℕ
+
+pub record World : Type 0 where
+  pub listings : ℕ → Listing
+  pub pools : ℕ → Pool
+  pub portfolios : List Portfolio
+  pub stakes : List Stake
+  pub now : ℕ
+
+-- Arithmetic
+
+unfoldable pub ceilDiv : ℕ → ℕ → ℕ
+ceilDiv a b = (a + b - 1) / b
+
+abbrev pub update {ℓ} : {A : Type ℓ} → (ℕ → A) → ℕ → A → ℕ → A
+update f k a j = cond (eqb j k) a (f j)
+
+abbrev pub andThen {ℓ κ} : {A : Type ℓ} {B : Type κ} → Option A → (A → Option B) → Option B
+andThen none f = none
+andThen (some a) f = f a
+
+abbrev pub guard {ℓ} : {A : Type ℓ} → Bool → Option A → Option A
+guard b o = cond b o none
+
+-- Entries
+
+abbrev pub sumOf : {A : Type 0} → (A → ℕ) → List A → ℕ
+sumOf f [] = 0
+sumOf f (x ∷ xs) = f x + sumOf f xs
+
+abbrev pub allOf : (Entry → Bool) → List Entry → Bool
+allOf f [] = true
+allOf f (e ∷ es) = f e && allOf f es
+
+-- How much of the asset `k` there is.
+abbrev pub amountIn : ℕ → Entry → ℕ
+amountIn k e = cond (eqb e.asset k) e.amount 0
+
+abbrev pub holding : ℕ → Portfolio → ℕ
+holding k p = sumOf (amountIn k) p.held
+
+abbrev pub owing : ℕ → Portfolio → ℕ
+owing k p = sumOf (amountIn k) p.debts
+
+abbrev pub isEmpty : List Entry → Bool
+isEmpty es = allOf (λ e. eqb e.amount 0) es
+
+-- The entry at `slot` with `a` more of the asset `k`, if the slot is free or has that asset, and no
+-- other slot has it.
+unfoldable pub put : List Entry → ℕ → ℕ → ℕ → Option (List Entry)
+put es slot k a =
+    andThen (get_elem? es slot) λ e.
+      let others : ℕ = sumOf (amountIn k) (set es slot (record { asset = k; amount = 0 })) in
+      guard ((eqb e.amount 0 || eqb e.asset k) && eqb others 0)
+        (some (set es slot (record { asset = k; amount = e.amount + a })))
+
+abbrev pub leave : List Entry → ℕ → Entry → ℕ → List Entry
+leave es slot e amount = set es slot (record e { amount = amount })
+
+-- Prices
+
+unfoldable pub malformed : Quote → ℕ → Bool
+malformed q now =
+    not q.formed || eqb q.low 0 || ltb q.high q.low || leb PRICE-BOUND q.high || ltb now q.time
+
+unfoldable pub fresh : Quote → ℕ → ℕ → Bool
+fresh q maxAge now = not (malformed q now) && leb (now - q.time) maxAge && q.settled
+
+unfoldable pub expired : Quote → ℕ → ℕ → Bool
+expired q expiry now = malformed q now || ltb expiry (now - q.time)
+
+-- A price at most `limit`, or 0. The strict one needs a fresh quote. The lenient one takes the last
+-- quote until it has expired.
+unfoldable pub strict : Quote → ℕ → ℕ → ℕ → ℕ → ℕ
+strict q maxAge now price limit = cond (fresh q maxAge now) (min price limit) 0
+
+unfoldable pub lenient : Quote → ℕ → ℕ → ℕ → ℕ → ℕ
+lenient q expiry now price limit = cond (expired q expiry now) 0 (min price limit)
+
+abbrev pub strictPrice : Listing → ℕ → ℕ
+strictPrice l now = strict l.quote l.maxAge now l.quote.low l.maxPrice
+
+abbrev pub lenientPrice : Listing → ℕ → ℕ
+lenientPrice l now = lenient l.quote l.expiry now l.quote.low l.maxPrice
+
+abbrev pub debtPrice : Pool → ℕ → ℕ
+debtPrice b now = lenient b.quote b.expiry now b.quote.high b.maxPrice
+
+-- What collateral is sold for: its whole fresh price, also where it counts for less.
+unfoldable pub salePrice : Listing → ℕ → ℕ
+salePrice l now = cond (fresh l.quote l.maxAge now) l.quote.low 0
+
+-- How many times its limit a price may count when it is about a loss
+abbrev pub LOSS : ℕ
+LOSS = 4
+
+-- The price of a debt where a loss is counted: by the quote that is there, however old, if it makes sense, and also
+-- beyond the limit. So neither an oracle that stops nor a price above its limit hides a loss. But only up to `LOSS`
+-- times the limit, or an atom of debt with a price that lies would be enough to flag anybody.
+unfoldable pub lastPrice : Quote → ℕ → ℕ
+lastPrice q limit =
+    cond (not q.formed || eqb q.low 0 || ltb q.high q.low || leb PRICE-BOUND q.high) 0 (min q.high (LOSS * limit))
+
+-- And that of collateral, likewise
+unfoldable pub lastLow : Quote → ℕ → ℕ
+lastLow q limit =
+    cond (not q.formed || eqb q.low 0 || ltb q.high q.low || leb PRICE-BOUND q.high) 0 (min q.low (LOSS * limit))
+
+-- Interest
+
+unfoldable pub owedAt : ℕ → ℕ → ℕ
+owedAt index s = ceilDiv (s * index) ONE
+
+abbrev pub debtShares : Pool → ℕ
+debtShares b = b.performing + b.flagged
+
+unfoldable pub utilization : Pool → ℕ
+utilization b =
+    let owed : ℕ = owedAt b.index (debtShares b) in
+    cond (eqb (b.cash + owed) 0) 0 (BPS * owed / (b.cash + owed))
+
+unfoldable pub rate : Pool → ℕ
+rate b =
+    let u : ℕ = utilization b in
+    cond (leb u b.kink) (b.base + b.slope1 * u / b.kink)
+      (b.base + b.slope1 + b.slope2 * (u - b.kink) / (BPS - b.kink))
+
+unfoldable pub nextIndex : Pool → ℕ → ℕ
+nextIndex b now = min MAX-INDEX (b.index + b.index * rate b * (now - b.lastTime) / RATE-ONE)
+
+-- What the reserve is once the index has grown to `index`: a part of what performing debts pay
+unfoldable pub savedAt : Pool → ℕ → ℕ
+savedAt b index = min MAX-RESERVE (b.reserve + b.performing * (index - b.index) / BPS * b.cut)
+
+-- How much cash may still go. A window starts at each multiple of its length, with all of it.
+unfoldable pub roomAt : Pool → ℕ → ℕ
+roomAt b now = cond (eqb (now / b.window) (b.lastTime / b.window)) b.room b.outflow
+
+-- What comes in may go out again in the same window.
+unfoldable pub roomier : ℕ → ℕ → ℕ
+roomier room a = min (room + a) U64MAX
+
+abbrev pub accruePool : ℕ → Pool → Pool
+accruePool now b = record b {
+  index = nextIndex b now;
+  reserve = savedAt b (nextIndex b now);
+  lastTime = now;
+  room = roomAt b now;
+}
+
+-- Accrues the pools that `which` picks.
+abbrev pub accrue : (ℕ → Bool) → World → World
+accrue which w = record w { pools = λ j. cond (which j) (accruePool w.now (w.pools j)) (w.pools j) }
+
+abbrev pub only : ℕ → ℕ → Bool
+only k j = eqb j k
+
+abbrev pub owed-by : Portfolio → ℕ → Bool
+owed-by p j = ltb 0 (owing j p)
+
+pub record Payment : Type 0 where
+  pub cleared : ℕ
+  pub cost : ℕ
+
+unfoldable pub pay : ℕ → ℕ → ℕ → Payment
+pay index s limit =
+    let cleared : ℕ = cond (leb (owedAt index s) limit) s (limit * ONE / index) in
+    record { cleared = cleared; cost = owedAt index cleared }
+
+-- In atoms times ONE: all that a pool has and is owed, and without what portfolios with a flag owe
+unfoldable pub grossBook : Pool → ℕ
+grossBook b = b.cash * ONE + debtShares b * b.index
+
+unfoldable pub sureBook : Pool → ℕ
+sureBook b = b.cash * ONE + b.performing * b.index
+
+-- Its value to those who enter and to those who leave. The reserve covers the flagged debts for the latter,
+-- as far as it goes.
+unfoldable pub entryBook : Pool → ℕ
+entryBook b = grossBook b - b.reserve
+
+unfoldable pub exitBook : Pool → ℕ
+exitBook b = min (sureBook b) (entryBook b)
+
+unfoldable pub closed : Pool → Bool
+closed b = ltb b.lossLimit (b.lost + owedAt b.index b.flagged)
+
+-- Health
+
+abbrev pub value : ℕ → ℕ → ℕ
+value price amount = amount * price / PRICE-ONE
+
+unfoldable pub initialCredit : World → Portfolio → ℕ
+initialCredit w p =
+    sumOf
+      (λ e.
+        let l : Listing = w.listings e.asset in
+        value (strictPrice l w.now) e.amount * l.initial / BPS)
+      p.held
+
+-- What a flagged portfolio needs to lose its flag.
+unfoldable pub sureCredit : World → Portfolio → ℕ
+sureCredit w p =
+    sumOf
+      (λ e.
+        let l : Listing = w.listings e.asset in
+        value (strictPrice l w.now) e.amount * l.maintenance / BPS)
+      p.held
+
+unfoldable pub maintenanceCredit : World → Portfolio → ℕ
+maintenanceCredit w p =
+    sumOf
+      (λ e.
+        let l : Listing = w.listings e.asset in
+        value (lenientPrice l w.now) e.amount * l.maintenance / BPS)
+      p.held
+
+-- As a limited payment reads it: the initial weights, by the last quotes
+unfoldable pub lastCredit : World → Portfolio → ℕ
+lastCredit w p =
+    sumOf
+      (λ e.
+        let l : Listing = w.listings e.asset in
+        value (lenientPrice l w.now) e.amount * l.initial / BPS)
+      p.held
+
+-- What liquidators would pay for all of the collateral.
+unfoldable pub proceeds : World → Portfolio → ℕ
+proceeds w p =
+    sumOf
+      (λ e.
+        let l : Listing = w.listings e.asset in
+        value (lenientPrice l w.now) e.amount * BPS / (BPS + l.bonus))
+      p.held
+
+-- The same if they never got more than the least bonus.
+unfoldable pub leastProceeds : World → Portfolio → ℕ
+leastProceeds w p =
+    sumOf
+      (λ e.
+        let l : Listing = w.listings e.asset in
+        value (lenientPrice l w.now) e.amount * BPS / (BPS + l.leastBonus))
+      p.held
+
+abbrev pub cost : World → Entry → ℕ
+cost w e =
+    let b : Pool = w.pools e.asset in
+    ceilDiv (owedAt b.index e.amount * debtPrice b w.now) PRICE-ONE
+
+unfoldable pub burden : World → Portfolio → ℕ
+burden w p = sumOf (λ e. ceilDiv (cost w e * (w.pools e.asset).weight) BPS) p.debts
+
+unfoldable pub totalCost : World → Portfolio → ℕ
+totalCost w p = sumOf (cost w) p.debts
+
+-- The same by the whole last prices
+abbrev pub wholeCost : World → Entry → ℕ
+wholeCost w e =
+    let b : Pool = w.pools e.asset in
+    ceilDiv (owedAt b.index e.amount * lastPrice b.quote b.maxPrice) PRICE-ONE
+
+unfoldable pub wholeBurden : World → Portfolio → ℕ
+wholeBurden w p = sumOf (λ e. ceilDiv (wholeCost w e * (w.pools e.asset).weight) BPS) p.debts
+
+unfoldable pub wholeTotal : World → Portfolio → ℕ
+wholeTotal w p = sumOf (wholeCost w) p.debts
+
+-- The same for a new loan, with an atom more for the rounding to come.
+abbrev pub loanCost : World → Entry → ℕ
+loanCost w e =
+    let b : Pool = w.pools e.asset in
+    cond (eqb e.amount 0) 0 (ceilDiv ((owedAt b.index e.amount + 1) * debtPrice b w.now) PRICE-ONE)
+
+unfoldable pub loanBurden : World → Portfolio → ℕ
+loanBurden w p = sumOf (λ e. ceilDiv (loanCost w e * (w.pools e.asset).weight) BPS) p.debts
+
+-- That `f` holds of each pool that `p` owes.
+abbrev pub eachOwed : World → (Pool → Bool) → Portfolio → Bool
+eachOwed w f p = allOf (λ e. eqb e.amount 0 || f (w.pools e.asset)) p.debts
+
+-- That the market hasn't passed the pool's limit, beyond which a debt counts for less than it costs.
+abbrev pub withinLimit : Pool → Bool
+withinLimit b = leb b.quote.high b.maxPrice
+
+unfoldable pub healthy : World → Portfolio → Bool
+healthy w p =
+    eachOwed w (λ b. fresh b.quote b.maxAge w.now && withinLimit b) p
+      && ltb (loanBurden w p) (initialCredit w p)
+
+-- Covered at the maintenance weights, by fresh prices alone, and by the whole ones of the debts.
+unfoldable pub covered : World → Portfolio → Bool
+covered w p =
+    eachOwed w (λ b. fresh b.quote b.maxAge w.now) p && leb (wholeBurden w p) (sureCredit w p)
+
+unfoldable pub liquidatable : World → Portfolio → Bool
+liquidatable w p = ltb (maintenanceCredit w p) (burden w p)
+
+unfoldable pub insolvent : World → Portfolio → Bool
+insolvent w p = ltb (proceeds w p) (wholeTotal w p)
+
+-- What anyone has to show to set a flag: that the collateral wouldn't pay for the debts when both count by the same
+-- measure, up to `LOSS` times their limits and by the last quotes. Otherwise a sound loan could be flagged when both its
+-- assets rise above their limits, or when all feeds stop. But where some debt has a fresh price, the feeds haven't all
+-- stopped. Collateral without one then counts for what it does elsewhere, or a feed that is dead or lies would keep
+-- flags off.
+unfoldable pub anyFresh : World → Portfolio → Bool
+anyFresh w p = not (eachOwed w (λ b. not (fresh b.quote b.maxAge w.now)) p)
+
+abbrev pub lossPrice : Bool → Listing → ℕ → ℕ
+lossPrice live l now =
+    cond (live && not (fresh l.quote l.maxAge now)) (lenientPrice l now) (lastLow l.quote l.maxPrice)
+
+unfoldable pub lastProceeds : World → Portfolio → ℕ
+lastProceeds w p =
+    sumOf
+      (λ e.
+        let l : Listing = w.listings e.asset in
+        value (lossPrice (anyFresh w p) l w.now) e.amount * BPS / (BPS + l.bonus))
+      p.held
+
+unfoldable pub short : World → Portfolio → Bool
+short w p = ltb (lastProceeds w p) (wholeTotal w p)
+
+-- When a portfolio may be liquidated: also while it has a flag that may not go. A liquidation then still needs
+-- a fresh price for the named debt and collateral, and to buy an atom, so a flag can stay all the same.
+unfoldable pub mayLiquidate : World → Portfolio → Bool
+mayLiquidate w p = liquidatable w p || (p.flag && not (covered w p))
+
+-- The flag that a liquidation leaves. One that is set stays until the portfolio is covered: if being
+-- solvent were enough, a price that jumps up and down could open a closed pool again.
+unfoldable pub wantsFlag : World → Portfolio → Bool
+wantsFlag w p =
+    not (isEmpty p.debts) && (insolvent w p || (p.flag && not (covered w p)))
+
+-- What a portfolio may be after its owner took something out.
+unfoldable pub mayLeave : World → Portfolio → Bool
+mayLeave w p =
+    isEmpty p.debts || (not p.flag && eachOwed w (λ b. not (closed b)) p && healthy w p)
+
+-- Changes to pools
+
+abbrev pub dropDebt : Bool → ℕ → Pool → Pool
+dropDebt true s b = record b { flagged = b.flagged - s }
+dropDebt false s b = record b { performing = b.performing - s }
+
+abbrev pub addDebt : Bool → ℕ → Pool → Pool
+addDebt true s b = record b { flagged = b.flagged + s }
+addDebt false s b = record b { performing = b.performing + s }
+
+abbrev pub writeDown : Bool → ℕ → Pool → Pool
+writeDown fl s b = record (dropDebt fl s b) {
+  lost = min (b.lost + owedAt b.index s) U64MAX;
+  reserve = b.reserve - s * b.index;
+}
+
+abbrev pub setPortfolio : World → ℕ → Portfolio → World
+setPortfolio w i p = record w { portfolios = set w.portfolios i p }
+
+-- Moves the debts of `p`, which is at `i`, to where the flag `fl` puts them.
+unfoldable pub reflag : World → ℕ → Portfolio → Bool → World
+reflag w i p fl = record w {
+  pools = λ j. addDebt fl (owing j p) (dropDebt p.flag (owing j p) (w.pools j));
+  portfolios = set w.portfolios i (record p { flag = fl });
+}
+
+abbrev pub cleared : Entry → Entry
+cleared e = record e { amount = 0 }
+
+abbrev pub clearAll : List Entry → List Entry
+clearAll [] = []
+clearAll (e ∷ es) = cleared e ∷ clearAll es
+
+unfoldable pub writeOff : World → ℕ → Portfolio → World
+writeOff w i p = record w {
+  pools = λ j. cond (owed-by p j) (writeDown p.flag (owing j p) (w.pools j)) (w.pools j);
+  portfolios = set w.portfolios i (record p { debts = clearAll p.debts; flag = false });
+}
+
+-- After a liquidation.
+unfoldable pub settle : World → ℕ → Portfolio → World
+settle w i p = cond (isEmpty p.held) (writeOff w i p) (reflag w i p (wantsFlag w p))
+
+-- Operations
+
+unfoldable pub supply : World → ℕ → ℕ → ℕ → Option World
+supply w0 i a least =
+    andThen (get_elem? w0.stakes i) λ s.
+      let w : World = accrue (only s.pool) w0 in
+      let b : Pool = w.pools s.pool in
+      let first : Bool = eqb b.shares 0 in
+      let minted : ℕ = cond first (a - DEAD) (a * b.shares / ceilDiv (entryBook b) ONE) in
+      let b' : Pool = record b {
+        cash = b.cash + a;
+        shares = cond first a (b.shares + minted);
+        room = roomier b.room a;
+        vault = b.vault + a;
+      } in
+      guard
+        (ltb 0 minted
+          && leb least minted
+          && not (closed b)
+          && (first || ltb 0 (entryBook b))
+          && leb (ceilDiv (grossBook b') ONE) MAX-BOOK
+          && leb b'.shares MAX-SHARES)
+        (some (record w {
+          pools = update w.pools s.pool b';
+          stakes = set w.stakes i (record s { shares = s.shares + minted });
+        }))
+
+unfoldable pub redeem : World → ℕ → ℕ → ℕ → Option World
+redeem w0 i n least =
+    andThen (get_elem? w0.stakes i) λ s.
+      let w : World = accrue (only s.pool) w0 in
+      let b : Pool = w.pools s.pool in
+      let out : ℕ = n * (exitBook b / ONE) / b.shares in
+      guard (leb n s.shares && ltb 0 out && leb least out && leb out b.cash && leb out b.room)
+        (some (record w {
+          pools =
+              update w.pools s.pool
+                (record b {
+                  cash = b.cash - out;
+                  shares = b.shares - n;
+                  room = b.room - out;
+                  vault = b.vault - out;
+                });
+          stakes = set w.stakes i (record s { shares = s.shares - n });
+        }))
+
+unfoldable pub deposit : World → ℕ → ℕ → ℕ → ℕ → Option World
+deposit w i slot k a =
+    andThen (get_elem? w.portfolios i) λ p.
+      andThen (put p.held slot k a) λ held.
+        let l : Listing = w.listings k in
+        guard (ltb 0 a && leb (l.total + a) l.cap)
+          (some (record w {
+            listings = update w.listings k (record l { total = l.total + a; vault = l.vault + a });
+            portfolios = set w.portfolios i (record p { held = held });
+          }))
+
+-- Takes `a` of the entry `e` out of its vault.
+abbrev pub takeOut : World → Entry → ℕ → World
+takeOut w e a =
+    let l : Listing = w.listings e.asset in
+    record w {
+      listings = update w.listings e.asset (record l { total = l.total - a; vault = l.vault - a });
+    }
+
+unfoldable pub withdraw : World → ℕ → ℕ → ℕ → Option World
+withdraw w0 i slot a =
+    andThen (get_elem? w0.portfolios i) λ p.
+      andThen (get_elem? p.held slot) λ e.
+        let w : World = accrue (owed-by p) w0 in
+        let p' : Portfolio = record p { held = leave p.held slot e (e.amount - a) } in
+        let w' : World = takeOut w e a in
+        guard (ltb 0 a && leb a e.amount && mayLeave w' p') (some (setPortfolio w' i p'))
+
+-- Lends `a` atoms of the pool `k`, for `s` debt shares.
+abbrev pub lend : World → ℕ → ℕ → ℕ → World
+lend w k a s =
+    let b : Pool = w.pools k in
+    record w {
+      pools =
+          update w.pools k
+            (record b {
+              cash = b.cash - a;
+              performing = b.performing + s;
+              room = b.room - a;
+              vault = b.vault - a;
+            });
+    }
+
+unfoldable pub borrow : World → ℕ → ℕ → ℕ → ℕ → Option World
+borrow w0 i slot k a =
+    andThen (get_elem? w0.portfolios i) λ p.
+      let w : World = accrue (λ j. owed-by p j || only k j) w0 in
+      let b : Pool = w.pools k in
+      let s : ℕ = ceilDiv (a * ONE) b.index in
+      andThen (put p.debts slot k s) λ debts.
+        let p' : Portfolio = record p { debts = debts } in
+        let w' : World = lend w k a s in
+        guard
+          (ltb 0 a
+            && leb a b.cash
+            && leb a b.room
+            && not p.flag
+            && leb b.minDebt (owedAt b.index (owing k p'))
+            && leb (owedAt b.index (debtShares b + s) + b.lost) b.debtCap
+            && mayLeave w' p')
+          (some (setPortfolio w' i p'))
+
+-- Pays into the debt `e` of a portfolio with the flag `fl`.
+abbrev pub payIn : World → Bool → Entry → Payment → World
+payIn w fl e r =
+    let b : Pool = dropDebt fl r.cleared (w.pools e.asset) in
+    record w {
+      pools = update w.pools e.asset (record b { cash = b.cash + r.cost; room = roomier b.room r.cost; vault = b.vault + r.cost });
+    }
+
+abbrev pub enoughLeft : Pool → ℕ → Bool
+enoughLeft b s = eqb s 0 || leb b.minDebt (owedAt b.index s)
+
+unfoldable pub repay : World → ℕ → ℕ → ℕ → Option World
+repay w0 i slot limit =
+    andThen (get_elem? w0.portfolios i) λ p.
+      andThen (get_elem? p.debts slot) λ e.
+        let w : World = accrue (only e.asset) w0 in
+        let b : Pool = w.pools e.asset in
+        let r : Payment = pay b.index e.amount limit in
+        let debts : List Entry = leave p.debts slot e (e.amount - r.cleared) in
+        let p' : Portfolio = record p { debts = debts; flag = p.flag && not (isEmpty debts) } in
+        guard (ltb 0 r.cleared && enoughLeft b (e.amount - r.cleared))
+          (some (setPortfolio (payIn w p.flag e r) i p'))
+
+-- What a payment buys: at least one atom if it is for the `last` debt of a portfolio with a flag, so that a debt
+-- that is worth less than an atom can't keep a flag for good. While others are owed, that atom is theirs as well.
+-- Without a flag the debt can wait: the atom covers it, and buys it once its price has fallen that far.
+unfoldable pub seizure : Bool → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+seizure last paid priceD bonus priceC amount =
+    let n : ℕ = paid * priceD / PRICE-ONE * (BPS + bonus) / BPS * PRICE-ONE / priceC in
+    min amount (n + (cond last 1 0 - n))
+
+-- What a payment into a debt counts for: its limit, and the bonus on it
+pub record Terms : Type 0 where
+  pub most : ℕ
+  pub bonus : ℕ
+
+-- Beyond this nothing limits a payment, so that the numbers fit in 128 bits. No live portfolio gets there.
+abbrev pub WIDE : ℕ
+WIDE = 2 ^ 100
+
+-- What a unit of value that is paid takes away from the credit, in units of 1 / BPS²: the collateral is sold at `sale`,
+-- and counts for `price`.
+unfoldable pub creditSold : (initial bonus price sale : ℕ) → ℕ
+creditSold initial bonus price sale = ceilDiv (initial * (BPS + bonus) * price) sale
+
+-- The payment that brings a portfolio back to health if it lacks `missing`: each unit of value that is paid
+-- lowers the burden by `weight / BPS` and the credit by `sold / BPS²`.
+unfoldable pub enough : (missing weight sold priceD : ℕ) → ℕ
+enough missing weight sold priceD =
+    ceilDiv (ceilDiv (missing * (BPS * BPS)) (weight * BPS - sold) * PRICE-ONE) priceD
+
+-- Whether less than the whole debt is enough, leaves no speck of it, and buys something but not all. For valid
+-- settings, a payment always helps: `sold < weight * BPS`.
+unfoldable pub limited :
+    (missing weight sold bonus priceD sale index shares least held : ℕ) → Bool
+limited missing weight sold bonus priceD sale index shares least held =
+    let owed : ℕ = owedAt index shares in
+    let most : ℕ = enough missing weight sold priceD in
+    let got : ℕ = seizure false (owedAt index (most * ONE / index)) priceD bonus sale held in
+    ltb missing WIDE
+      && ltb sold (weight * BPS)
+      && ltb (ceilDiv (missing * (BPS * BPS)) (weight * BPS - sold)) (ceilDiv (owed * priceD) PRICE-ONE)
+      && leb (most + least) owed
+      && ltb 0 got
+      && ltb got held
+
+-- The bonus of a portfolio that can't pay all that it owes with a whole one: at most what its collateral, which would
+-- bring `proceeds` with the least bonus, is worth beyond the debts, so that lenders don't pay for it. But never less
+-- than the least one.
+unfoldable pub spareBonus : (bonus least proceeds costs : ℕ) → ℕ
+spareBonus bonus least proceeds costs =
+    min bonus (least + ((BPS + least) * proceeds / costs - (BPS + least)))
+
+-- Only a portfolio that is past its limit, `due`, pays a bonus. If it can still pay all that it owes, it pays
+-- no more of that than what is enough, and otherwise the bonus is `spare`.
+unfoldable pub termsFor :
+    (due broke : Bool)
+    (missing weight sold bonus spare priceD sale index shares least held limit : ℕ)
+    → Terms
+termsFor due broke missing weight sold bonus spare priceD sale index shares least held limit = record {
+  most =
+      cond (due && not broke && limited missing weight sold bonus priceD sale index shares least held)
+        (min limit (enough missing weight sold priceD)) limit;
+  bonus = cond due (cond broke spare bonus) 0;
+}
+
+abbrev pub terms : World → Portfolio → Entry → Entry → ℕ → Terms
+terms w p d c limit =
+    let b : Pool = w.pools d.asset in
+    let l : Listing = w.listings c.asset in
+    termsFor (liquidatable w p) (insolvent w p) (burden w p - lastCredit w p) b.weight
+      (creditSold l.initial l.bonus (strictPrice l w.now) (salePrice l w.now)) l.bonus
+      (spareBonus l.bonus l.leastBonus (leastProceeds w p) (wholeTotal w p))
+      (debtPrice b w.now) (salePrice l w.now) b.index d.amount b.minDebt c.amount limit
+
+-- Whoever offers more than what counts pays less, and gets less. So `least` is a rate: at least so many atoms
+-- for `limit`.
+unfoldable pub liquidate : World → ℕ → ℕ → ℕ → ℕ → ℕ → Option World
+liquidate w0 i dslot cslot limit least =
+    andThen (get_elem? w0.portfolios i) λ p.
+      andThen (get_elem? p.debts dslot) λ d.
+        andThen (get_elem? p.held cslot) λ c.
+          let w : World = accrue (owed-by p) w0 in
+          let b : Pool = w.pools d.asset in
+          let l : Listing = w.listings c.asset in
+          let t : Terms = terms w p d c limit in
+          let r : Payment = pay b.index d.amount t.most in
+          let last : Bool = p.flag && isEmpty (leave p.debts dslot d (d.amount - r.cleared)) in
+          let got : ℕ = seizure last r.cost (debtPrice b w.now) t.bonus (salePrice l w.now) c.amount in
+          let p' : Portfolio = record p {
+            held = leave p.held cslot c (c.amount - got);
+            debts = leave p.debts dslot d (d.amount - r.cleared);
+          } in
+          guard
+            (mayLiquidate w p
+              && fresh b.quote b.maxAge w.now
+              && fresh l.quote l.maxAge w.now
+              && ltb 0 r.cleared
+              && ltb 0 got
+              && leb (least * r.cost) (got * limit)
+              && (eqb got c.amount || enoughLeft b (d.amount - r.cleared)))
+            (some (settle (takeOut (payIn w p.flag d r) c got) i p'))
+
+unfoldable pub mark : World → ℕ → Bool → Option World
+mark w0 i fl =
+    andThen (get_elem? w0.portfolios i) λ p.
+      let w : World = accrue (owed-by p) w0 in
+      guard (cond fl (not p.flag && short w p) (p.flag && covered w p))
+        (some (reflag w i p fl))
+
+-- The kernel's operations on a book, and what its environment does: prices change, time
+-- passes, and anyone may send tokens to a vault.
+pub data Op : Type 0 where
+  open-portfolio : Op
+  open-stake : ℕ → Op
+  supplies redeems : ℕ → ℕ → ℕ → Op
+  deposits borrows : ℕ → ℕ → ℕ → ℕ → Op
+  withdraws repays : ℕ → ℕ → ℕ → Op
+  liquidates : ℕ → ℕ → ℕ → ℕ → ℕ → Op
+  marks : ℕ → Bool → Op
+  quote-listing quote-pool : ℕ → Quote → Op
+  donate-listing donate-pool : ℕ → ℕ → Op
+  tick : ℕ → Op
+
+abbrev pub free : Entry
+free = record { asset = 0; amount = 0 }
+
+-- Room for 8 kinds of collateral and 4 debts.
+abbrev pub emptyPortfolio : Portfolio
+emptyPortfolio = record {
+  held = [ free, free, free, free, free, free, free, free ];
+  debts = [ free, free, free, free ];
+  flag = false;
+}
+
+unfoldable pub step : Op → World → Option World
+step open-portfolio w = some (record w { portfolios = w.portfolios ++ [ emptyPortfolio ] })
+step (open-stake k) w =
+    some (record w { stakes = w.stakes ++ [ record { pool = k; shares = 0 } ] })
+step (supplies i a least) w = supply w i a least
+step (redeems i n least) w = redeem w i n least
+step (deposits i slot k a) w = deposit w i slot k a
+step (borrows i slot k a) w = borrow w i slot k a
+step (withdraws i slot a) w = withdraw w i slot a
+step (repays i slot limit) w = repay w i slot limit
+step (liquidates i dslot cslot limit least) w = liquidate w i dslot cslot limit least
+step (marks i fl) w = mark w i fl
+step (quote-listing k q) w =
+    some (record w { listings = update w.listings k (record (w.listings k) { quote = q }) })
+step (quote-pool k q) w =
+    some (record w { pools = update w.pools k (record (w.pools k) { quote = q }) })
+step (donate-listing k a) w =
+    let l : Listing = w.listings k in
+    some (record w { listings = update w.listings k (record l { vault = l.vault + a }) })
+step (donate-pool k a) w =
+    let b : Pool = w.pools k in
+    some (record w { pools = update w.pools k (record b { vault = b.vault + a }) })
+step (tick t) w = guard (leb w.now t) (some (record w { now = t }))

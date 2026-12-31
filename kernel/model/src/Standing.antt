@@ -1,0 +1,1409 @@
+-- The operations of the kernel's code, and that they do to the world what the model's do.
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Lists use some_injective
+from lendhouse.Spec use
+    short,
+    creditSold, roomier, salePrice,
+    DEAD, Entry, Listing, MAX-BOOK, MAX-SHARES, ONE, Payment, Pool, Portfolio, Stake, Terms, World, accrue,
+    accruePool, addDebt, amountIn, andThen, borrow, ceilDiv, clearAll, closed, covered, debtShares, deposit,
+    dropDebt, eachOwed, enoughLeft, entryBook, exitBook, fresh, grossBook, guard, insolvent, isEmpty, leave, lend,
+    lenient, liquidate, mark, mayLeave, mayLiquidate, only, owed-by, owedAt, owing, pay, payIn, put, redeem,
+    reflag, repay, seizure, setPortfolio, settle, strict, strictPrice, sumOf, supply, takeOut, terms, termsFor,
+    update, wantsFlag, withdraw, writeDown, writeOff
+from lendhouse.Sums use get_set_same, sumOf_set
+from lendhouse.Inv use Inv, accrue_pres, amountIn_same, staked, sumOf_leave
+from lendhouse.Ops use
+    Within, after-liquidation, at_update, bind_spec, bought, cleared_le, entry_le, guard_spec, owes_false,
+    owes_true, payIn_moves, pay_worth, seizure_le, takeOut_moves, traded, within, within_moves
+from lendhouse.Health use fresh_not_expired
+from lendhouse.Isolation use get_set_other
+from lendhouse.Bounds use Live, live_inv, live_valid
+from lendhouse.Single use Single, Singles, live_single
+from lendhouse.Local use
+    local-short, short_local,
+    local-spare, price_sale, spare_local,
+    Ages, Collateral, Loan, Seen, SeenAll, all-both, both_all, collateral-of, covered_local, healthy_local,
+    insolvent_local, liquidatable_local, loan-of, local-covered, local-healthy, local-insolvent,
+    local-liquidatable, local-missing, missing_local, price_fresh, price_high, price_low, valid_ages
+from native.Nat use le_refl
+
+pub record Standing : Type 0 where
+  pub portfolio : Portfolio
+  pub collateral : List Collateral
+  pub loans : List Loan
+
+-- That `a` is the portfolio `i` of `w`, with the prices and pools of its entries.
+pub record Shows (w : World) (i : ℕ) (a : Standing) : Type 0 where
+  pub at : get_elem? w.portfolios i ≡ some a.portfolio
+  pub seen : SeenAll w a.portfolio a.collateral a.loans
+
+-- Lists of entries and of what belongs to them
+
+pub seen_at : {C : Type 0} {f : ℕ → C} (es : List Entry) (cs : List C) (n : ℕ) (e : Entry)
+    → Seen f es cs
+    → get_elem? es n ≡ some e
+    → 0 < e.amount
+    → get_elem? cs n ≡ some (f e.asset)
+seen_at [] cs n e s h pos = grind
+seen_at (x ∷ xs) [] n e s h pos = absurd s
+seen_at {f} (x ∷ xs) (c ∷ cs) zero e s h pos =
+    let is : x ≡ e = some_injective h in
+    elim s.0 [
+      | inl z ↦ absurd (omega (pos, subst (λ y. y.amount ≡ 0) is z))
+      | inr q ↦ ap some (sym (subst (λ y. f y.asset ≡ c) is q))
+    ]
+seen_at (x ∷ xs) (c ∷ cs) (suc n) e s h pos = seen_at xs cs n e s.1 h pos
+
+pub seen_set : {C : Type 0} {f : ℕ → C} (es : List Entry) (cs : List C) (n : ℕ) (e new : Entry)
+    → Seen f es cs
+    → get_elem? es n ≡ some e
+    → ((new.amount ≡ 0) ⊎ ((0 < e.amount) × (new.asset ≡ e.asset)))
+    → Seen f (set es n new) cs
+seen_set [] cs n e new s h ok = grind
+seen_set (x ∷ xs) [] n e new s h ok = absurd s
+seen_set {f} (x ∷ xs) (c ∷ cs) zero e new s h ok =
+    let is : x ≡ e = some_injective h in
+    (elim ok [
+      | inl z ↦ inl z
+      | inr q ↦
+        elim s.0 [
+          | inl z ↦ absurd (omega (q.0, subst (λ y. y.amount ≡ 0) is z))
+          | inr r ↦ inr (ap f q.1 ∙ subst (λ y. f y.asset ≡ c) is r)
+        ]
+    ], s.1)
+seen_set (x ∷ xs) (c ∷ cs) (suc n) e new s h ok = (s.0, seen_set xs cs n e new s.1 h ok)
+
+pub seen_change : {C : Type 0} {f g : ℕ → C} (es : List Entry) (cs : List C)
+    → Seen f es cs
+    → ((n : ℕ) (e : Entry) → get_elem? es n ≡ some e → 0 < e.amount → g e.asset ≡ f e.asset)
+    → Seen g es cs
+seen_change [] [] s h = s
+seen_change [] (c ∷ cs) s h = absurd s
+seen_change (x ∷ xs) [] s h = absurd s
+seen_change {f} {g} (x ∷ xs) (c ∷ cs) s h =
+    (elim s.0 [
+      | inl z ↦ inl z
+      | inr q ↦ live (eqb x.amount 0) refl q
+    ], seen_change xs cs s.1 λ n. h (suc n))
+  where
+    live : (b : Bool) → eqb x.amount 0 ≡ b → f x.asset ≡ c → (x.amount ≡ 0) ⊎ (g x.asset ≡ c)
+    live true e q = inl grind_qf
+    live false e q = inr (h zero x refl grind_qf ∙ q)
+
+-- Agreement: the code and the model refuse the same things, and else `R` holds of what they give.
+
+abbrev pub Agrees : {A B : Type 0} → (A → B → Type 0) → Option A → Option B → Type 0
+Agrees R none none = Unit
+Agrees R (some a) (some b) = R a b
+Agrees R _ _ = ⊥
+
+agree_then : {A B C : Type 0} {R : A → B → Type 0} (o : Option C) (f : C → Option A) (g : C → Option B)
+    → ((x : C) → o ≡ some x → Agrees R (f x) (g x))
+    → Agrees R (andThen o f) (andThen o g)
+agree_then none f g h = tt
+agree_then (some x) f g h = h x refl
+
+agree_guard : {A B : Type 0} {R : A → B → Type 0} (c c' : Bool) (a : A) (b : B)
+    → c ≡ c'
+    → (c ≡ true → R a b)
+    → Agrees R (guard c (some a)) (guard c' (some b))
+agree_guard true true a b e h = h refl
+agree_guard false false a b e h = tt
+agree_guard true false a b e h = absurd grind
+agree_guard false true a b e h = absurd grind
+
+agree_none : {A B : Type 0} {R : A → B → Type 0} (c : Bool) (b : B)
+    → (c ≡ true → ⊥)
+    → Agrees {A = A} R none (guard c (some b))
+agree_none true b h = absurd (h refl)
+agree_none false b h = tt
+
+-- What an owner may leave behind
+
+abbrev pub local-may-leave : Standing → Bool
+local-may-leave a =
+    isEmpty a.portfolio.debts
+      || (not a.portfolio.flag
+        && all-both (λ l. not (closed l.pool)) a.portfolio.debts a.loans
+        && local-healthy a.portfolio.held a.collateral a.portfolio.debts a.loans)
+
+pub may_leave_local : {w : World} (a : Standing)
+    → Ages w
+    → SeenAll w a.portfolio a.collateral a.loans
+    → local-may-leave a ≡ mayLeave w a.portfolio
+unfolding mayLeave
+may_leave_local {w} a A s =
+    rw (healthy_local a.portfolio a.collateral a.loans A s, open_same) refl
+  where
+    open_same : all-both (λ l. not (closed l.pool)) a.portfolio.debts a.loans
+        ≡ eachOwed w (λ b. not (closed b)) a.portfolio
+    open_same = both_all _ _ _ a.portfolio.debts a.loans (λ e. refl) s.1
+
+-- Withdraw
+
+unfoldable pub local-withdraw : Standing → ℕ → ℕ → Option Standing
+local-withdraw a n amount =
+    andThen (get_elem? a.portfolio.held n) λ e.
+      let a' : Standing = record a {
+        portfolio = record a.portfolio { held = leave a.portfolio.held n e (e.amount - amount) };
+      } in
+      guard (ltb 0 amount && leb amount e.amount && local-may-leave a') (some a')
+
+-- Taking collateral out of a vault changes no price and no setting.
+takeOut_shows : (w : World) (e : Entry) (n : ℕ)
+    → (k : ℕ)
+    → collateral-of w.now ((takeOut w e n).listings k) ≡ collateral-of w.now (w.listings k)
+takeOut_shows w e n k =
+    at_update (λ j l. collateral-of w.now l ≡ collateral-of w.now (w.listings j)) w.listings e.asset _ k refl
+      (λ h. refl)
+
+takeOut_ages : {w : World} (e : Entry) (n : ℕ) → Ages w → Ages (takeOut w e n)
+takeOut_ages {w} e n A = record {
+  listing = λ k. at_update (λ j l. l.maxAge ≤ l.expiry) w.listings e.asset _ k (A.listing e.asset) (λ h. A.listing k);
+  pool = A.pool;
+}
+
+-- `w` is the world whose pools have accrued, and `a'` what the code leaves.
+pub record Withdrew (w w' : World) (i n amount : ℕ) (a a' : Standing) : Type 0 where
+  pub e : Entry
+  pub at-e : get_elem? a.portfolio.held n ≡ some e
+  pub result : w' ≡ setPortfolio (takeOut w e amount) i a'.portfolio
+  pub seen : SeenAll w' a'.portfolio a'.collateral a'.loans
+
+pub withdraw_local : (i n amount : ℕ) {w0 : World} {a : Standing}
+    → let w : World = accrue (owed-by a.portfolio) w0 in
+      Ages w
+    → Shows w i a
+    → Agrees (λ a' w'. Withdrew w w' i n amount a a') (local-withdraw a n amount) (withdraw w0 i n amount)
+unfolding local-withdraw withdraw
+withdraw_local i n amount {w0} {a} A S =
+    rw S.at
+      (agree_then (get_elem? a.portfolio.held n) _ _ λ e at. agree_guard _ _ _ _ (same e at) λ yes. record {
+        e = e;
+        at-e = at;
+        result = refl;
+        seen = seen e at;
+      })
+  where
+    w : World
+    w = accrue (owed-by a.portfolio) w0
+
+    after : Entry → Portfolio
+    after e = record a.portfolio { held = leave a.portfolio.held n e (e.amount - amount) }
+
+    seen : (e : Entry)
+        → get_elem? a.portfolio.held n ≡ some e
+        → SeenAll (takeOut w e amount) (after e) a.collateral a.loans
+    seen e at =
+        (seen_change _ _
+          (seen_set a.portfolio.held a.collateral n e (record e { amount = e.amount - amount }) S.seen.0 at less)
+          (λ j x _ _. takeOut_shows w e amount x.asset),
+          S.seen.1)
+      where
+        go : (c : Bool)
+            → eqb e.amount 0 ≡ c
+            → (e.amount - amount ≡ 0) ⊎ ((0 < e.amount) × (e.asset ≡ e.asset))
+        go true c = let z : e.amount ≡ 0 = grind_qf in inl omega
+        go false c = inr (grind_qf, refl)
+
+        less : (e.amount - amount ≡ 0) ⊎ ((0 < e.amount) × (e.asset ≡ e.asset))
+        less = go (eqb e.amount 0) refl
+
+    same : (e : Entry)
+        → get_elem? a.portfolio.held n ≡ some e
+        → ltb 0 amount && leb amount e.amount && local-may-leave (record a { portfolio = after e })
+          ≡ ltb 0 amount && leb amount e.amount && mayLeave (takeOut w e amount) (after e)
+    same e at =
+        ap (λ c. ltb 0 amount && leb amount e.amount && c)
+          (may_leave_local (record a { portfolio = after e }) (takeOut_ages e amount A) (seen e at))
+
+-- Changes to the pools of a portfolio's debts
+
+-- `h` of the amount, for each entry that isn't free
+abbrev pub change-each : {C : Type 0} → (ℕ → C → C) → List Entry → List C → List C
+change-each h (e ∷ es) (c ∷ cs) = cond (eqb e.amount 0) c (h e.amount c) ∷ change-each h es cs
+change-each h _ cs = cs
+
+abbrev pub pools-of : List Loan → List Pool
+pools-of [] = []
+pools-of (l ∷ ls) = l.pool ∷ pools-of ls
+
+abbrev pub with-pool : (Pool → Pool) → Loan → Loan
+with-pool f l = record l { pool = f l.pool }
+
+-- That the code writes the pools of `w'` for the debts `es`, and that no others have changed since `w`
+pub record Wrote (w w' : World) (i : ℕ) (es : List Entry) (a' : Standing) : Type 0 where
+  pub portfolios : w'.portfolios ≡ set w.portfolios i a'.portfolio
+  pub pools : Seen w'.pools es (pools-of a'.loans)
+  pub others : (k : ℕ) → sumOf (amountIn k) es ≡ 0 → w'.pools k ≡ w.pools k
+  pub stakes : w'.stakes ≡ w.stakes
+  pub now : w'.now ≡ w.now
+
+pub seen_pools : (w : World) (es : List Entry) (ls : List Loan)
+    → Seen (λ k. loan-of w.now (w.pools k)) es ls
+    → Seen w.pools es (pools-of ls)
+seen_pools w [] [] s = s
+seen_pools w [] (l ∷ ls) s = absurd s
+seen_pools w (e ∷ es) [] s = absurd s
+seen_pools w (e ∷ es) (l ∷ ls) s =
+    (elim s.0 [ inl z ↦ inl z | inr q ↦ inr (ap (λ x. x.pool) q) ], seen_pools w es ls s.1)
+
+-- An operation may begin with the debts `es` and change the pools for the debts `ds`, which it left.
+-- `Covers` says that `ds` has all of `total`, at the same places as `es`.
+abbrev pub Covers : (ℕ → ℕ) → List Entry → List Entry → Type 0
+Covers total es ds =
+    (n : ℕ) (e : Entry)
+    → get_elem? es n ≡ some e
+    → 0 < e.amount
+    → (d : Entry) × (get_elem? ds n ≡ some d) × (total e.asset ≡ d.amount)
+
+pub seen_each : {f : ℕ → Pool} {now : ℕ} {b : ℕ → Pool} (total : ℕ → ℕ) (h : ℕ → Pool → Pool)
+    (es ds : List Entry) (ls : List Loan)
+    → Seen (λ k. loan-of now (b k)) es ls
+    → Covers total es ds
+    → ((k : ℕ) → total k ≡ 0 → f k ≡ b k)
+    → ((k : ℕ) → 0 < total k → f k ≡ h (total k) (b k))
+    → Seen f es (pools-of (change-each (λ s. with-pool (h s)) ds ls))
+seen_each total h [] [] [] s c same more = s
+seen_each total h [] (d ∷ ds) [] s c same more = s
+seen_each total h [] ds (l ∷ ls) s c same more = absurd s
+seen_each total h (e ∷ es) ds [] s c same more = absurd s
+seen_each {f} {now} {b} total h (e ∷ es) [] (l ∷ ls) s c same more =
+    (elim s.0 [ inl z ↦ inl z | inr q ↦ free (eqb e.amount 0) refl ], all-free es ls s.1 λ n. c (suc n))
+  where
+    free : (x : Bool) → eqb e.amount 0 ≡ x → (e.amount ≡ 0) ⊎ (f e.asset ≡ l.pool)
+    free true x = inl grind_qf
+    free false x = absurd (grind (c zero e refl grind_qf).1)
+
+    all-free : (es : List Entry) (ls : List Loan)
+        → Seen (λ k. loan-of now (b k)) es ls
+        → Covers total es []
+        → Seen f es (pools-of ls)
+    all-free [] [] s c = s
+    all-free [] (l ∷ ls) s c = absurd s
+    all-free (e ∷ es) [] s c = absurd s
+    all-free (e ∷ es) (l ∷ ls) s c = (here (eqb e.amount 0) refl, all-free es ls s.1 λ n. c (suc n))
+      where
+        here : (x : Bool) → eqb e.amount 0 ≡ x → (e.amount ≡ 0) ⊎ (f e.asset ≡ l.pool)
+        here true x = inl grind_qf
+        here false x = absurd (grind (c zero e refl grind_qf).1)
+seen_each {f} {now} {b} total h (e ∷ es) (d ∷ ds) (l ∷ ls) s c same more =
+    (elim s.0 [ inl z ↦ inl z | inr q ↦ free (eqb e.amount 0) refl q ],
+      seen_each total h es ds ls s.1 (λ n. c (suc n)) same more)
+  where
+    new : Pool
+    new = (cond (eqb d.amount 0) l (with-pool (h d.amount) l)).pool
+
+    live : total e.asset ≡ d.amount → loan-of now (b e.asset) ≡ l → (x : Bool) → eqb d.amount 0 ≡ x → f e.asset ≡ new
+    live t q true x = rw x (same e.asset (omega (t, zero-of x)) ∙ ap (λ y. y.pool) q)
+      where
+        zero-of : eqb d.amount 0 ≡ true → d.amount ≡ 0
+        zero-of x = grind_qf
+    live t q false x =
+        rw x (more e.asset (subst (λ n. 0 < n) (sym t) grind_qf) ∙ rw t (ap (λ y. h d.amount y.pool) q))
+
+    free : (x : Bool) → eqb e.amount 0 ≡ x → loan-of now (b e.asset) ≡ l → (e.amount ≡ 0) ⊎ (f e.asset ≡ new)
+    free true x q = inl grind_qf
+    free false x q =
+        let at = c zero e refl grind_qf in
+        inr (live (at.2 ∙ sym (ap (λ y. y.amount) (some_injective at.1))) q (eqb d.amount 0) refl)
+
+-- Flags
+
+abbrev pub agree : Bool → Bool → Bool
+agree true b = b
+agree false b = not b
+
+agree_is : (a b : Bool) → agree a b ≡ true → a ≡ b
+agree_is true b h = sym h
+agree_is false true h = absurd grind
+agree_is false false h = refl
+
+abbrev pub move : Bool → Bool → ℕ → Pool → Pool
+move from to s b = addDebt to s (dropDebt from s b)
+
+move_none : (from to : Bool) (b : Pool) → move from to 0 b ≡ b
+move_none from to b = go from to
+  where
+    less : (n : ℕ) → n - 0 ≡ n
+    less n = omega
+
+    more : (n : ℕ) → n + 0 ≡ n
+    more n = omega
+
+    go : (from to : Bool) → move from to 0 b ≡ b
+    go true true = rw (less b.flagged, more b.flagged) refl
+    go true false = rw (less b.flagged, more b.performing) refl
+    go false true = rw (less b.performing, more b.flagged) refl
+    go false false = rw (less b.performing, more b.performing) refl
+
+-- The debt shares of `b` with the flag `fl`
+abbrev pub bucket : Bool → Pool → ℕ
+bucket fl b = cond fl b.flagged b.performing
+
+move_back : (fl : Bool) (s : ℕ) (b : Pool) → s ≤ bucket fl b → move fl fl s b ≡ b
+move_back true s b le = let e : b.flagged - s + s ≡ b.flagged = omega in rw e refl
+move_back false s b le = let e : b.performing - s + s ≡ b.performing = omega in rw e refl
+
+unfoldable pub local-reflag : Standing → Bool → Standing
+local-reflag a to =
+    cond (agree to a.portfolio.flag) a (record a {
+      portfolio = record a.portfolio { flag = to };
+      loans = change-each (λ s. with-pool (move a.portfolio.flag to s)) a.portfolio.debts a.loans;
+    })
+
+-- Entries that nobody has changed, and ones of which one has less than before
+pub covers_same : (es : List Entry) → Single es → Covers (λ k. sumOf (amountIn k) es) es es
+covers_same es S n e at pos = (e, at, S n e at pos)
+
+pub covers_less : (es : List Entry) (slot : ℕ) (d : Entry) (left : ℕ)
+    → Single es
+    → get_elem? es slot ≡ some d
+    → left ≤ d.amount
+    → Covers (λ k. sumOf (amountIn k) (leave es slot d left)) es (leave es slot d left)
+covers_less es slot d left S was le n e at pos = go (eqb slot n) refl
+  where
+    new : Entry
+    new = record d { amount = left }
+
+    moved : (k : ℕ) → sumOf (amountIn k) (leave es slot d left) + amountIn k d ≡ sumOf (amountIn k) es + amountIn k new
+    moved k = sumOf_leave (amountIn k) es slot d left was
+
+    fewer : (c : Bool) → cond c left 0 ≤ cond c d.amount 0
+    fewer true = le
+    fewer false = omega
+
+    go : (c : Bool)
+        → eqb slot n ≡ c
+        → (x : Entry)
+          × (get_elem? (leave es slot d left) n ≡ some x)
+          × (sumOf (amountIn e.asset) (leave es slot d left) ≡ x.amount)
+    go true c =
+        let here : slot ≡ n = grind_qf in
+        let is : d ≡ e = some_injective (sym was ∙ ap (get_elem? es) here ∙ at) in
+        (new, subst (λ m. get_elem? (leave es slot d left) m ≡ some new) here (get_set_same es slot d new was),
+          subst (λ x. sumOf (amountIn x.asset) (leave es slot d left) ≡ left) is
+            (omega (moved d.asset, S slot d was (subst (λ x. 0 < x.amount) (sym is) pos),
+              amountIn_same d.asset d.amount, amountIn_same d.asset left)))
+    go false c =
+        let apart : some slot ≡ some n → ⊥ = λ s. grind_qf (some_injective s) in
+        let there : get_elem? (leave es slot d left) n ≡ some e = get_set_other es slot n new apart ∙ at in
+        (e, there,
+          omega (moved e.asset, S n e at pos, fewer (eqb d.asset e.asset),
+            entry_le (leave es slot d left) n e there))
+
+within_bucket : {w : World} {p : Portfolio} → Within w p → (k : ℕ) → owing k p ≤ bucket p.flag (w.pools k)
+within_bucket {w} {p} W k = go p.flag refl
+  where
+    go : (f : Bool) → p.flag ≡ f → owing k p ≤ bucket f (w.pools k)
+    go true f = omega (W.flagged k, (owes_true k p f).0)
+    go false f = omega (W.performing k, (owes_false k p f).1)
+
+-- `es` are the debts that the operation began with.
+pub reflag_local : {w : World} (i : ℕ) (a : Standing) (to : Bool) (es : List Entry)
+    → Within w a.portfolio
+    → Covers (λ k. owing k a.portfolio) es a.portfolio.debts
+    → ((k : ℕ) → sumOf (amountIn k) es ≡ 0 → owing k a.portfolio ≡ 0)
+    → Seen (λ k. loan-of w.now (w.pools k)) es a.loans
+    → Wrote w (reflag w i a.portfolio to) i es (local-reflag a to)
+unfolding reflag local-reflag
+reflag_local {w} i a to es W C rest s = go (agree to p.flag) refl
+  where
+    p : Portfolio
+    p = a.portfolio
+
+    pool : ℕ → Pool
+    pool j = move p.flag to (owing j p) (w.pools j)
+
+    others : (k : ℕ) → owing k p ≡ 0 → pool k ≡ w.pools k
+    others k z = ap (λ n. move p.flag to n (w.pools k)) z ∙ move_none p.flag to (w.pools k)
+
+    moved : Standing
+    moved = record a {
+      portfolio = record p { flag = to };
+      loans = change-each (λ s. with-pool (move p.flag to s)) p.debts a.loans;
+    }
+
+    go : (c : Bool) → agree to p.flag ≡ c → Wrote w (record w {
+      pools = pool;
+      portfolios = set w.portfolios i (record p { flag = to });
+    }) i es (cond c a moved)
+    go true c = record {
+      portfolios = ap (λ f. set w.portfolios i (record p { flag = f })) (agree_is to p.flag c);
+      pools = seen_change es (pools-of a.loans) (seen_pools w es a.loans s) λ n e at pos. still e.asset;
+      others = λ k z. others k (rest k z);
+      stakes = refl;
+      now = refl;
+    }
+      where
+        still : (k : ℕ) → pool k ≡ w.pools k
+        still k =
+            ap (λ f. move p.flag f (owing k p) (w.pools k)) (agree_is to p.flag c)
+              ∙ move_back p.flag (owing k p) (w.pools k) (within_bucket W k)
+    go false c = record {
+      portfolios = refl;
+      pools = seen_each (λ k. owing k p) (move p.flag to) es p.debts a.loans s C others (λ k pos. refl);
+      others = λ k z. others k (rest k z);
+      stakes = refl;
+      now = refl;
+    }
+
+-- Marks
+
+unfoldable pub local-mark : Standing → Bool → Option Standing
+local-mark a fl =
+    let p : Portfolio = a.portfolio in
+    guard
+      (cond fl (not p.flag && local-short p.held a.collateral p.debts a.loans)
+        (p.flag && local-covered p.held a.collateral p.debts a.loans))
+      (some (local-reflag a fl))
+
+reflag_listings : (w : World) (i : ℕ) (p : Portfolio) (fl : Bool) → (reflag w i p fl).listings ≡ w.listings
+unfolding reflag
+reflag_listings w i p fl = refl
+
+pub mark_local : (i : ℕ) (fl : Bool) {w0 : World} {a : Standing}
+    → let w : World = accrue (owed-by a.portfolio) w0 in
+      Ages w
+    → Within w a.portfolio
+    → Single a.portfolio.debts
+    → Shows w i a
+    → Agrees (λ a' w'. Wrote w w' i a.portfolio.debts a' × (w'.listings ≡ w.listings))
+      (local-mark a fl) (mark w0 i fl)
+unfolding local-mark mark
+mark_local i fl {w0} {a} A W S s =
+    rw s.at (agree_guard _ _ _ _ same λ yes. (reflag_local i a fl debts W (covers_same debts S) (λ k z. z) s.seen.1, reflag_listings w i a.portfolio fl))
+  where
+    w : World
+    w = accrue (owed-by a.portfolio) w0
+
+    debts : List Entry
+    debts = a.portfolio.debts
+
+    same : cond fl (not a.portfolio.flag && local-short a.portfolio.held a.collateral debts a.loans)
+        (a.portfolio.flag && local-covered a.portfolio.held a.collateral debts a.loans)
+          ≡ cond fl (not a.portfolio.flag && short w a.portfolio) (a.portfolio.flag && covered w a.portfolio)
+    same =
+        rw (short_local a.portfolio a.collateral a.loans A s.seen,
+          covered_local a.portfolio a.collateral a.loans A s.seen) refl
+
+-- Write-offs
+
+abbrev pub local-write-off : Standing → Standing
+local-write-off a = record a {
+  portfolio = record a.portfolio { debts = clearAll a.portfolio.debts; flag = false };
+  loans = change-each (λ s. with-pool (writeDown a.portfolio.flag s)) a.portfolio.debts a.loans;
+}
+
+pub write_off_local : {w : World} (i : ℕ) (a : Standing) (es : List Entry)
+    → Covers (λ k. owing k a.portfolio) es a.portfolio.debts
+    → ((k : ℕ) → sumOf (amountIn k) es ≡ 0 → owing k a.portfolio ≡ 0)
+    → Seen (λ k. loan-of w.now (w.pools k)) es a.loans
+    → Wrote w (writeOff w i a.portfolio) i es (local-write-off a)
+unfolding writeOff
+write_off_local {w} i a es C rest s = record {
+  portfolios = refl;
+  pools = seen_each (λ k. owing k p) (writeDown p.flag) es p.debts a.loans s C others some;
+  others = λ k z. others k (rest k z);
+  stakes = refl;
+  now = refl;
+}
+  where
+    p : Portfolio
+    p = a.portfolio
+
+    pool : ℕ → Pool
+    pool j = cond (owed-by p j) (writeDown p.flag (owing j p) (w.pools j)) (w.pools j)
+
+    others : (k : ℕ) → owing k p ≡ 0 → pool k ≡ w.pools k
+    others k z = let no : owed-by p k ≡ false = grind_qf in rw no refl
+
+    some : (k : ℕ) → 0 < owing k p → pool k ≡ writeDown p.flag (owing k p) (w.pools k)
+    some k pos = let yes : owed-by p k ≡ true = grind_qf in rw yes refl
+
+-- Liquidations
+
+abbrev pub local-wants : Standing → Bool
+local-wants a =
+    let p : Portfolio = a.portfolio in
+    not (isEmpty p.debts)
+      && (local-insolvent p.held a.collateral p.debts a.loans
+        || (p.flag && not (local-covered p.held a.collateral p.debts a.loans)))
+
+wants_local : {w : World} (a : Standing)
+    → Ages w
+    → SeenAll w a.portfolio a.collateral a.loans
+    → local-wants a ≡ wantsFlag w a.portfolio
+unfolding wantsFlag
+wants_local {w} a A s =
+    rw (insolvent_local w a.portfolio a.collateral a.loans s, covered_local a.portfolio a.collateral a.loans A s) refl
+
+abbrev pub local-may-liquidate : Standing → Bool
+local-may-liquidate a =
+    let p : Portfolio = a.portfolio in
+    local-liquidatable p.held a.collateral p.debts a.loans
+      || (p.flag && not (local-covered p.held a.collateral p.debts a.loans))
+
+may_liquidate_local : {w : World} (a : Standing)
+    → Ages w
+    → SeenAll w a.portfolio a.collateral a.loans
+    → local-may-liquidate a ≡ mayLiquidate w a.portfolio
+unfolding mayLiquidate
+may_liquidate_local {w} a A s =
+    rw (liquidatable_local w a.portfolio a.collateral a.loans s, covered_local a.portfolio a.collateral a.loans A s)
+      refl
+
+abbrev pub local-settle : Standing → Standing
+local-settle a = cond (isEmpty a.portfolio.held) (local-write-off a) (local-reflag a (local-wants a))
+
+-- `es` are the debts that the liquidation began with.
+settle_local : {w : World} (i : ℕ) (a : Standing) (es : List Entry)
+    → Ages w
+    → Within w a.portfolio
+    → Covers (λ k. owing k a.portfolio) es a.portfolio.debts
+    → ((k : ℕ) → sumOf (amountIn k) es ≡ 0 → owing k a.portfolio ≡ 0)
+    → Seen (λ k. loan-of w.now (w.pools k)) es a.loans
+    → SeenAll w a.portfolio a.collateral a.loans
+    → Wrote w (settle w i a.portfolio) i es (local-settle a) × ((settle w i a.portfolio).listings ≡ w.listings)
+unfolding settle writeOff reflag
+settle_local {w} i a es A W C rest s all = go (isEmpty a.portfolio.held)
+  where
+    go : (c : Bool)
+        → let w' : World = cond c (writeOff w i a.portfolio) (reflag w i a.portfolio (wantsFlag w a.portfolio)) in
+          Wrote w w' i es (cond c (local-write-off a) (local-reflag a (local-wants a))) × (w'.listings ≡ w.listings)
+    go true = (write_off_local i a es C rest s, refl)
+    go false =
+        (subst (λ f. Wrote w (reflag w i a.portfolio f) i es (local-reflag a (local-wants a))) (wants_local a A all)
+          (reflag_local i a (local-wants a) es W C rest s), refl)
+
+-- What the code does to the pool that is paid
+abbrev pub collect : Bool → Payment → Pool → Pool
+collect fl r b =
+    let b' : Pool = dropDebt fl r.cleared b in
+    record b' { cash = b'.cash + r.cost; room = roomier b'.room r.cost; vault = b'.vault + r.cost }
+
+collect_loan : (fl : Bool) (r : Payment) (b : Pool) (now : ℕ)
+    → loan-of now (collect fl r b) ≡ with-pool (collect fl r) (loan-of now b)
+collect_loan true r b now = refl
+collect_loan false r b now = refl
+
+collect_cash : (fl : Bool) (r : Payment) (b : Pool) → (collect fl r b).cash ≡ b.cash + r.cost
+collect_cash true r b = refl
+collect_cash false r b = refl
+
+settle_cash : (w : World) (i : ℕ) (p : Portfolio) (k : ℕ) → ((settle w i p).pools k).cash ≡ (w.pools k).cash
+unfolding settle writeOff reflag
+settle_cash w i p k = go (isEmpty p.held)
+  where
+    b : Pool
+    b = w.pools k
+
+    s : ℕ
+    s = owing k p
+
+    go : (c : Bool)
+        → ((cond c (record w {
+            pools = λ j. cond (owed-by p j) (writeDown p.flag (owing j p) (w.pools j)) (w.pools j);
+            portfolios = set w.portfolios i (record p { debts = clearAll p.debts; flag = false });
+          }) (record w {
+            pools = λ j. addDebt (wantsFlag w p) (owing j p) (dropDebt p.flag (owing j p) (w.pools j));
+            portfolios = set w.portfolios i (record p { flag = wantsFlag w p });
+          })).pools k).cash ≡ b.cash
+    go true = down (owed-by p k) p.flag
+      where
+        down : (o from : Bool) → (cond o (writeDown from s b) b).cash ≡ b.cash
+        down true true = refl
+        down true false = refl
+        down false from = refl
+    go false = moved (wantsFlag w p) p.flag
+      where
+        moved : (to from : Bool) → (addDebt to s (dropDebt from s b)).cash ≡ b.cash
+        moved true true = refl
+        moved true false = refl
+        moved false true = refl
+        moved false false = refl
+
+collect_vault : (fl : Bool) (r : Payment) (b : Pool) → (collect fl r b).vault ≡ b.vault + r.cost
+collect_vault true r b = refl
+collect_vault false r b = refl
+
+-- How the vaults of the model's pools move
+
+pub reflag_vault : (w : World) (i : ℕ) (p : Portfolio) (f : Bool) (j : ℕ)
+    → ((reflag w i p f).pools j).vault ≡ (w.pools j).vault
+unfolding reflag
+reflag_vault w i p f j = go f p.flag
+  where
+    go : (to from : Bool)
+        → (addDebt to (owing j p) (dropDebt from (owing j p) (w.pools j))).vault ≡ (w.pools j).vault
+    go true true = refl
+    go true false = refl
+    go false true = refl
+    go false false = refl
+
+write_off_vault : (w : World) (i : ℕ) (p : Portfolio) (j : ℕ)
+    → ((writeOff w i p).pools j).vault ≡ (w.pools j).vault
+unfolding writeOff
+write_off_vault w i p j = go (owed-by p j) p.flag
+  where
+    go : (o from : Bool) → (cond o (writeDown from (owing j p) (w.pools j)) (w.pools j)).vault ≡ (w.pools j).vault
+    go true true = refl
+    go true false = refl
+    go false from = refl
+
+settle_vault : (w : World) (i : ℕ) (p : Portfolio) (j : ℕ) → ((settle w i p).pools j).vault ≡ (w.pools j).vault
+unfolding settle
+settle_vault w i p j = go (isEmpty p.held)
+  where
+    go : (c : Bool)
+        → ((cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).pools j).vault ≡ (w.pools j).vault
+    go true = write_off_vault w i p j
+    go false = reflag_vault w i p (wantsFlag w p) j
+
+collect_ages : (fl : Bool) (r : Payment) (b : Pool)
+    → b.maxAge ≤ b.expiry
+    → (collect fl r b).maxAge ≤ (collect fl r b).expiry
+collect_ages true r b h = h
+collect_ages false r b h = h
+
+payIn_ages : {w : World} (fl : Bool) (e : Entry) (r : Payment) → Ages w → Ages (payIn w fl e r)
+payIn_ages {w} fl e r A = record {
+  listing = A.listing;
+  pool =
+      λ k.
+        at_update (λ j b. b.maxAge ≤ b.expiry) w.pools e.asset _ k
+          (collect_ages fl r (w.pools e.asset) (A.pool e.asset)) λ h. A.pool k;
+}
+
+pub seen_one : {C : Type 0} {f g : ℕ → C} (es : List Entry) (cs : List C) (slot : ℕ) (d : Entry) (new : C)
+    → Seen f es cs
+    → get_elem? es slot ≡ some d
+    → g d.asset ≡ new
+    → ((n : ℕ) (e : Entry)
+      → get_elem? es n ≡ some e
+      → 0 < e.amount
+      → (some slot ≡ some n → ⊥)
+      → g e.asset ≡ f e.asset)
+    → Seen g es (set cs slot new)
+seen_one [] cs slot d new s at is apart = absurd grind
+seen_one (x ∷ xs) [] slot d new s at is apart = absurd s
+seen_one {f} {g} (x ∷ xs) (c ∷ cs) zero d new s at is apart =
+    (inr (ap (λ e. g e.asset) (some_injective at) ∙ is),
+      seen_change xs cs s.1 λ n e h pos. apart (suc n) e h pos λ q. absurd (grind_qf (some_injective q)))
+seen_one {f} {g} (x ∷ xs) (c ∷ cs) (suc slot) d new s at is apart =
+    (elim s.0 [ inl z ↦ inl z | inr q ↦ head (eqb x.amount 0) refl q ],
+      seen_one xs cs slot d new s.1 at is λ n e h pos no.
+        apart (suc n) e h pos λ q. no (ap some (omega (some_injective q))))
+  where
+    head : (b : Bool) → eqb x.amount 0 ≡ b → f x.asset ≡ c → (x.amount ≡ 0) ⊎ (g x.asset ≡ c)
+    head true h q = inl grind_qf
+    head false h q = inr (apart zero x refl grind_qf (λ r. absurd (grind_qf (some_injective r))) ∙ q)
+
+-- Two live entries of a portfolio are of different assets.
+pub distinct : (es : List Entry) (slot n : ℕ) (d e : Entry)
+    → Single es
+    → get_elem? es slot ≡ some d
+    → 0 < d.amount
+    → get_elem? es n ≡ some e
+    → 0 < e.amount
+    → (some slot ≡ some n → ⊥)
+    → eqb e.asset d.asset ≡ false
+distinct es slot n d e S at pos there live other = go (eqb e.asset d.asset) refl
+  where
+    without : List Entry
+    without = leave es slot d 0
+
+    none-left : sumOf (amountIn d.asset) without ≡ 0
+    none-left =
+        omega (sumOf_leave (amountIn d.asset) es slot d 0 at, S slot d at pos, amountIn_same d.asset d.amount,
+          amountIn_same d.asset 0)
+
+    go : (c : Bool) → eqb e.asset d.asset ≡ c → c ≡ false
+    go false h = refl
+    go true h =
+        let same : e.asset ≡ d.asset = grind_qf in
+        let part = entry_le without n e (get_set_other es slot n (record d { amount = 0 }) other ∙ there) in
+        absurd (omega (subst (λ k. e.amount ≤ sumOf (amountIn k) without) same part, none-left, live))
+
+-- The least that an atom of collateral is worth, and 0 unless its price is fresh
+abbrev pub sure-price : Collateral → ℕ
+sure-price x = cond x.price.fresh x.price.low 0
+
+sure_price_same : (l : Listing) (now : ℕ)
+    → l.maxAge ≤ l.expiry
+    → sure-price (collateral-of now l) ≡ strictPrice l now
+unfolding strict lenient
+sure_price_same l now le =
+    rw (price_fresh l.quote l.maxPrice l.maxAge l.expiry now le, price_low l.quote l.maxPrice l.maxAge l.expiry now)
+      (go (fresh l.quote l.maxAge now) refl)
+  where
+    go : (c : Bool)
+        → fresh l.quote l.maxAge now ≡ c
+        → cond c (lenient l.quote l.expiry now l.quote.low l.maxPrice) 0 ≡ strictPrice l now
+    go true h = rw (h, fresh_not_expired l.quote l.maxAge l.expiry now le h) refl
+    go false h = rw h refl
+
+-- What an atom of collateral is sold for, if it is fresh
+abbrev pub sale-price : Collateral → ℕ
+sale-price x = cond x.price.fresh x.price.sale 0
+
+sale_price_same : (l : Listing) (now : ℕ)
+    → l.maxAge ≤ l.expiry
+    → sale-price (collateral-of now l) ≡ salePrice l now
+unfolding salePrice
+sale_price_same l now le =
+    rw (price_fresh l.quote l.maxPrice l.maxAge l.expiry now le) (go (fresh l.quote l.maxAge now) refl)
+  where
+    go : (c : Bool)
+        → fresh l.quote l.maxAge now ≡ c
+        → cond c (collateral-of now l).price.sale 0 ≡ cond c l.quote.low 0
+    go true h = price_sale l.quote l.maxPrice l.maxAge l.expiry now le h
+    go false h = refl
+
+-- What moved in a liquidation
+pub record Trade : Type 0 where
+  pub cost : ℕ
+  pub seized : ℕ
+
+-- The terms of a payment, as the code works them out
+abbrev pub local-terms : Standing → Entry → Entry → Loan → Collateral → ℕ → Terms
+local-terms a d c l x limit =
+    let p : Portfolio = a.portfolio in
+    termsFor (local-liquidatable p.held a.collateral p.debts a.loans) (local-insolvent p.held a.collateral p.debts a.loans)
+      (local-missing p.held a.collateral p.debts a.loans) l.pool.weight
+      (creditSold x.initial x.bonus (sure-price x) (sale-price x)) x.bonus
+      (local-spare p.held a.collateral p.debts a.loans x) l.price.high (sale-price x) l.pool.index d.amount l.pool.minDebt c.amount limit
+
+pub local_within : (a : Standing) (d c : Entry) (l : Loan) (x : Collateral) (limit : ℕ)
+    → (local-terms a d c l x limit).most ≤ limit
+unfolding termsFor
+local_within a d c l x limit = less _ _
+  where
+    less : (b : Bool) (n : ℕ) → cond b (min limit n) limit ≤ limit
+    less true n = omega
+    less false n = le_refl _
+
+unfoldable pub local-liquidate : Standing → ℕ → ℕ → ℕ → ℕ → Option (Standing × Trade)
+local-liquidate a dslot cslot limit least =
+    andThen (get_elem? a.portfolio.debts dslot) λ d.
+      andThen (get_elem? a.portfolio.held cslot) λ c.
+        guard (ltb 0 d.amount && ltb 0 c.amount)
+          (andThen (get_elem? a.loans dslot) λ l.
+            andThen (get_elem? a.collateral cslot) λ x.
+              let p : Portfolio = a.portfolio in
+              let t : Terms = local-terms a d c l x limit in
+              let r : Payment = pay l.pool.index d.amount t.most in
+              let last : Bool = p.flag && isEmpty (leave p.debts dslot d (d.amount - r.cleared)) in
+              let got : ℕ = seizure last r.cost l.price.high t.bonus (sale-price x) c.amount in
+              guard
+                (local-may-liquidate a
+                  && l.price.fresh
+                  && x.price.fresh
+                  && ltb 0 r.cleared
+                  && ltb 0 got
+                  && leb (least * r.cost) (got * limit)
+                  && (eqb got c.amount || enoughLeft l.pool (d.amount - r.cleared)))
+                (some (local-settle (record a {
+                  portfolio = record p {
+                    held = leave p.held cslot c (c.amount - got);
+                    debts = leave p.debts dslot d (d.amount - r.cleared);
+                  };
+                  loans = set a.loans dslot (with-pool (collect p.flag r) l);
+                }), record { cost = r.cost; seized = got })))
+
+-- What a liquidation did to the world: the pools and the portfolio, and the one listing.
+pub record Seized (w w' : World) (i dslot cslot : ℕ) (a a' : Standing) (t : Trade) : Type 0 where
+  pub wrote : Wrote w w' i a.portfolio.debts a'
+  pub c : Entry
+  pub at-c : get_elem? a.portfolio.held cslot ≡ some c
+  pub d : Entry
+  pub at-d : get_elem? a.portfolio.debts dslot ≡ some d
+  pub cost : (w'.pools d.asset).cash ≡ (w.pools d.asset).cash + t.cost
+  pub vault : (w'.pools d.asset).vault ≡ (w.pools d.asset).vault + t.cost
+  pub elsewhere : (k : ℕ) → eqb k d.asset ≡ false → (w'.pools k).vault ≡ (w.pools k).vault
+  pub listings : w'.listings ≡ (takeOut w c t.seized).listings
+
+pub liquidate_local : (i dslot cslot limit least : ℕ) {w0 : World} {a : Standing}
+    → let w : World = accrue (owed-by a.portfolio) w0 in
+      Ages w
+    → Inv w
+    → Singles a.portfolio
+    → Shows w i a
+    → Agrees (λ (r : Standing × Trade) w'. Seized w w' i dslot cslot a r.0 r.1)
+      (local-liquidate a dslot cslot limit least)
+      (liquidate w0 i dslot cslot limit least)
+unfolding local-liquidate liquidate
+liquidate_local i dslot cslot limit least {w0} {a} A I S s =
+    rw s.at
+      (agree_then (get_elem? p.debts dslot) _ _ λ d atd.
+        agree_then (get_elem? p.held cslot) _ _ λ c atc. go d c atd atc (ltb 0 d.amount && ltb 0 c.amount) refl)
+  where
+    p : Portfolio
+    p = a.portfolio
+
+    w : World
+    w = accrue (owed-by p) w0
+
+    R : Standing × Trade → World → Type 0
+    R r w' = Seized w w' i dslot cslot a r.0 r.1
+
+    on : Entry → Entry → Terms
+    on d c = terms w p d c limit
+
+    paid : Entry → Entry → Payment
+    paid d c = pay (w.pools d.asset).index d.amount (on d c).most
+
+    got : Entry → Entry → ℕ
+    got d c = bought w p dslot d c (on d c)
+
+    -- As the code works it out
+    local-got : Entry → Entry → ℕ
+    local-got d c =
+        seizure (p.flag && isEmpty (leave p.debts dslot d (d.amount - (paid d c).cleared))) (paid d c).cost (loan-of w.now (w.pools d.asset)).price.high (on d c).bonus
+          (sale-price (collateral-of w.now (w.listings c.asset))) c.amount
+
+    same-got : (d c : Entry) → local-got d c ≡ got d c
+    same-got d c =
+        let b : Pool = w.pools d.asset in
+        rw (sale_price_same (w.listings c.asset) w.now (A.listing c.asset),
+            price_high b.quote b.maxPrice b.maxAge b.expiry w.now)
+          refl
+
+    terms_same : (d c : Entry)
+        → local-terms a d c (loan-of w.now (w.pools d.asset)) (collateral-of w.now (w.listings c.asset)) limit ≡ on d c
+    terms_same d c =
+        let b : Pool = w.pools d.asset in
+        rw (liquidatable_local w p a.collateral a.loans s.seen, insolvent_local w p a.collateral a.loans s.seen,
+            missing_local w p a.collateral a.loans s.seen, sure_price_same (w.listings c.asset) w.now (A.listing c.asset),
+            sale_price_same (w.listings c.asset) w.now (A.listing c.asset),
+            spare_local w p a.collateral a.loans (w.listings c.asset) s.seen,
+            price_high b.quote b.maxPrice b.maxAge b.expiry w.now)
+          refl
+
+    allowed : Entry → Entry → Bool
+    allowed d c =
+        mayLiquidate w p
+          && fresh (w.pools d.asset).quote (w.pools d.asset).maxAge w.now
+          && fresh (w.listings c.asset).quote (w.listings c.asset).maxAge w.now
+          && ltb 0 (paid d c).cleared
+          && ltb 0 (got d c)
+          && leb (least * (paid d c).cost) (got d c * limit)
+          && (eqb (got d c) c.amount || enoughLeft (w.pools d.asset) (d.amount - (paid d c).cleared))
+
+    before-settling : Entry → Entry → Standing
+    before-settling d c = record a {
+      portfolio = after-liquidation w p dslot d cslot c (on d c);
+      loans = set a.loans dslot (with-pool (collect p.flag (paid d c)) (loan-of w.now (w.pools d.asset)));
+    }
+
+    does : (d c : Entry)
+        → get_elem? p.debts dslot ≡ some d
+        → get_elem? p.held cslot ≡ some c
+        → 0 < d.amount
+        → 0 < c.amount
+        → Seized w (settle (traded w p dslot d c (on d c)) i (after-liquidation w p dslot d cslot c (on d c))) i dslot cslot a
+          (local-settle (before-settling d c)) (record { cost = (paid d c).cost; seized = got d c })
+    does d c atd atc posd posc = record {
+      wrote = record {
+        portfolios = settled.0.portfolios;
+        pools = settled.0.pools;
+        others = λ k z. settled.0.others k z ∙ untouched k (free-of k z);
+        stakes = settled.0.stakes;
+        now = settled.0.now;
+      };
+      c = c;
+      at-c = atc;
+      d = d;
+      at-d = atd;
+      cost = settle_cash w1 i p' d.asset ∙ paid-in;
+      vault = settle_vault w1 i p' d.asset ∙ paid-vault;
+      elsewhere = λ k h. settle_vault w1 i p' k ∙ ap (λ b. b.vault) (untouched k h);
+      listings = settled.1;
+    }
+      where
+        w1 : World
+        w1 = traded w p dslot d c (on d c)
+
+        r : Payment
+        r = paid d c
+
+        p' : Portfolio
+        p' = after-liquidation w p dslot d cslot c (on d c)
+
+        le : r.cleared ≤ d.amount
+        le = cleared_le (w.pools d.asset).index d.amount (on d c).most (I.from-one d.asset)
+
+        W : Within w1 p'
+        W =
+            let m = payIn_moves w p dslot d r (within I s.at) atd le (pay_worth _ _ _) in
+            within_moves (within_moves (within I s.at) m)
+              (takeOut_moves (payIn w p.flag d r) (record p { debts = leave p.debts dslot d (d.amount - r.cleared) })
+                cslot c (got d c) (within_moves (within I s.at) m) atc (seizure_le _ _ _ _ _ _))
+
+        paid-in : (w1.pools d.asset).cash ≡ (w.pools d.asset).cash + r.cost
+        paid-in = let yes : eqb d.asset d.asset ≡ true = grind_qf in rw yes (collect_cash p.flag r (w.pools d.asset))
+
+        paid-vault : (w1.pools d.asset).vault ≡ (w.pools d.asset).vault + r.cost
+        paid-vault = let yes : eqb d.asset d.asset ≡ true = grind_qf in rw yes (collect_vault p.flag r (w.pools d.asset))
+
+        untouched : (k : ℕ) → eqb k d.asset ≡ false → w1.pools k ≡ w.pools k
+        untouched k h = rw h refl
+
+        free-of : (k : ℕ) → sumOf (amountIn k) p.debts ≡ 0 → eqb k d.asset ≡ false
+        free-of k z = here (eqb k d.asset) refl
+          where
+            here : (b : Bool) → eqb k d.asset ≡ b → b ≡ false
+            here false h = refl
+            here true h =
+                let is : d.asset ≡ k = grind_qf in
+                let part = entry_le p.debts dslot d atd in
+                absurd (omega (subst (λ j. d.amount ≤ sumOf (amountIn j) p.debts) is part, z, posd))
+
+        loan-seen : Seen (λ k. loan-of w1.now (w1.pools k)) p.debts
+            (set a.loans dslot (with-pool (collect p.flag r) (loan-of w.now (w.pools d.asset))))
+        loan-seen =
+            seen_one p.debts a.loans dslot d _ s.seen.1 atd paid-pool λ n e at pos other.
+              ap (loan-of w.now) (untouched e.asset (distinct p.debts dslot n d e S.debts atd posd at pos other))
+          where
+            paid-pool : loan-of w.now (w1.pools d.asset)
+                ≡ with-pool (collect p.flag r) (loan-of w.now (w.pools d.asset))
+            paid-pool =
+                let yes : eqb d.asset d.asset ≡ true = grind_qf in
+                rw yes (collect_loan p.flag r (w.pools d.asset) w.now)
+
+        all-seen : SeenAll w1 p' a.collateral
+            (set a.loans dslot (with-pool (collect p.flag r) (loan-of w.now (w.pools d.asset))))
+        all-seen =
+            (seen_change _ _
+              (seen_set p.held a.collateral cslot c (record c { amount = c.amount - got d c }) s.seen.0 atc
+                (inr (posc, refl)))
+              (λ n e _ _. takeOut_shows w c (got d c) e.asset),
+              seen_set p.debts _ dslot d (record d { amount = d.amount - r.cleared }) loan-seen atd (inr (posd, refl)))
+
+        fewer : (k : ℕ) → sumOf (amountIn k) p.debts ≡ 0 → owing k p' ≡ 0
+        fewer k z =
+            let part = sumOf_leave (amountIn k) p.debts dslot d (d.amount - r.cleared) atd in
+            omega (part, z, le_part (eqb d.asset k))
+          where
+            le_part : (b : Bool) → cond b (d.amount - r.cleared) 0 ≤ cond b d.amount 0
+            le_part true = omega
+            le_part false = omega
+
+        settled : Wrote w1 (settle w1 i p') i p.debts (local-settle (before-settling d c))
+            × ((settle w1 i p').listings ≡ w1.listings)
+        settled =
+            settle_local i (before-settling d c) p.debts
+              (takeOut_ages c (got d c) (payIn_ages p.flag d r A)) W
+              (covers_less p.debts dslot d (d.amount - r.cleared) S.debts atd omega) fewer loan-seen all-seen
+
+    go : (d c : Entry)
+        → get_elem? p.debts dslot ≡ some d
+        → get_elem? p.held cslot ≡ some c
+        → (b : Bool)
+        → ltb 0 d.amount && ltb 0 c.amount ≡ b
+        → Agrees R
+          (guard b
+            (andThen (get_elem? a.loans dslot) λ l.
+              andThen (get_elem? a.collateral cslot) λ x.
+                let t : Terms = local-terms a d c l x limit in
+              let r : Payment = pay l.pool.index d.amount t.most in
+                let q : ℕ = seizure (p.flag && isEmpty (leave p.debts dslot d (d.amount - r.cleared))) r.cost l.price.high t.bonus (sale-price x) c.amount in
+                guard
+                  (local-may-liquidate a
+                    && l.price.fresh
+                    && x.price.fresh
+                    && ltb 0 r.cleared
+                    && ltb 0 q
+                    && leb (least * r.cost) (q * limit)
+                    && (eqb q c.amount || enoughLeft l.pool (d.amount - r.cleared)))
+                  (some (local-settle (record a {
+                    portfolio = record p {
+                      held = leave p.held cslot c (c.amount - q);
+                      debts = leave p.debts dslot d (d.amount - r.cleared);
+                    };
+                    loans = set a.loans dslot (with-pool (collect p.flag r) l);
+                  }), record { cost = r.cost; seized = q }))))
+          (guard (allowed d c)
+            (some (settle (traded w p dslot d c (on d c)) i (after-liquidation w p dslot d cslot c (on d c)))))
+    go d c atd atc false h = agree_none {R = R} (allowed d c) _ λ yes. nothing yes
+      where
+        nothing : allowed d c ≡ true → ⊥
+        nothing all =
+            let pays : 0 < (paid d c).cleared = grind_qf in
+            let buys : 0 < got d c = grind_qf in
+            let le = cleared_le (w.pools d.asset).index d.amount (on d c).most (I.from-one d.asset) in
+            let le' : got d c ≤ c.amount = seizure_le _ _ _ _ _ _ in
+            let posd : 0 < d.amount = omega in
+            let posc : 0 < c.amount = omega in
+            grind_qf (posd, posc)
+    go d c atd atc true h =
+        let posd : 0 < d.amount = grind_qf in
+        let posc : 0 < c.amount = grind_qf in
+        rw (seen_at p.debts a.loans dslot d s.seen.1 atd posd, seen_at p.held a.collateral cslot c s.seen.0 atc posc,
+            terms_same d c)
+          (agree_guard {R = R} _ (allowed d c)
+            (local-settle (sold (local-got d c)), record { cost = (paid d c).cost; seized = local-got d c })
+            (settle (traded w p dslot d c (on d c)) i (after-liquidation w p dslot d cslot c (on d c))) same
+            λ ok.
+              subst
+                (λ n.
+                  Seized w (settle (traded w p dslot d c (on d c)) i (after-liquidation w p dslot d cslot c (on d c))) i dslot cslot a
+                    (local-settle (sold n)) (record { cost = (paid d c).cost; seized = n }))
+                (sym (same-got d c)) (does d c atd atc posd posc))
+      where
+        b : Pool
+        b = w.pools d.asset
+
+        l : Listing
+        l = w.listings c.asset
+
+        sold : ℕ → Standing
+        sold n = record a {
+          portfolio = record p {
+            held = leave p.held cslot c (c.amount - n);
+            debts = leave p.debts dslot d (d.amount - (paid d c).cleared);
+          };
+          loans = set a.loans dslot (with-pool (collect p.flag (paid d c)) (loan-of w.now b));
+        }
+
+        same : local-may-liquidate a
+            && (loan-of w.now b).price.fresh
+            && (collateral-of w.now l).price.fresh
+            && ltb 0 (paid d c).cleared
+            && ltb 0 (local-got d c)
+            && leb (least * (paid d c).cost) (local-got d c * limit)
+            && (eqb (local-got d c) c.amount || enoughLeft b (d.amount - (paid d c).cleared))
+              ≡ allowed d c
+        same =
+            rw (same-got d c, price_fresh b.quote b.maxPrice b.maxAge b.expiry w.now (A.pool d.asset),
+                price_fresh l.quote l.maxPrice l.maxAge l.expiry w.now (A.listing c.asset),
+                may_liquidate_local a A s.seen)
+              refl
+
+-- Borrowing. `a` has the pool `k` at the place of the entry, whether that is free or not.
+
+abbrev pub advance : ℕ → ℕ → Pool → Pool
+advance amount s b = record b { cash = b.cash - amount; performing = b.performing + s; room = b.room - amount; vault = b.vault - amount }
+
+unfoldable pub local-borrow : Standing → ℕ → ℕ → ℕ → Option Standing
+local-borrow a slot k amount =
+    andThen (get_elem? a.loans slot) λ l.
+      let s : ℕ = ceilDiv (amount * ONE) l.pool.index in
+      andThen (put a.portfolio.debts slot k s) λ debts.
+        andThen (get_elem? debts slot) λ e.
+          let a' : Standing = record a {
+            portfolio = record a.portfolio { debts = debts };
+            loans = set a.loans slot (with-pool (advance amount s) l);
+          } in
+          guard
+            (ltb 0 amount
+              && leb amount l.pool.cash
+              && leb amount l.pool.room
+              && not a.portfolio.flag
+              && leb l.pool.minDebt (owedAt l.pool.index e.amount)
+              && leb (owedAt l.pool.index (debtShares l.pool + s) + l.pool.lost) l.pool.debtCap
+              && local-may-leave a')
+            (some a')
+
+-- What `put` checked and did
+record Placed (es es' : List Entry) (slot k a : ℕ) : Type 0 where
+  e : Entry
+  now-at : get_elem? es' slot ≡ some e
+  is-of : e.asset ≡ k
+  all : sumOf (amountIn k) es' ≡ e.amount
+  is : es' ≡ set es slot e
+  apart : (n : ℕ) (x : Entry)
+      → get_elem? es n ≡ some x
+      → 0 < x.amount
+      → (some slot ≡ some n → ⊥)
+      → eqb x.asset k ≡ false
+
+placed : (es : List Entry) (slot k a : ℕ) {es' : List Entry} → put es slot k a ≡ some es' → Placed es es' slot k a
+unfolding put
+placed es slot k a {es'} h =
+    let e = bind_spec (get_elem? es slot) _ h in
+    let g = guard_spec _ e.2 in
+    let is : set es slot (new e.0) ≡ es' = some_injective g.1 in
+    let zero-else : sumOf (amountIn k) (set es slot blank) ≡ 0 = none-else _ _ g.0 in
+    record {
+      e = new e.0;
+      now-at = subst (λ x. get_elem? x slot ≡ some (new e.0)) is (get_set_same es slot e.0 (new e.0) e.1);
+      is-of = refl;
+      all =
+          subst (λ x. sumOf (amountIn k) x ≡ e.0.amount + a) is
+            (omega (sumOf_set (amountIn k) es slot e.0 (new e.0) e.1, sumOf_set (amountIn k) es slot e.0 blank e.1,
+              zero-else, amountIn_same k (e.0.amount + a), amountIn_same k 0));
+      is = sym is;
+      apart = λ n x at pos other. go n x at pos other zero-else (eqb x.asset k) refl;
+    }
+  where
+    blank : Entry
+    blank = record { asset = k; amount = 0 }
+
+    new : Entry → Entry
+    new e = record { asset = k; amount = e.amount + a }
+
+    none-else : (c : Bool) (n : ℕ) → c && eqb n 0 ≡ true → n ≡ 0
+    none-else c n h = grind
+
+    go : (n : ℕ) (x : Entry)
+        → get_elem? es n ≡ some x
+        → 0 < x.amount
+        → (some slot ≡ some n → ⊥)
+        → sumOf (amountIn k) (set es slot blank) ≡ 0
+        → (c : Bool)
+        → eqb x.asset k ≡ c
+        → c ≡ false
+    go n x at pos other z false h = refl
+    go n x at pos other z true h =
+        let same : x.asset ≡ k = grind_qf in
+        let part = entry_le (set es slot blank) n x (get_set_other es slot n blank other ∙ at) in
+        absurd (omega (subst (λ j. x.amount ≤ sumOf (amountIn j) (set es slot blank)) same part, z, pos))
+
+seen_place : {C : Type 0} {f g : ℕ → C} (es : List Entry) (cs : List C) (slot : ℕ) (d : Entry) (new : C)
+    → Seen f es cs
+    → g d.asset ≡ new
+    → ((n : ℕ) (e : Entry)
+      → get_elem? es n ≡ some e
+      → 0 < e.amount
+      → (some slot ≡ some n → ⊥)
+      → g e.asset ≡ f e.asset)
+    → Seen g (set es slot d) (set cs slot new)
+seen_place [] [] slot d new s is apart = tt
+seen_place [] (c ∷ cs) slot d new s is apart = absurd s
+seen_place (x ∷ xs) [] slot d new s is apart = absurd s
+seen_place (x ∷ xs) (c ∷ cs) zero d new s is apart =
+    (inr is,
+      seen_change xs cs s.1 λ n e h pos. apart (suc n) e h pos λ q. absurd (grind_qf (some_injective q)))
+seen_place {f} {g} (x ∷ xs) (c ∷ cs) (suc slot) d new s is apart =
+    (elim s.0 [ inl z ↦ inl z | inr q ↦ head (eqb x.amount 0) refl q ],
+      seen_place xs cs slot d new s.1 is λ n e h pos other.
+        apart (suc n) e h pos λ q. other (ap some (omega (some_injective q))))
+  where
+    head : (b : Bool) → eqb x.amount 0 ≡ b → f x.asset ≡ c → (x.amount ≡ 0) ⊎ (g x.asset ≡ c)
+    head true h q = inl grind_qf
+    head false h q = inr (apart zero x refl grind_qf (λ r. absurd (grind_qf (some_injective r))) ∙ q)
+
+pub record Borrowed (w w' : World) (i slot k amount : ℕ) (a a' : Standing) : Type 0 where
+  pub result : w' ≡ setPortfolio (lend w k amount (ceilDiv (amount * ONE) (w.pools k).index)) i a'.portfolio
+  pub seen : SeenAll w' a'.portfolio a'.collateral a'.loans
+  -- The loan at `slot` is of the pool `k`, and the others are as they were.
+  pub loans : a'.loans ≡ set a.loans slot (loan-of w'.now (w'.pools k))
+  pub others : (n : ℕ) (x : Entry)
+      → get_elem? a.portfolio.debts n ≡ some x
+      → 0 < x.amount
+      → (some slot ≡ some n → ⊥)
+      → w'.pools x.asset ≡ w.pools x.asset
+
+pub borrow_local : (i slot k amount : ℕ) {w0 : World} {a : Standing}
+    → let w : World = accrue (λ j. owed-by a.portfolio j || only k j) w0 in
+      Ages w
+    → Shows w i a
+    → get_elem? a.loans slot ≡ some (loan-of w.now (w.pools k))
+    → Agrees (λ a' w'. Borrowed w w' i slot k amount a a') (local-borrow a slot k amount) (borrow w0 i slot k amount)
+unfolding local-borrow borrow
+borrow_local i slot k amount {w0} {a} A s named =
+    rw (s.at, named)
+      (agree_then {R = R} (put p.debts slot k shares) _ _ λ debts h.
+        let r = placed p.debts slot k shares h in
+        rw (r.now-at, r.all)
+          (agree_guard {R = R} _ _ (after debts) (setPortfolio (lend w k amount shares) i (after debts).portfolio)
+            (ap
+              (λ c.
+                ltb 0 amount
+                  && leb amount b.cash
+                  && leb amount b.room
+                  && not p.flag
+                  && leb b.minDebt (owedAt b.index r.e.amount)
+                  && leb (owedAt b.index (debtShares b + shares) + b.lost) b.debtCap
+                  && c)
+              (may_leave_local (after debts) ages (seen debts r)))
+            λ ok. record {
+              result = refl;
+              seen = seen debts r;
+              loans = ap (set a.loans slot) (sym lent);
+              others = λ n x at pos other. rw (r.apart n x at pos other) refl;
+            }))
+  where
+    p : Portfolio
+    p = a.portfolio
+
+    w : World
+    w = accrue (λ j. owed-by p j || only k j) w0
+
+    b : Pool
+    b = w.pools k
+
+    shares : ℕ
+    shares = ceilDiv (amount * ONE) b.index
+
+    R : Standing → World → Type 0
+    R a' w' = Borrowed w w' i slot k amount a a'
+
+    after : List Entry → Standing
+    after debts = record a {
+      portfolio = record p { debts = debts };
+      loans = set a.loans slot (with-pool (advance amount shares) (loan-of w.now b));
+    }
+
+    ages : Ages (lend w k amount shares)
+    ages = record {
+      listing = A.listing;
+      pool = λ j. at_update (λ m c. c.maxAge ≤ c.expiry) w.pools k _ j (A.pool k) λ h. A.pool j;
+    }
+
+    lent : loan-of w.now ((lend w k amount shares).pools k) ≡ with-pool (advance amount shares) (loan-of w.now b)
+    lent = let yes : eqb k k ≡ true = grind_qf in rw yes refl
+
+    seen : (debts : List Entry)
+        → Placed p.debts debts slot k shares
+        → SeenAll (lend w k amount shares) (after debts).portfolio a.collateral (after debts).loans
+    seen debts r = (s.seen.0, subst (λ es. Seen _ es (after debts).loans) (sym r.is)
+        (seen_place p.debts a.loans slot r.e _ s.seen.1 lent-here λ n e at pos other.
+          ap (loan-of w.now) (rw (r.apart n e at pos other) refl)))
+      where
+        lent-here : loan-of w.now ((lend w k amount shares).pools r.e.asset)
+            ≡ with-pool (advance amount shares) (loan-of w.now b)
+        lent-here = rw r.is-of lent
+
+-- Operations on one asset, for which the code needs neither prices nor other assets
+
+agree_as : {A B : Type 0} (f : A → B) (c : Bool) (a : A)
+    → Agrees (λ x y. y ≡ f x) (guard c (some a)) (guard c (some (f a)))
+agree_as f true a = refl
+agree_as f false a = tt
+
+abbrev pub with-listing : World → ℕ → ℕ → Portfolio × Listing → World
+with-listing w i k r = record w { listings = update w.listings k r.1; portfolios = set w.portfolios i r.0 }
+
+abbrev pub with-paid : World → ℕ → ℕ → Portfolio × Pool → World
+with-paid w i k r = record w { pools = update w.pools k r.1; portfolios = set w.portfolios i r.0 }
+
+unfoldable pub local-deposit : Portfolio → Listing → ℕ → ℕ → ℕ → Option (Portfolio × Listing)
+local-deposit p l slot k amount =
+    andThen (put p.held slot k amount) λ held.
+      guard (ltb 0 amount && leb (l.total + amount) l.cap)
+        (some (record p { held = held }, record l { total = l.total + amount; vault = l.vault + amount }))
+
+pub deposit_local : (w : World) (i slot k amount : ℕ) (p : Portfolio)
+    → get_elem? w.portfolios i ≡ some p
+    → Agrees (λ r w'. w' ≡ with-listing w i k r)
+      (local-deposit p (w.listings k) slot k amount)
+      (deposit w i slot k amount)
+unfolding local-deposit deposit
+deposit_local w i slot k amount p at =
+    rw at (agree_then (put p.held slot k amount) _ _ λ held h. agree_as (with-listing w i k) _ _)
+
+-- With what it costs the payer
+unfoldable pub local-repay : Portfolio → Pool → ℕ → ℕ → Option ((Portfolio × Pool) × ℕ)
+local-repay p b slot limit =
+    andThen (get_elem? p.debts slot) λ e.
+      let r : Payment = pay b.index e.amount limit in
+      let debts : List Entry = leave p.debts slot e (e.amount - r.cleared) in
+      guard (ltb 0 r.cleared && enoughLeft b (e.amount - r.cleared))
+        (some ((record p { debts = debts; flag = p.flag && not (isEmpty debts) }, collect p.flag r b), r.cost))
+
+pub repay_local : (w0 : World) (i slot limit : ℕ) (p : Portfolio) (e : Entry)
+    → get_elem? w0.portfolios i ≡ some p
+    → get_elem? p.debts slot ≡ some e
+    → let w : World = accrue (only e.asset) w0 in
+      Agrees (λ r w'. (w' ≡ with-paid w i e.asset r.0) × (r.0.1.cash ≡ (w.pools e.asset).cash + r.1))
+        (local-repay p (w.pools e.asset) slot limit)
+        (repay w0 i slot limit)
+unfolding local-repay repay
+repay_local w0 i slot limit p e at at-e =
+    rw (at, at-e)
+      (agree_guard {R = R} _ _ _ _ refl λ ok. (refl, collect_cash p.flag (pay b.index e.amount limit) b))
+  where
+    w : World
+    w = accrue (only e.asset) w0
+
+    b : Pool
+    b = w.pools e.asset
+
+    R : (Portfolio × Pool) × ℕ → World → Type 0
+    R r w' = (w' ≡ with-paid w i e.asset r.0) × (r.0.1.cash ≡ b.cash + r.1)
+
+-- A pool with what a lender's stake has in it. The amount is what the stake gets, or what it is paid.
+
+abbrev pub with-stake : World → ℕ → Stake → Pool → ℕ → World
+with-stake w i s b shares = record w {
+  pools = update w.pools s.pool b;
+  stakes = set w.stakes i (record s { shares = shares });
+}
+
+unfoldable pub local-supply : Pool → ℕ → ℕ → Option (Pool × ℕ)
+local-supply b a least =
+    let first : Bool = eqb b.shares 0 in
+    let minted : ℕ = cond first (a - DEAD) (a * b.shares / ceilDiv (entryBook b) ONE) in
+    let b' : Pool = record b {
+      cash = b.cash + a;
+      shares = cond first a (b.shares + minted);
+      room = roomier b.room a;
+      vault = b.vault + a;
+    } in
+    guard
+      (ltb 0 minted
+        && leb least minted
+        && not (closed b)
+        && (first || ltb 0 (entryBook b))
+        && leb (ceilDiv (grossBook b') ONE) MAX-BOOK
+        && leb b'.shares MAX-SHARES)
+      (some (b', minted))
+
+pub supply_local : (w0 : World) (i a least : ℕ) (s : Stake)
+    → get_elem? w0.stakes i ≡ some s
+    → let w : World = accrue (only s.pool) w0 in
+      Agrees (λ r w'. w' ≡ with-stake w i s r.0 (s.shares + r.1)) (local-supply (w.pools s.pool) a least)
+        (supply w0 i a least)
+unfolding local-supply supply
+supply_local w0 i a least s at =
+    rw at (agree_as (λ (r : Pool × ℕ). with-stake (accrue (only s.pool) w0) i s r.0 (s.shares + r.1)) _ _)
+
+unfoldable pub local-redeem : Pool → ℕ → ℕ → ℕ → Option (Pool × ℕ)
+local-redeem b staked n least =
+    let out : ℕ = n * (exitBook b / ONE) / b.shares in
+    guard (leb n staked && ltb 0 out && leb least out && leb out b.cash && leb out b.room)
+      (some (record b { cash = b.cash - out; shares = b.shares - n; room = b.room - out; vault = b.vault - out }, out))
+
+pub redeem_local : (w0 : World) (i n least : ℕ) (s : Stake)
+    → get_elem? w0.stakes i ≡ some s
+    → let w : World = accrue (only s.pool) w0 in
+      Agrees (λ r w'. w' ≡ with-stake w i s r.0 (s.shares - n)) (local-redeem (w.pools s.pool) s.shares n least)
+        (redeem w0 i n least)
+unfolding local-redeem redeem
+redeem_local w0 i n least s at =
+    rw at (agree_as (λ (r : Pool × ℕ). with-stake (accrue (only s.pool) w0) i s r.0 (s.shares - n)) _ _)
+
+-- What the theorems above ask of a world holds of each that the program can reach, with any pools accrued.
+pub record Known (w : World) (p : Portfolio) : Type 0 where
+  pub ages : Ages w
+  pub inv : Inv w
+  pub singles : Singles p
+
+pub live_known : {w : World} (which : ℕ → Bool) (i : ℕ) (p : Portfolio)
+    → Live w
+    → get_elem? w.portfolios i ≡ some p
+    → Known (accrue which w) p
+live_known {w} which i p L at = record {
+  ages = record {
+    listing = λ k. (valid_ages (live_valid L)).listing k;
+    pool = λ k. same (which k) k;
+  };
+  inv = accrue_pres which w (live_inv L);
+  singles = live_single L i p at;
+}
+  where
+    same : (c : Bool) (k : ℕ)
+        → (cond c (accruePool w.now (w.pools k)) (w.pools k)).maxAge
+          ≤ (cond c (accruePool w.now (w.pools k)) (w.pools k)).expiry
+    same true k = (valid_ages (live_valid L)).pool k
+    same false k = (valid_ages (live_valid L)).pool k

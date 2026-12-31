@@ -1,0 +1,39 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== The machine's own jumps, whose size is always 8.
+from RattleMiniProof.Solana.Running use run_jump, same_address, take_step
+---- becomes
+from RattleMiniProof.Solana.Instructions use back_size_is, step_back_counted
+from RattleMiniProof.Solana.Running use same_address, take_step
+==== 
+    ends_low, first_of, jumps_back, past, rest_of, size_of-join, unlabeled
+---- becomes
+    ends_low, first_of, past, rest_of, size_of-join
+==== 
+      let sized =
+        (jumps_back {at = unlabeled linked} distance (rest_of code.is_at) (omega only)).0 in
+---- becomes
+      let sized = back_size_is distance (rest_of code.is_at) in
+==== 
+      let (_, refers) =
+        jumps_back {at = unlabeled linked} it.distance it.jumps (omega only it.lands) in
+---- becomes
+      let sized = back_size_is it.distance it.jumps in
+==== 
+              run_jump refers (omega only (it.lands, ends_low code.is_at)) (
+                same_address {other = from} (omega only it.lands) (record {
+                  reaches = λ registers steps instructions shows counts. arrives (
+                      inr (counts,
+                        inl (
+                          at_loop here body from position rest code after locals h s registers steps
+                            instructions shows ready)));
+                }))))))
+---- becomes
+              step_back_counted it.distance from it.jumps (omega only (it.lands, sized)) (record {
+                reaches = λ registers steps instructions shows counts. arrives (
+                    inr (counts,
+                      inl (
+                        at_loop here body from position rest code after locals h s registers steps
+                          instructions shows ready)));
+              })))))

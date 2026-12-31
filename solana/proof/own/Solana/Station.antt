@@ -1,0 +1,135 @@
+-- Parts of this are Rattle's, from its bootstrap/proof/src/Machine/Processor.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- What the code of words and commands needs of the function around it, and what it leaves alone.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.object.types use symbol-Runtime as Runtime
+from RattleFunction.Operations use is_writable
+from RattleMini.Code use Code
+from RattleMini.Item use routine_item
+from RattleMiniProof.Machine.Meaning use AllIn, Frame, Rights
+from RattleMiniProof.Machine.Placed use At, past
+from RattleMiniProof.Machine.Scene use Fits
+from RattleMiniProof.Solana.Running use From, Goal, Linked, Runner, World, may_read
+from Solana.Division use division
+from Solana.Evaluate use image_start
+from Solana.Frames use temporaries_depth, temporary_bytes
+from SolanaMachine.Machine use Core, set_register
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- The address isn't among the temporaries from this depth on.
+abbrev pub IsAside : (pointer depth address : ℕ) → Type 0
+IsAside pointer depth address =
+    (address + (temporaries_depth + temporary_bytes) < pointer)
+    ⊎ (pointer ≤ address + (temporaries_depth + 8 * depth))
+
+-- What stays true while MIR stands still.
+pub record Station {linked : Linked} (runner : Runner linked) (w : World runner) : Type 0 where
+  pub frame : Frame
+  pub fits : Fits frame
+  pub rights : Rights
+  pub has_image : frame.image ≡ image_start
+  pub has_room : temporaries_depth + temporary_bytes ≤ frame.pointer
+  pub has_temporaries :
+      AllIn
+        (is_writable runner.setting w.memory w.touched)
+        (frame.pointer - (temporaries_depth + temporary_bytes))
+        temporary_bytes
+  pub reads : (address : ℕ)
+      → rights.may_read address ≡ true
+      → (may_read w address ≡ true) × IsAside frame.pointer 0 address
+  pub writes : (address : ℕ)
+      → rights.may_write address ≡ true
+      → (is_writable runner.setting w.memory w.touched address ≡ true)
+        × IsAside frame.pointer 0 address
+  pub has_division : (offset : ℕ)
+      → frame.places (routine_item Runtime.Wait) ≡ some offset
+      → (offset % 8 ≡ 0) × At linked.text division (image_start + offset)
+
+-- The core has these bytes, but for the temporaries.
+pub record IsAt (frame : Frame) (bytes : ℕ → ℕ) (s : Core) : Type 0 where
+  pub pointer : s.register 9 ≡ frame.pointer
+  pub has_bytes : (address : ℕ) → IsAside frame.pointer 0 address → s.bytes address ≡ bytes address
+
+-- Code that works from the register `r` on leaves these.
+abbrev pub IsKept : (r other : ℕ) → Type 0
+IsKept r other = ((0 < other) × (other < r)) ⊎ (8 < other)
+
+pub record Changed (pointer depth r : ℕ) (s t : Core) : Type 0 where
+  pub registers : (other : ℕ) → IsKept r other → t.register other ≡ s.register other
+  pub calls : t.calls ≡ s.calls
+  pub bytes : (address : ℕ) → IsAside pointer depth address → t.bytes address ≡ s.bytes address
+
+pub unchanged : {pointer depth r : ℕ} {s : Core} → Changed pointer depth r s s
+unchanged = record { registers = λ _ _. refl; calls = refl; bytes = λ _ _. refl }
+
+pub changed_then : {pointer depth deeper r higher : ℕ} {s t u : Core}
+    → (depth ≤ deeper) × (r ≤ higher)
+    → Changed pointer depth r s t
+    → Changed pointer deeper higher t u
+    → Changed pointer depth r s u
+changed_then order first second = record {
+  registers = λ other kept.
+      second.registers other (omega only (order, kept)) ∙ first.registers other kept;
+  calls = second.calls ∙ first.calls;
+  bytes = λ address aside.
+      second.bytes address (omega only (order, aside)) ∙ first.bytes address aside;
+}
+
+pub still_at : {frame : Frame} {depth r : ℕ} {bytes : ℕ → ℕ} {s t : Core}
+    → IsAt frame bytes s
+    → Changed frame.pointer depth r s t
+    → IsAt frame bytes t
+still_at at changed = record {
+  pointer = changed.registers 9 omega ∙ at.pointer;
+  has_bytes = λ address aside. changed.bytes address (omega only aside) ∙ at.has_bytes address aside;
+}
+
+-- ---- Setting registers
+
+abbrev pub IsWorking : (r to : ℕ) → Type 0
+IsWorking r to = (to ≡ 0) ⊎ ((r ≤ to) × (to ≤ 8))
+
+pub sets : {pointer depth r : ℕ} (to n : ℕ) (s : Core)
+    → IsWorking r to
+    → Changed pointer depth r s (set_register to n s)
+sets to n s is_working = record {
+  registers = λ other kept.
+      let differs : eqb other to ≡ false = grind_qf only (is_working, kept) in rw differs refl;
+  calls = refl;
+  bytes = λ _ _. refl;
+}
+
+pub then_sets : {pointer depth r : ℕ} {s t : Core} (to n : ℕ)
+    → Changed pointer depth r s t
+    → IsWorking r to
+    → Changed pointer depth r s (set_register to n t)
+then_sets {depth} {r} {t} to n first is_working =
+    changed_then {deeper = depth} {higher = r} (omega only) first (sets to n t is_working)
+
+pub has_set : (r n : ℕ) (s : Core) → (set_register r n s).register r ≡ n
+has_set r _ _ = let same : eqb r r ≡ true = grind_qf in rw same refl
+
+pub keeps : (r n other : ℕ) (s : Core)
+    → ¬ (other ≡ r)
+    → (set_register r n s).register other ≡ s.register other
+keeps r _ other _ differs = let is : eqb other r ≡ false = grind_qf only differs in rw is refl
+
+one_test : (test : Bool) (a b c : ℕ) → cond test a (cond test b c) ≡ cond test a c
+one_test true _ _ _ = refl
+one_test false _ _ _ = refl
+
+pub set_twice : (r m n : ℕ) (s : Core) → set_register r n (set_register r m s) ≡ set_register r n s
+set_twice r m n s i = record s {
+  register = λ other. one_test (eqb other r) n m (s.register other) i;
+}
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) (w : World runner) where
+  -- The code runs to its end, where this holds.
+  abbrev pub Runs : Code → (from : ℕ) → Core → (Then : Core → Type 0) → Type 0
+  Runs code from s Then =
+      ((t : Core) → Then t → From goal w (past code from) t) → From goal w from s

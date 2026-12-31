@@ -1,0 +1,22 @@
+load("@rattle//bazel:proofs.bzl", "rattle_logic")
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_logic(
+    name = "logic",
+    # each after those that it uses
+    libraries = {
+        "//kernel/model": "lendhouse",
+        "//solana/accounts/model": "solana",
+    },
+)
+
+rattle_library(
+    name = "onchain",
+    const_eval = True,
+    logic = ":logic",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//solana/accounts",
+        "@rattle//library/std",
+    ],
+)

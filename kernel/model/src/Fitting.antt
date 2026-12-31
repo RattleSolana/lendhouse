@@ -1,0 +1,114 @@
+-- The kernel's promises to refuse only what the model refuses hold for a portfolio, pools and listings that fit one another: a
+-- debt is within its pool's total, an entry within its listing's, and so on. In every world that a book
+-- can get to, they do. One thing is not about the book: that a payment and a pool's cash are below 2^64
+-- together. It holds since all the tokens of a kind are.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from lendhouse.Bounds use Live, MAX-DEBT, live_debt, live_inv, live_shares, live_valid
+from lendhouse.Health use Valid
+from lendhouse.Inv use Inv, SharesOk, accrue_pres, staked
+from lendhouse.Isolation use accrue_same, valid_same
+from lendhouse.Local use collateral-of, price-of
+from lendhouse.Ops use Within, entry_le, within
+from lendhouse.Spec use
+    BPS, Entry, MAX-INDEX, MAX-RESERVE, MAX-SHARES, ONE, Pool, Portfolio, Quote, Stake, World, accrue, accruePool,
+    debtShares, expired, malformed, owing
+from lendhouse.Sums use le_sumOf
+from native.Bool use eqb
+from native.List use get_elem?
+from native.Nat use le_refl, le_trans
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use refl, subst, ◌≡◌
+
+-- What the arithmetic of a pool relies on
+pub record SoundPool (b : Pool) : Type 0 where
+  pub kink : (0 < b.kink) × (b.kink < BPS)
+  pub index : (ONE ≤ b.index) × (b.index ≤ MAX-INDEX)
+  pub cut : b.cut ≤ 5000
+  pub window : 0 < b.window
+  pub reserve : b.reserve ≤ MAX-RESERVE
+
+pub record Fits (w : World) : Type 0 where
+  -- An entry of a portfolio is within its listing's total,
+  pub held : (i slot : ℕ) (p : Portfolio) (e : Entry)
+      → get_elem? w.portfolios i ≡ some p
+      → get_elem? p.held slot ≡ some e
+      → e.amount ≤ (w.listings e.asset).total
+  -- and a debt within what its pool has for portfolios with that flag, or without.
+  pub owed : (i slot : ℕ) (p : Portfolio) (e : Entry)
+      → get_elem? w.portfolios i ≡ some p
+      → get_elem? p.debts slot ≡ some e
+      → e.amount ≤ cond p.flag (w.pools e.asset).flagged (w.pools e.asset).performing
+  pub sound : (k : ℕ) → SoundPool (w.pools k)
+  pub clock : (k : ℕ) → (w.pools k).lastTime ≤ w.now
+  pub debts : (k : ℕ) → (w.pools k).performing + (w.pools k).flagged ≤ MAX-DEBT
+  pub shares : (k : ℕ) → (w.pools k).shares ≤ MAX-SHARES
+  pub stake :
+      (i : ℕ) (s : Stake) → get_elem? w.stakes i ≡ some s → s.shares ≤ (w.pools s.pool).shares
+  -- A price that is fresh isn't 0.
+  pub priced : (k : ℕ)
+      → (collateral-of w.now (w.listings k)).price.fresh ≡ true
+      → 0 < (collateral-of w.now (w.listings k)).price.low
+
+fits_with : {w : World}
+    → Inv w
+    → Valid w
+    → ((k : ℕ) → debtShares (w.pools k) ≤ MAX-DEBT)
+    → ((k : ℕ) → (w.pools k).shares ≤ MAX-SHARES)
+    → Fits w
+unfolding price-of expired malformed
+fits_with {w} I V debt most = record {
+  held = λ i slot p e at at-e. le_trans (entry_le p.held slot e at-e) ((within I at).held e.asset);
+  owed = λ i slot p e at at-e. by-flag p.flag refl (entry_le p.debts slot e at-e) (within I at);
+  sound = λ k. record { kink = (V.pool k).kink; index = (I.from-one k, I.to-max k); cut = (I.reserve k).cut; window = (V.pool k).flow.1; reserve = (I.reserve k).small };
+  clock = I.clock;
+  debts = debt;
+  shares = most;
+  stake = λ i s at.
+      staked_within (I.shares s.pool) (le_trans (own s) (le_sumOf (staked s.pool) w.stakes i s at));
+  priced = λ k is-fresh. positive (w.listings k).quote _ _ _ w.now (V.listing k).price.0 is-fresh;
+}
+  where
+    by-flag : {p : Portfolio} {k n : ℕ} (f : Bool)
+        → p.flag ≡ f
+        → n ≤ owing k p
+        → Within w p
+        → n ≤ cond f (w.pools k).flagged (w.pools k).performing
+    by-flag {p} {k} true is n part =
+        le_trans n (subst (λ f. cond f (owing k p) 0 ≤ (w.pools k).flagged) is (part.flagged k))
+    by-flag {p} {k} false is n part =
+        le_trans n
+          (subst (λ f. cond f 0 (owing k p) ≤ (w.pools k).performing) is (part.performing k))
+
+    own : (s : Stake) → s.shares ≤ staked s.pool s
+    own s = let same : eqb s.pool s.pool ≡ true = grind_qf in rw same (le_refl _)
+
+    staked_within : {all some-of n : ℕ} → SharesOk all some-of → n ≤ some-of → n ≤ all
+    staked_within (inl (a, b)) h = omega
+    staked_within (inr e) h = omega
+
+    positive : (q : Quote) (limit maxAge expiry now : ℕ)
+        → 0 < limit
+        → (price-of q limit maxAge expiry now).fresh ≡ true
+        → 0 < (price-of q limit maxAge expiry now).low
+    positive q limit maxAge expiry now pos h = go (expired q expiry now) refl
+      where
+        go : (c : Bool) → expired q expiry now ≡ c → 0 < (price-of q limit maxAge expiry now).low
+        go c e = grind (h, e, pos)
+
+-- With interest up to the moment, as the kernel has them when it decides
+pub live_fits : {w : World} → Live w → (which : ℕ → Bool) → Fits (accrue which w)
+live_fits {w} L which =
+    fits_with (accrue_pres which w (live_inv L)) (valid_same (live_valid L) (accrue_same which w))
+      (λ k. same-debt k (which k)) λ k. same-shares k (which k)
+  where
+    same-debt : (k : ℕ) (c : Bool)
+        → debtShares (cond c (accruePool w.now (w.pools k)) (w.pools k)) ≤ MAX-DEBT
+    same-debt k true = live_debt L k
+    same-debt k false = live_debt L k
+
+    same-shares :
+        (k : ℕ) (c : Bool) → (cond c (accruePool w.now (w.pools k)) (w.pools k)).shares ≤ MAX-SHARES
+    same-shares k true = live_shares L k
+    same-shares k false = live_shares L k

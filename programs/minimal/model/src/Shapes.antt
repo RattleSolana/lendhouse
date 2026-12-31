@@ -1,0 +1,154 @@
+-- A seat has one kind of collateral and one debt, both in the first entries. The kernel's functions keep it so: what they
+-- give back is a seat again, and only its own pool has changed.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Arith use ceilDiv_bounds
+from lendhouse.Lists use some_injective
+from lendhouse.Local use Loan, Seen
+from lendhouse.Ops use guard_spec
+from lendhouse.Spec use Entry, Listing, ONE, Pool, Portfolio, amountIn, andThen, ceilDiv, guard, put, sumOf
+from lendhouse.Standing use
+    Standing, Trade, local-borrow, local-deposit, local-liquidate, local-mark, local-reflag, local-repay, local-settle, local-wants,
+    local-withdraw, local-write-off, pools-of
+from minimal.Book use Seat, entry, first-pool, no-loan, none-held, none-owed, one-of-each, portfolio-of, shown
+
+pub record Seated (p : Portfolio) : Type 0 where
+  pub held : ℕ
+  pub debt : ℕ
+  pub flag : Bool
+  pub is : p ≡ one-of-each held debt flag
+
+pub record Slim (a : Standing) : Type 0 where
+  pub seated : Seated a.portfolio
+  pub loan : Loan
+  pub loans : a.loans ≡ [ loan, no-loan, no-loan, no-loan ]
+
+abbrev slim : (held debt : ℕ) → Bool → List lendhouse.Local.Collateral → Loan → Standing
+slim held debt flag cs l = record {
+  portfolio = one-of-each held debt flag; collateral = cs; loans = [ l, no-loan, no-loan, no-loan ];
+}
+
+slim_is : (held debt : ℕ) (flag : Bool) (cs : List lendhouse.Local.Collateral) (l : Loan) → Slim (slim held debt flag cs l)
+slim_is held debt flag cs l =
+    record { seated = record { held = held; debt = debt; flag = flag; is = refl }; loan = l; loans = refl }
+
+-- What a program stores for the debts that a call began or ended with, `entry debt` and three free ones
+pub slim_pools : {a : Standing} {b : Pool} (S : Slim a) (debt : ℕ) (f : ℕ → Pool)
+    → f 0 ≡ first-pool a b
+    → Seen f (entry debt ∷ none-owed) (pools-of a.loans)
+slim_pools {a} {b} S debt f is =
+    subst (λ ls. Seen f (entry debt ∷ none-owed) (pools-of ls)) (sym S.loans)
+      (inr (is ∙ ap (λ (ls : List Loan). elim ls as (λ _. Pool) [ [] ↦ b | l ∷ _ ↦ l.pool ]) S.loans), (inl refl, (inl refl, (inl refl, tt))))
+
+slim_marked : (held debt : ℕ) (flag to : Bool) (cs : List lendhouse.Local.Collateral) (l : Loan)
+    → Slim (local-reflag (slim held debt flag cs l) to)
+unfolding local-reflag
+slim_marked held debt true true cs l = slim_is held debt true cs l
+slim_marked held debt false false cs l = slim_is held debt false cs l
+slim_marked held debt true false cs l =
+    record { seated = record { held = held; debt = debt; flag = false; is = refl }; loan = _; loans = refl }
+slim_marked held debt false true cs l =
+    record { seated = record { held = held; debt = debt; flag = true; is = refl }; loan = _; loans = refl }
+
+slim_settled : (held debt : ℕ) (flag : Bool) (cs : List lendhouse.Local.Collateral) (l : Loan)
+    → Slim (local-settle (slim held debt flag cs l))
+slim_settled held debt flag cs l = go (eqb held 0 && true)
+  where
+    a : Standing
+    a = slim held debt flag cs l
+
+    go : (c : Bool) → Slim (cond c (local-write-off a) (local-reflag a (local-wants a)))
+    go true = record { seated = record { held = held; debt = 0; flag = false; is = refl }; loan = _; loans = refl }
+    go false = slim_marked held debt flag (local-wants a) cs l
+
+pub withdraw_slim : {now : ℕ} {l : Listing} {b : Pool} {s : Seat} (amount : ℕ) {a : Standing}
+    → local-withdraw (shown now l b s) 0 amount ≡ some a
+    → Slim a × ((old : Pool) → first-pool a old ≡ b)
+unfolding shown local-withdraw
+withdraw_slim {b = b} {s = s} amount h =
+    let is = some_injective (guard_spec _ h).1 in
+    subst (λ a. Slim a × ((old : Pool) → first-pool a old ≡ b)) is (slim_is (s.held - amount) s.debt s.flag _ _, λ old. refl)
+
+pub given : {A B : Type 0} {o : Option A} {x : A} {f : A → Option B} {b : B} → o ≡ some x → andThen o f ≡ some b → f x ≡ some b
+given {f = f} {b} e h = subst (λ o. andThen o f ≡ some b) e h
+
+pub puts : (old new : ℕ) (rest : List Entry)
+    → sumOf (amountIn 0) rest ≡ 0
+    → put (entry old ∷ rest) 0 0 new ≡ some (entry (old + new) ∷ rest)
+unfolding put
+puts old new rest zero-sum = go (eqb old 0)
+  where
+    go : (c : Bool)
+        → guard ((c || true) && eqb (0 + sumOf (amountIn 0) rest) 0) (some (entry (old + new) ∷ rest))
+          ≡ some (entry (old + new) ∷ rest)
+    go true = rw zero-sum refl
+    go false = rw zero-sum refl
+
+pub deposit_seated : {l : Listing} {s : Seat} (amount : ℕ) {p : Portfolio} {l' : Listing}
+    → local-deposit (portfolio-of s) l 0 0 amount ≡ some (p, l')
+    → Seated p
+unfolding local-deposit
+deposit_seated {l} {s} amount h =
+    let is = guard_spec _ (given (puts s.held amount none-held refl) h) in
+    subst Seated (ap (λ (x : Portfolio × Listing). x.0) (some_injective is.1))
+      (record { held = s.held + amount; debt = s.debt; flag = s.flag; is = refl })
+
+pub repay_seated : {b : Pool} {s : Seat} (limit : ℕ) {p : Portfolio} {b' : Pool} {cost : ℕ}
+    → local-repay (portfolio-of s) b 0 limit ≡ some ((p, b'), cost)
+    → Seated p
+unfolding local-repay
+repay_seated {b} {s} limit h =
+    let is = ap (λ x. x.0.0) (some_injective (guard_spec _ h).1) in
+    subst Seated is (record { held = s.held; debt = _; flag = _; is = refl })
+
+some_shares : (n index a : ℕ) → 0 < a → a * ONE ≤ n * index → 0 < n
+some_shares zero index a h le = absurd (omega (h, le))
+some_shares (suc n) index a h le = omega
+
+some_owed : (d n : ℕ) → 0 < n → d + n + 0 ≡ 0 → ⊥
+some_owed d n h z = omega (h, z)
+
+pub borrow_slim : {now : ℕ} {l : Listing} {b : Pool} {s : Seat} (amount : ℕ) {a : Standing}
+    → local-borrow (shown now l b s) 0 0 amount ≡ some a
+    → 0 < b.index
+    → Slim a × (sumOf (amountIn 0) a.portfolio.debts ≡ 0 → ⊥)
+unfolding shown local-borrow
+borrow_slim {now} {l} {b} {s} amount h index =
+    let new : ℕ = ceilDiv (amount * ONE) b.index in
+    let done = guard_spec _ (given (puts s.debt new none-owed refl) h) in
+    let some-amount : 0 < amount = let c = done.0 in grind_qf c in
+    let more : 0 < new = some_shares _ b.index amount some-amount (ceilDiv_bounds (amount * ONE) b.index index).0 in
+    subst (λ a. Slim a × (sumOf (amountIn 0) a.portfolio.debts ≡ 0 → ⊥)) (some_injective done.1)
+      (slim_is s.held (s.debt + new) s.flag _ _, some_owed s.debt new more)
+
+pub liquidate_slim : {now : ℕ} {l : Listing} {b : Pool} {s : Seat} (limit least : ℕ) {a : Standing} {t : Trade}
+    → local-liquidate (shown now l b s) 0 0 limit least ≡ some (a, t)
+    → Slim a × (0 < s.debt)
+unfolding shown local-liquidate
+liquidate_slim {s = s} limit least h =
+    let first = guard_spec _ h in
+    let then = guard_spec _ first.1 in
+    (subst Slim (ap (λ x. x.0) (some_injective then.1)) (slim_settled _ _ _ _ _), grind_qf first.0)
+
+-- A flag changes nothing of a pool if there is no debt.
+pub mark_slim : {now : ℕ} {l : Listing} {b : Pool} {s : Seat} (to : Bool) {a : Standing}
+    → local-mark (shown now l b s) to ≡ some a
+    → Slim a × (s.debt ≡ 0 → (old : Pool) → first-pool a old ≡ b)
+unfolding shown local-mark local-reflag
+mark_slim {b = b} {s = s} to h =
+    let is = some_injective (guard_spec _ h).1 in
+    subst (λ a. Slim a × (s.debt ≡ 0 → (old : Pool) → first-pool a old ≡ b)) is
+      (slim_marked s.held s.debt s.flag to _ _, λ z old. free s.flag to s.debt _ _ z old)
+  where
+    free : (from to : Bool) (debt : ℕ) (cs : List lendhouse.Local.Collateral) (x : Loan) → debt ≡ 0 → (old : Pool)
+        → first-pool (local-reflag (slim s.held debt from cs x) to) old ≡ x.pool
+    free true true debt cs x z old = refl
+    free false false debt cs x z old = refl
+    free true false debt cs x z old = rw z refl
+    free false true debt cs x z old = rw z refl

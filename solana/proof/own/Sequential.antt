@@ -1,0 +1,5 @@
+-- How code follows MIR, on a machine with one thread.
+
+pub mod Simulation
+pub mod Function
+pub mod Compose

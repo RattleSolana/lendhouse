@@ -1,0 +1,190 @@
+-- How each routine ends: it gives the size back, and the run goes on in the caller.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_int
+from RattleFunction.Agreement use Encodes, IsWellFormed
+from RattleFunction.Cache use no_updates
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use Cpu, Routine
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use InFrame, Start, frame_at_exit, no_slots
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use Provenance, Value, int
+from RattleMachine.Machine use Steps
+from RattleMachine.Thread use Caller, Computation
+from RattleMachine.World use World
+from RattleMini.Code use nothing, ◌++◌
+from RattleMiniProof.Host use Host, runner_of
+from RattleMiniProof.Machine.Placed use At, first_of, past, rest_of
+from RattleMiniProof.Platform.Following use Ends, left, moved, went
+from RattleMiniProof.Sequential.Simulation use IsCall, IsReturn, State, after_step, the_cache
+from RattleMiniProof.Solana.Convention use HasLeft, HasReturned, signature_for
+from RattleMiniProof.Solana.Running use Abi, Linked, Registers, core_of, the_processor
+from RattleMiniProof.Whole.Following use Arrived, Outside
+from RattleMiniProof.Whole.Formed use ArePlaced
+from RattleMiniProof.Whole.Stepping use AreWords, HaveWords, IsReal
+from RattleMiniProof.Whole.Worlds use alone
+from Solana.Division use move
+use Solana.Isa as I
+from SolanaMachine.Machine use Core, Saved, goes, is_kept, outcome, outside, returned, set_register
+from SolanaMachine.Runs use Asked, Exits
+use SolanaMachine.Story as Story
+from native.Bool use eqb
+from native.Nat use mod-eq_of_lt
+from std.Bool use cond, false≢true
+from std.List use List, [], ◌++◌ as append, ◌∷◌
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- The core once a call has returned
+abbrev back_in : Saved → List Saved → Core → Core
+back_in saved others s = record s {
+  register = λ r. cond (is_kept r) (saved.register r) (s.register r);
+  calls = others;
+}
+
+-- What MIR's trace says of the machine, whose input and heap started as `first`
+abbrev pub the_outside : (first : ℕ → ℕ) → Outside
+the_outside first = record {
+  Tells = λ trace calls bytes.
+      (known : ℕ → ℕ) × Story.Tells first trace calls known
+      × ((address : ℕ) → outside ≤ address → bytes address ≡ known address);
+  looks_outside = λ _ _ _ _ same (known, told, agree).
+      (known, told, λ address high. same address high ∙ agree address high);
+}
+
+mod _ {linked : Linked} (host : Host linked) (first : ℕ → ℕ) (name : String) (arguments : List Value)
+    (now : State (the_processor (runner_of host))) (is_call :
+      IsCall (the_processor (runner_of host)) host.setting (Routine.system_call name) arguments now) where
+  abbrev routine : Routine
+  routine = Routine.system_call name
+
+  abbrev abi : Abi
+  abi = (runner_of host).abi
+
+  -- Memory as the routine finds it
+  abbrev pub the_start : Start host.setting
+  the_start = record {
+    top = abi.frame_top host.setting routine arguments now.cpu;
+    is_lent = abi.is_lent host.setting routine arguments now.cpu;
+    memory = now.memory;
+    bytes = now.cpu.bytes;
+    stack_is_free = is_call.stack_is_free;
+  }
+
+  abbrev pub Described : Provenance → Type 0
+  Described = (the_cache (the_processor (runner_of host)) host.setting).Describes now.tables
+
+  abbrev shown : (pc : ℕ) → Core → Cpu Registers
+  shown pc s = record {
+    registers = record { counter = pc; register = s.register; calls = s.calls };
+    bytes = s.bytes;
+  }
+
+  mod _ (program_start : World) (next : ℤ → Computation) (callers : List Caller) (steps result : ℕ)
+      (last : Core) where
+    abbrev pub Finishes : (calls : List Asked) → Type 0
+    Finishes calls =
+        Arrived host (the_outside first) host.setting.program
+          (λ after. (answer : ℤ) × (later : State (the_processor (runner_of host)))
+            × IsReturn (the_processor (runner_of host)) host.setting routine arguments now (int i64 answer) later
+            × (after
+                ≡ record
+                    (after_step (the_processor (runner_of host)) host.setting now (resumed (next answer) callers)
+                      later.memory)
+                    { cpu = later.cpu; tables = later.tables; touched = [] }))
+          now program_start steps calls result last
+
+    pub finishes : (world : World) (size pc : ℕ) (s : Core) (past_calls future : List Asked)
+        → Steps host.setting.program (alone now.thread program_start)
+            (alone (resumed (next (pos size)) callers) world)
+        → world.sleepers ≡ []
+        → size < 2 ^ 63
+        → IsReal (core_of now.cpu)
+        → ((r : ℕ) → s.register r < 2 ^ 64)
+        → s.calls ≡ now.cpu.registers.calls
+        → s.register 6 ≡ size
+        → IsWellFormed host.setting world.memory s.bytes
+        → ArePlaced host.setting world.memory
+        → InFrame the_start Described no_slots world.memory s.bytes
+        → (the_outside first).Tells world.trace past_calls s.bytes
+        → At linked.text (move 0 6 ++ (I.leave ++ nothing)) pc
+        → Ends {text = linked.text} steps result last pc s future
+        → Finishes (append past_calls future)
+    finishes world size pc s past_calls future mir awake small real are_words same_calls is_size formed placed frame told code
+          run =
+        let (saved, others, was_called) = is_call.passes.was_called in
+        let has_saved : s.calls ≡ saved ∷ others = same_calls ∙ was_called in
+        let known : AreWords saved.register × HaveWords others = subst HaveWords was_called real.calls in
+        let moved_core = set_register 0 (s.register 6) s in
+        let after_move = moved run 0 6 (first_of code) (omega, omega) in
+        let returns : outcome linked.text (past (move 0 6) pc) moved_core
+            ≡ goes saved.back (back_in saved others moved_core) =
+          left after_move (first_of (rest_of code)) ∙ ap (λ calls. returned calls moved_core) has_saved in
+        let ends = went after_move returns in
+        let core = back_in saved others moved_core in
+        let is_zero_result : core.register 0 ≡ size = is_size in
+        let real_core : IsReal core = record {
+          registers = λ r.
+              by_test (is_kept r) (λ kept. rw kept (known.0 r))
+                λ not_kept. rw not_kept (
+                  by_test (eqb r 0) (λ is_first. rw is_first (omega only (is_size, small)))
+                    λ is_not. rw is_not (are_words r));
+          calls = known.1;
+          bytes = formed.has_bytes;
+        } in
+        let same_core : core_of (shown saved.back core) ≡ core = λ i. record {
+          register = λ r. mod-eq_of_lt (real_core.registers r) i;
+          calls = others;
+          bytes = s.bytes;
+        } in
+        let later : State (the_processor (runner_of host)) =
+          record now { memory = world.memory; cpu = shown saved.back core } in
+        let returned_well : IsReturn (the_processor (runner_of host)) host.setting routine arguments now
+              (int i64 (pos size)) later =
+          record {
+            in_sync = frame.agree;
+            returns = subst⁻¹
+                (λ (own : Core).
+                  HasReturned host.setting (core_of now.cpu) (Encodes Described world.memory)
+                    (signature_for routine arguments) (int i64 (pos size)) saved.back own)
+                same_core
+                (record {
+                  has_result =
+                      (holds_int host.setting.program.declarations host.is_for_x86 Described world.memory i64
+                        (pos size) (core.register 0)).1
+                        (grind_qf only small, rw is_zero_result (grind_qf only small));
+                  is_back =
+                      subst⁻¹ (λ calls. HasLeft host.setting (core_of now.cpu) calls saved.back core) was_called
+                        (record { address = refl; calls = refl; registers = λ r kept. rw kept refl });
+                });
+            memory = frame_at_exit frame λ _. refl;
+            tables = no_updates;
+          } in
+        record {
+          now = record
+              (after_step (the_processor (runner_of host)) host.setting now (resumed (next (pos size)) callers)
+                world.memory)
+              { cpu = shown saved.back core; touched = [] };
+          world_now = world;
+          past = past_calls;
+          future = future;
+          steps_left = ends.steps;
+          meets = (pos size, later, returned_well, refl);
+          holds = record {
+            formed = formed;
+            placed = placed;
+            spares = λ _ never. absurd (false≢true never);
+            is_real = subst⁻¹ IsReal same_core real_core;
+            same_memory = refl;
+            is_awake = awake;
+            tells = told;
+          };
+          same_calls = refl;
+          mir = mir;
+          exits = subst⁻¹
+              (λ (own : Core). Exits linked.text ends.steps saved.back own future result last) same_core
+              ends.exits;
+          counts = omega only ends.is_bounded;
+        }

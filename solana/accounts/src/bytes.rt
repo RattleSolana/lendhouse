@@ -1,0 +1,112 @@
+//! Numbers and addresses in the data of an account. Numbers are little-endian.
+
+ghost { from solana.Bytes use bytes-of as bytes_of, field, overlay, piece };
+ghost { from native.List use length };
+
+pub type Key = [u8; 32];
+
+pub fn read_u16(raw: &[u8], at: usize) -> u16
+    requires { at + 2 ≤ length raw.now }
+    ensures { result ≡ field 2 at raw.now }
+{
+    u16::from_le_bytes([raw[at], raw[at + 1]])
+}
+
+pub fn read_u32(raw: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length raw.now }
+    ensures { result ≡ field 4 at raw.now }
+{
+    u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]])
+}
+
+pub fn read_u64(raw: &[u8], at: usize) -> u64
+    requires { at + 8 ≤ length raw.now }
+    ensures { result ≡ field 8 at raw.now }
+{
+    u64::from_le_bytes([
+        raw[at],
+        raw[at + 1],
+        raw[at + 2],
+        raw[at + 3],
+        raw[at + 4],
+        raw[at + 5],
+        raw[at + 6],
+        raw[at + 7],
+    ])
+}
+
+pub fn read_u128(raw: &[u8], at: usize) -> u128
+    requires { at + 16 ≤ length raw.now }
+    ensures { result ≡ field 16 at raw.now }
+{
+    read_u64(raw, at) as u128 + ((read_u64(raw, at + 8) as u128) << 64)
+}
+
+/// Whether the 32 bytes at `at` are `key`
+pub fn holds_key(raw: &[u8], at: usize, key: &Key) -> bool
+    requires { at + 32 ≤ length raw.now × length key.now ≡ 32 }
+    ensures { result ≡ true ↔ (piece at 32 raw.now ≡ key.now) }
+{
+    read_u64(raw, at) == read_u64(key, 0)
+        && read_u64(raw, at + 8) == read_u64(key, 8)
+        && read_u64(raw, at + 16) == read_u64(key, 16)
+        && read_u64(raw, at + 24) == read_u64(key, 24)
+}
+
+pub fn write(raw: &mut [u8], at: usize, bytes: &[u8])
+    requires { at + length bytes.now ≤ length raw.old }
+    ensures { raw.new ≡ overlay at bytes.now raw.old }
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        raw[at + i] = bytes[i];
+        i += 1;
+    }
+}
+
+pub fn write_u16(raw: &mut [u8], at: usize, value: u16)
+    requires { at + 2 ≤ length raw.old }
+    ensures { raw.new ≡ overlay at (bytes_of 2 value) raw.old }
+{
+    write(raw, at, &value.to_le_bytes());
+}
+
+pub fn write_u32(raw: &mut [u8], at: usize, value: u32)
+    requires { at + 4 ≤ length raw.old }
+    ensures { raw.new ≡ overlay at (bytes_of 4 value) raw.old }
+{
+    write(raw, at, &value.to_le_bytes());
+}
+
+pub fn write_u64(raw: &mut [u8], at: usize, value: u64)
+    requires { at + 8 ≤ length raw.old }
+    ensures { raw.new ≡ overlay at (bytes_of 8 value) raw.old }
+{
+    write(raw, at, &value.to_le_bytes());
+}
+
+pub fn write_u128(raw: &mut [u8], at: usize, value: u128)
+    requires { at + 16 ≤ length raw.old }
+    ensures { raw.new ≡ overlay at (bytes_of 16 value) raw.old }
+{
+    write(raw, at, &value.to_le_bytes());
+}
+
+pub fn read_key(raw: &[u8], at: usize) -> Key
+    requires { at + 32 ≤ length raw.now }
+    ensures { result ≡ piece at 32 raw.now }
+{
+    let mut key = [0; 32];
+    let mut i = 0;
+    while i < 32 {
+        key[i] = raw[at + i];
+        i += 1;
+    }
+    key
+}
+
+pub fn same_key(a: &Key, b: &Key) -> bool
+    ensures { result ≡ true ↔ (a.now ≡ b.now) }
+{
+    holds_key(a, 0, b)
+}

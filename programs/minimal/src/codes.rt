@@ -1,0 +1,19 @@
+//! The program's own errors, as `Custom` codes on Solana. The kernel has those from `SETTINGS` to `STORED_STATE`.
+
+pub use kernel::codes::*;
+
+pub const INSTRUCTION: u64 = 1;
+pub const ACCOUNTS: u64 = 2;
+pub const NOT_SIGNED: u64 = 3;
+/// Not this program's, of another size, or no circle
+pub const NO_CIRCLE: u64 = 4;
+pub const NOT_EMPTY: u64 = 5;
+pub const NOT_OWNER: u64 = 6;
+/// No such seat, or somebody else's
+pub const NO_SEAT: u64 = 7;
+pub const FULL: u64 = 8;
+pub const WRONG_VAULT: u64 = 9;
+/// A vault that someone else could empty, close or freeze already
+pub const UNSAFE_VAULT: u64 = 10;
+pub const WRONG_TOKEN_PROGRAM: u64 = 11;
+pub const SENSELESS_PRICE: u64 = 12;

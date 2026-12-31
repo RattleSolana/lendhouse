@@ -1,0 +1,54 @@
+-- What is assumed of each call that Solana's machine made is so of each that the program's story has.
+
+from Keeps.Calls use AreCalls, IsCall
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.onchain.specs.Calls use joined
+from Rattle.onchain.specs.Steps use Answers, asking
+from Rattle.onchain.specs.World use Ask, HEAP, State, World, put
+from SolanaMachine.Runs use Asked
+from lendhouse.Lists use get_last, get_left, some_injective
+from native.List use get_elem?, length
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, ◌≡◌
+
+-- `B it after` is what is assumed of the call `it`, which left the memory `after`.
+abbrev pub Each : (B : Ask → World → Type 0) → Answers → List Ask → Type 0
+Each B answers asked = (i : ℕ) (it : Ask) → get_elem? asked i ≡ some it → B it (answers i)
+
+abbrev pub Assumed : (B : Ask → World → Type 0) → List Asked → Type 0
+Assumed B calls = (i : ℕ) (call : Asked) (it : Ask) (after : World) → get_elem? calls i ≡ some call → IsCall it after call → B it after
+
+from_number : {B : Ask → World → Type 0} {answers : Answers} (k : ℕ) (asked : List Ask) (calls : List Asked)
+    → AreCalls answers k asked calls
+    → Assumed B calls
+    → (i : ℕ) (it : Ask)
+    → get_elem? asked i ≡ some it
+    → B it (answers (k + i))
+from_number k [] calls are each i it at = absurd grind
+from_number k (x ∷ asked) [] are each i it at = absurd are
+from_number {B} {answers} k (x ∷ asked) (call ∷ calls) are each zero it at =
+    let same : k + 0 ≡ k = omega in
+    rw same (subst (λ it. B it (answers k)) (some_injective at) (each 0 call x (answers k) refl are.0))
+from_number {B} {answers} k (x ∷ asked) (call ∷ calls) are each (suc i) it at =
+    let same : k + suc i ≡ suc k + i = omega in
+    rw same (from_number {B = B} {answers = answers} (suc k) asked calls are.1 (λ i call it after at is. each (suc i) call it after at is) i it at)
+
+pub each_of : {B : Ask → World → Type 0} {answers : Answers} (asked : List Ask) (calls : List Asked)
+    → AreCalls answers 0 asked calls
+    → Assumed B calls
+    → Each B answers asked
+each_of {B} {answers} asked calls are each i it at =
+    let same : 0 + i ≡ i = omega in
+    subst (λ i. B it (answers i)) same (from_number {B = B} {answers = answers} 0 asked calls are each i it at)
+
+-- The last call, and those before it
+abbrev pub the_ask : (hash : ℕ) → List (List ℕ) → State → Ask
+the_ask hash words s = record { hash = hash; words = joined words; before = put HEAP (joined words) s.world }
+
+pub last_of : {B : Ask → World → Type 0} {answers : Answers} (hash : ℕ) (words : List (List ℕ)) (s : State)
+    → Each B answers (asking hash words answers s).asked
+    → B (the_ask hash words s) (answers (length s.asked)) × Each B answers s.asked
+last_of hash words s all =
+    (all (length s.asked) (the_ask hash words s) (get_last s.asked (the_ask hash words s)),
+      λ i it at. all i it (get_left s.asked (the_ask hash words s) i it at))

@@ -1,0 +1,11 @@
+//! A lending circle: a program around the kernel, as small as one can be. One account has the whole book, its
+//! owner says who may join, what the prices are and which settings hold, and every member has a seat in it. It uses
+//! only the kernel and `accounts`. ../model says what it does, and that it keeps the kernel's contract.
+
+#![total]
+#![targets("x86_64-linux")]
+
+pub mod codes;
+pub mod layout;
+
+pub mod program;

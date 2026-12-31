@@ -1,0 +1,67 @@
+-- The machine reads an instruction as the compiler wrote it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Lemmas.Bytes use low_bytes-suc
+from Rattle.assembler.specs.Loaded use Text
+from Rattle.assembler.specs.Machine use load
+from Rattle.object.specs.Code use little_endian
+from Rattle.object.specs.Lemmas.Relocate use length-little_endian
+from RattleMini.Code use bytes_before, piece, size_of
+from RattleMiniProof.Machine.Placed use At
+use Solana.Isa as I
+from SolanaMachine.Machine use Slot, slot_at, slot_of, word_at
+from native.List use get_or
+from std.List use append-nil
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+load_little_endian : (count address n : ℕ) (bytes : ℕ → ℕ)
+    → ((i : ℕ) → i < count → bytes (address + i) ≡ get_or (little_endian count n) i 0)
+    → load count address bytes ≡ n % 256 ^ count
+unfolding load little_endian
+load_little_endian zero _ _ _ _ = omega
+load_little_endian (suc count) address n bytes each =
+    let here : address + 0 ≡ address = omega in
+    let first : bytes address ≡ n % 256 = ap bytes (sym here) ∙ each 0 omega in
+    let rest = load_little_endian count (address + 1) (n / 256) bytes λ i inside.
+        let same : address + 1 + i ≡ address + suc i = omega only in
+        ap bytes same ∙ each (suc i) (omega only inside) in
+    omega only (first, rest, low_bytes-suc count n)
+
+word_is : (text : Text) (from n : ℕ) → At text (piece 8 n) from → word_at text from ≡ n % 2 ^ 64
+unfolding bytes_before
+word_is text from n at =
+    load_little_endian 8 from n _ λ i inside.
+      ap (λ found. elim found [ some n ↦ n | none ↦ 0 ])
+        (at.has_text.byte i
+          (omega only (inside, length-little_endian 8 n, ap native.List.length (append-nil (little_endian 8 n)))))
+      ∙ ap (λ all. get_or all i 0) (append-nil (little_endian 8 n))
+
+abbrev pub Fields : (operation to from : ℕ) → Type 0
+Fields operation to from = (operation < 256) × (to < 16) × (from < 16)
+
+pub slot_is : {text : Text} {pc : ℕ} (operation to from offset number : ℕ)
+    → At text (I.slot operation to from offset number) pc
+    → Fields operation to from
+    → slot_at text pc
+      ≡ record {
+        operation = operation;
+        to = to;
+        from = from;
+        offset = offset % 2 ^ 16;
+        number = number % 2 ^ 32;
+      }
+unfolding I.slot
+slot_is {text} {pc} operation to from offset number at small =
+    let word = word_is text pc _ at in
+    let a : word_at text pc % 256 ≡ operation = omega only (word, small) in
+    let b : word_at text pc / 2 ^ 8 % 16 ≡ to = omega only (word, small) in
+    let c : word_at text pc / 2 ^ 12 % 16 ≡ from = omega only (word, small) in
+    let d : word_at text pc / 2 ^ 16 % 2 ^ 16 ≡ offset % 2 ^ 16 = omega only (word, small) in
+    let e : word_at text pc / 2 ^ 32 % 2 ^ 32 ≡ number % 2 ^ 32 = omega only (word, small) in
+    λ i. record { operation = a i; to = b i; from = c i; offset = d i; number = e i }
+
+pub size_of_slot : (operation to from offset number : ℕ)
+    → size_of (I.slot operation to from offset number) ≡ 8
+unfolding I.slot
+size_of_slot _ _ _ _ _ = refl

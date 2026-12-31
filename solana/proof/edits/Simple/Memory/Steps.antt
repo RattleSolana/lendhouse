@@ -1,0 +1,7 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== The temporaries are in the frame.
+            (facts.is_inside, low, order.has_reserve, order.has_frame, order.has_plan) in
+---- becomes
+            (facts.is_inside, low, high, order.has_reserve, order.has_frame, order.has_plan) in

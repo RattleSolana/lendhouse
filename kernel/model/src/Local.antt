@@ -1,0 +1,697 @@
+-- What the kernel's code is given of a world: one portfolio, and for each of its entries the asset's listing or
+-- pool, at the same place in a list. These are the kernel's functions of that, as in
+-- kernel/src/ledger.rt, and proofs that they give what the model gets from the whole world.
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.Nat use div-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Spec use
+    anyFresh, lastLow, lastPrice, lastProceeds, leastProceeds, lossPrice, short, spareBonus, wholeBurden, wholeCost, wholeTotal,
+    BPS, Entry, Listing, PRICE-ONE, Pool, Portfolio, Quote, World, allOf, burden, ceilDiv, cost, covered,
+    debtPrice, eachOwed, expired, fresh, healthy, initialCredit, insolvent, lastCredit, lenient, lenientPrice,
+    liquidatable, loanBurden, loanCost, maintenanceCredit, malformed, owedAt, proceeds, strict, strictPrice, sumOf,
+    sureCredit, totalCost, value, withinLimit
+from lendhouse.Arith use ceilDiv_zero_of
+from lendhouse.Ops use nothing_costs, owed_none
+from lendhouse.Health use Valid, fresh_not_expired
+
+-- What an atom of an asset counts for now.
+pub record Price : Type 0 where
+  pub fresh : Bool
+  pub low : ℕ
+  pub high : ℕ
+  pub within-limit : Bool
+  pub sale : ℕ  -- the whole price that collateral is sold for
+  pub last : ℕ  -- and the whole one of a debt, by the last quote, however old it is
+  pub last-low : ℕ  -- as `last`, for collateral
+
+pub record Collateral : Type 0 where
+  pub initial : ℕ
+  pub maintenance : ℕ
+  pub bonus : ℕ
+  pub least-bonus : ℕ
+  pub price : Price
+
+pub record Loan : Type 0 where
+  pub pool : Pool
+  pub price : Price
+
+abbrev pub no-price : Price
+no-price = record { fresh = false; low = 0; high = 0; within-limit = false; sale = 0; last = 0; last-low = 0 }
+
+unfoldable pub price-of : Quote → ℕ → ℕ → ℕ → ℕ → Price
+price-of q limit maxAge expiry now = cond (expired q expiry now) (record no-price { last = lastPrice q limit; last-low = lastLow q limit }) (record {
+  fresh = leb (now - q.time) maxAge && q.settled;
+  low = min q.low limit;
+  high = min q.high limit;
+  within-limit = leb q.high limit;
+  sale = q.low;
+  last = lastPrice q limit;
+  last-low = lastLow q limit;
+})
+
+abbrev pub collateral-of : ℕ → Listing → Collateral
+collateral-of now l = record {
+  initial = l.initial;
+  maintenance = l.maintenance;
+  bonus = l.bonus;
+  least-bonus = l.leastBonus;
+  price = price-of l.quote l.maxPrice l.maxAge l.expiry now;
+}
+
+abbrev pub loan-of : ℕ → Pool → Loan
+loan-of now b = record { pool = b; price = price-of b.quote b.maxPrice b.maxAge b.expiry now }
+
+-- That `cs` has what `f` says of the asset of each entry that isn't free
+abbrev pub Seen : {C : Type 0} → (ℕ → C) → List Entry → List C → Type 0
+Seen f [] [] = Unit
+Seen f (e ∷ es) (c ∷ cs) = ((e.amount ≡ 0) ⊎ (f e.asset ≡ c)) × Seen f es cs
+Seen f _ _ = ⊥
+
+abbrev pub sum-both : {C : Type 0} → (ℕ → C → ℕ) → List Entry → List C → ℕ
+sum-both g (e ∷ es) (c ∷ cs) = g e.amount c + sum-both g es cs
+sum-both g _ _ = 0
+
+abbrev pub all-both : {C : Type 0} → (C → Bool) → List Entry → List C → Bool
+all-both g (e ∷ es) (c ∷ cs) = (eqb e.amount 0 || g c) && all-both g es cs
+all-both g _ _ = true
+
+-- The kernel's tests
+
+abbrev pub sure-value : ℕ → Collateral → ℕ
+sure-value a c = cond c.price.fresh (value c.price.low a) 0
+
+abbrev pub credit-term : ℕ → Collateral → ℕ
+credit-term a c = sure-value a c * c.initial / BPS
+
+abbrev pub sure-term : ℕ → Collateral → ℕ
+sure-term a c = sure-value a c * c.maintenance / BPS
+
+abbrev pub maintenance-term : ℕ → Collateral → ℕ
+maintenance-term a c = value c.price.low a * c.maintenance / BPS
+
+-- The credit at the initial weights by the last quotes
+abbrev pub last-term : ℕ → Collateral → ℕ
+last-term a c = value c.price.low a * c.initial / BPS
+
+abbrev pub proceeds-term : ℕ → Collateral → ℕ
+proceeds-term a c = value c.price.low a * BPS / (BPS + c.bonus)
+
+abbrev pub least-term : ℕ → Collateral → ℕ
+least-term a c = value c.price.low a * BPS / (BPS + c.least-bonus)
+
+-- What the collateral would bring where a loss has to be shown. `live` says that some debt has a fresh price.
+abbrev pub loss-value : Bool → ℕ → Collateral → ℕ
+loss-value live a c = value (cond (live && not c.price.fresh) c.price.low c.price.last-low) a
+
+abbrev pub shown-term : Bool → ℕ → Collateral → ℕ
+shown-term live a c = loss-value live a c * BPS / (BPS + c.bonus)
+
+-- The cost of so many debt shares by the whole last price
+abbrev pub whole-term : ℕ → Loan → ℕ
+whole-term s l = cond (eqb s 0) 0 (ceilDiv ((owedAt l.pool.index s + 0) * l.price.last) PRICE-ONE)
+
+abbrev pub whole-burden-term : ℕ → ℕ → Loan → ℕ
+whole-burden-term spare s l =
+    cond (eqb s 0) 0 (ceilDiv (ceilDiv ((owedAt l.pool.index s + spare) * l.price.last) PRICE-ONE * l.pool.weight) BPS)
+
+-- The cost of so many debt shares, with `spare` atoms more
+abbrev pub cost-term : ℕ → ℕ → Loan → ℕ
+cost-term spare s l =
+    cond (eqb s 0) 0 (ceilDiv ((owedAt l.pool.index s + spare) * l.price.high) PRICE-ONE)
+
+abbrev pub burden-term : ℕ → ℕ → Loan → ℕ
+burden-term spare s l =
+    cond (eqb s 0) 0
+      (ceilDiv (ceilDiv ((owedAt l.pool.index s + spare) * l.price.high) PRICE-ONE * l.pool.weight) BPS)
+
+abbrev pub local-healthy : List Entry → List Collateral → List Entry → List Loan → Bool
+local-healthy held cs debts ls =
+    all-both (λ l. l.price.fresh) debts ls
+      && all-both (λ l. l.price.within-limit) debts ls
+      && ltb (sum-both (burden-term 1) debts ls) (sum-both credit-term held cs)
+
+abbrev pub local-covered : List Entry → List Collateral → List Entry → List Loan → Bool
+local-covered held cs debts ls =
+    all-both (λ l. l.price.fresh) debts ls
+      && leb (sum-both (whole-burden-term 0) debts ls) (sum-both sure-term held cs)
+
+abbrev pub local-liquidatable : List Entry → List Collateral → List Entry → List Loan → Bool
+local-liquidatable held cs debts ls =
+    ltb (sum-both maintenance-term held cs) (sum-both (burden-term 0) debts ls)
+
+abbrev pub local-insolvent : List Entry → List Collateral → List Entry → List Loan → Bool
+local-insolvent held cs debts ls =
+    ltb (sum-both proceeds-term held cs) (sum-both whole-term debts ls)
+
+abbrev pub local-live : List Entry → List Loan → Bool
+local-live debts ls = not (all-both (λ l. not l.price.fresh) debts ls)
+
+abbrev pub local-short : List Entry → List Collateral → List Entry → List Loan → Bool
+local-short held cs debts ls =
+    ltb (sum-both (shown-term (local-live debts ls)) held cs) (sum-both whole-term debts ls)
+
+-- Prices
+
+pub price_fresh : (q : Quote) (limit maxAge expiry now : ℕ)
+    → maxAge ≤ expiry
+    → (price-of q limit maxAge expiry now).fresh ≡ fresh q maxAge now
+unfolding price-of fresh expired
+price_fresh q limit maxAge expiry now le = go (malformed q now) (ltb expiry (now - q.time)) refl refl
+  where
+    go : (m x : Bool)
+        → malformed q now ≡ m
+        → ltb expiry (now - q.time) ≡ x
+        → (price-of q limit maxAge expiry now).fresh ≡ fresh q maxAge now
+    go true x hm hx = rw hm refl
+    go false true hm hx = rw (hm, hx) grind_qf
+    go false false hm hx = rw (hm, hx) refl
+
+pub price_low : (q : Quote) (limit maxAge expiry now : ℕ)
+    → (price-of q limit maxAge expiry now).low ≡ lenient q expiry now q.low limit
+unfolding price-of lenient
+price_low q limit maxAge expiry now = go (expired q expiry now) refl
+  where
+    go : (x : Bool)
+        → expired q expiry now ≡ x
+        → (price-of q limit maxAge expiry now).low ≡ lenient q expiry now q.low limit
+    go true h = rw h refl
+    go false h = rw h refl
+
+pub price_high : (q : Quote) (limit maxAge expiry now : ℕ)
+    → (price-of q limit maxAge expiry now).high ≡ lenient q expiry now q.high limit
+unfolding price-of lenient
+price_high q limit maxAge expiry now = go (expired q expiry now) refl
+  where
+    go : (x : Bool)
+        → expired q expiry now ≡ x
+        → (price-of q limit maxAge expiry now).high ≡ lenient q expiry now q.high limit
+    go true h = rw h refl
+    go false h = rw h refl
+
+pub price_last : (q : Quote) (limit maxAge expiry now : ℕ) → (price-of q limit maxAge expiry now).last ≡ lastPrice q limit
+unfolding price-of
+price_last q limit maxAge expiry now = go (expired q expiry now) refl
+  where
+    go : (x : Bool) → expired q expiry now ≡ x → (price-of q limit maxAge expiry now).last ≡ lastPrice q limit
+    go true h = rw h refl
+    go false h = rw h refl
+
+pub price_last_low : (q : Quote) (limit maxAge expiry now : ℕ)
+    → (price-of q limit maxAge expiry now).last-low ≡ lastLow q limit
+unfolding price-of
+price_last_low q limit maxAge expiry now = go (expired q expiry now) refl
+  where
+    go : (x : Bool) → expired q expiry now ≡ x → (price-of q limit maxAge expiry now).last-low ≡ lastLow q limit
+    go true h = rw h refl
+    go false h = rw h refl
+
+pub price_sale : (q : Quote) (limit maxAge expiry now : ℕ)
+    → maxAge ≤ expiry
+    → fresh q maxAge now ≡ true
+    → (price-of q limit maxAge expiry now).sale ≡ q.low
+unfolding price-of
+price_sale q limit maxAge expiry now le h = rw (fresh_not_expired q maxAge expiry now le h) refl
+
+price_limit : (q : Quote) (limit maxAge expiry now : ℕ)
+    → maxAge ≤ expiry
+    → fresh q maxAge now ≡ true
+    → (price-of q limit maxAge expiry now).within-limit ≡ leb q.high limit
+unfolding price-of
+price_limit q limit maxAge expiry now le h = rw (fresh_not_expired q maxAge expiry now le h) refl
+
+sure : (l : Listing) (now a : ℕ)
+    → l.maxAge ≤ l.expiry
+    → sure-value a (collateral-of now l) ≡ value (strictPrice l now) a
+unfolding strict lenient
+sure l now a le =
+    rw (price_fresh l.quote l.maxPrice l.maxAge l.expiry now le,
+        price_low l.quote l.maxPrice l.maxAge l.expiry now)
+      (go (fresh l.quote l.maxAge now) refl)
+  where
+    low : ℕ
+    low = lenient l.quote l.expiry now l.quote.low l.maxPrice
+
+    go : (f : Bool)
+        → fresh l.quote l.maxAge now ≡ f
+        → cond f (value low a) 0 ≡ value (strictPrice l now) a
+    go true h = rw (h, fresh_not_expired l.quote l.maxAge l.expiry now le h) refl
+    go false h = rw h grind
+
+-- Sums
+
+pub both_sum : {C : Type 0} (f : ℕ → C) (g : ℕ → C → ℕ) (h : Entry → ℕ) (es : List Entry) (cs : List C)
+    → ((c : C) → g 0 c ≡ 0)
+    → ((e : Entry) → g e.amount (f e.asset) ≡ h e)
+    → Seen f es cs
+    → sum-both g es cs ≡ sumOf h es
+both_sum f g h [] [] zeros same s = refl
+both_sum f g h [] (c ∷ cs) zeros same s = absurd s
+both_sum f g h (e ∷ es) [] zeros same s = absurd s
+both_sum f g h (e ∷ es) (c ∷ cs) zeros same s =
+    let rest : sum-both g es cs ≡ sumOf h es = both_sum f g h es cs zeros same s.1 in
+    let here : g e.amount c ≡ h e =
+      elim s.0 [
+        | inl z ↦ rw z (zeros c) ∙ sym (rw (sym z) refl ∙ zeros (f e.asset)) ∙ same e
+        | inr q ↦ rw (sym q) (same e)
+      ]
+    in
+    omega (rest, here)
+
+pub both_all : {C : Type 0} (f : ℕ → C) (g : C → Bool) (h : Entry → Bool) (es : List Entry) (cs : List C)
+    → ((e : Entry) → eqb e.amount 0 || g (f e.asset) ≡ h e)
+    → Seen f es cs
+    → all-both g es cs ≡ allOf h es
+both_all f g h [] [] same s = refl
+both_all f g h [] (c ∷ cs) same s = absurd s
+both_all f g h (e ∷ es) [] same s = absurd s
+both_all f g h (e ∷ es) (c ∷ cs) same s =
+    let rest : all-both g es cs ≡ allOf h es = both_all f g h es cs same s.1 in
+    let here : eqb e.amount 0 || g c ≡ h e =
+      elim s.0 [
+        | inl z ↦ let free : eqb e.amount 0 ≡ true = grind_qf in rw free (rw free at (same e))
+        | inr q ↦ rw (sym q) (same e)
+      ]
+    in
+    rw (rest, here) refl
+
+all_and : {C : Type 0} (g h : C → Bool) (es : List Entry) (cs : List C)
+    → all-both g es cs && all-both h es cs ≡ all-both (λ c. g c && h c) es cs
+all_and g h [] cs = refl
+all_and g h (e ∷ es) [] = refl
+all_and g h (e ∷ es) (c ∷ cs) =
+    shuffle (eqb e.amount 0) (g c) (h c) (all-both g es cs) (all-both h es cs) ∙ rw (all_and g h es cs) refl
+  where
+    shuffle : (z a b r s : Bool) → ((z || a) && r) && ((z || b) && s) ≡ (z || (a && b)) && (r && s)
+    shuffle true a b r s = refl
+    shuffle false true b true s = refl
+    shuffle false true true false s = refl
+    shuffle false true false false s = refl
+    shuffle false false b r s = refl
+
+-- The tests
+
+-- What the settings that the kernel accepts say of ages
+pub record Ages (w : World) : Type 0 where
+  pub listing : (k : ℕ) → (w.listings k).maxAge ≤ (w.listings k).expiry
+  pub pool : (k : ℕ) → (w.pools k).maxAge ≤ (w.pools k).expiry
+
+pub valid_ages : {w : World} → Valid w → Ages w
+valid_ages V = record {
+  listing = λ k. omega (V.listing k).expiry;
+  pool = λ k. omega (V.pool k).expiry;
+}
+
+-- What a portfolio's program sees: `cs` of its collateral, and `ls` of its debts.
+abbrev pub SeenAll : World → Portfolio → List Collateral → List Loan → Type 0
+SeenAll w p cs ls =
+    Seen (λ k. collateral-of w.now (w.listings k)) p.held cs
+      × Seen (λ k. loan-of w.now (w.pools k)) p.debts ls
+
+nothing : (x : ℕ) → value x 0 ≡ 0
+nothing x = grind
+
+credit_same : {w : World} (p : Portfolio) (cs : List Collateral)
+    → Ages w
+    → Seen (λ k. collateral-of w.now (w.listings k)) p.held cs
+    → sum-both credit-term p.held cs ≡ initialCredit w p
+unfolding initialCredit
+credit_same {w} p cs V s =
+    both_sum _ credit-term _ p.held cs zeros same s
+  where
+    zeros : (c : Collateral) → credit-term 0 c ≡ 0
+    zeros c = go c.price.fresh
+      where
+        go : (f : Bool) → cond f (value c.price.low 0) 0 * c.initial / BPS ≡ 0
+        go true = grind
+        go false = grind
+
+    same : (e : Entry)
+        → credit-term e.amount (collateral-of w.now (w.listings e.asset))
+          ≡ value (strictPrice (w.listings e.asset) w.now) e.amount * (w.listings e.asset).initial / BPS
+    same e = rw (sure (w.listings e.asset) w.now e.amount (V.listing e.asset)) refl
+
+-- The same for the other sums and tests
+
+sure_same : {w : World} (p : Portfolio) (cs : List Collateral)
+    → Ages w
+    → Seen (λ k. collateral-of w.now (w.listings k)) p.held cs
+    → sum-both sure-term p.held cs ≡ sureCredit w p
+unfolding sureCredit
+sure_same {w} p cs V s =
+    both_sum _ sure-term _ p.held cs zeros same s
+  where
+    zeros : (c : Collateral) → sure-term 0 c ≡ 0
+    zeros c = go c.price.fresh
+      where
+        go : (f : Bool) → cond f (value c.price.low 0) 0 * c.maintenance / BPS ≡ 0
+        go true = grind
+        go false = grind
+
+    same : (e : Entry)
+        → sure-term e.amount (collateral-of w.now (w.listings e.asset))
+          ≡ value (strictPrice (w.listings e.asset) w.now) e.amount * (w.listings e.asset).maintenance / BPS
+    same e = rw (sure (w.listings e.asset) w.now e.amount (V.listing e.asset)) refl
+
+maintenance_same : (w : World) (p : Portfolio) (cs : List Collateral)
+    → Seen (λ k. collateral-of w.now (w.listings k)) p.held cs
+    → sum-both maintenance-term p.held cs ≡ maintenanceCredit w p
+unfolding maintenanceCredit
+maintenance_same w p cs s = both_sum _ maintenance-term _ p.held cs (λ c. grind) same s
+  where
+    same : (e : Entry)
+        → maintenance-term e.amount (collateral-of w.now (w.listings e.asset))
+          ≡ value (lenientPrice (w.listings e.asset) w.now) e.amount * (w.listings e.asset).maintenance / BPS
+    same e =
+        let l : Listing = w.listings e.asset in
+        rw (price_low l.quote l.maxPrice l.maxAge l.expiry w.now) refl
+
+last_same : (w : World) (p : Portfolio) (cs : List Collateral)
+    → Seen (λ k. collateral-of w.now (w.listings k)) p.held cs
+    → sum-both last-term p.held cs ≡ lastCredit w p
+unfolding lastCredit
+last_same w p cs s = both_sum _ last-term _ p.held cs (λ c. grind) same s
+  where
+    same : (e : Entry)
+        → last-term e.amount (collateral-of w.now (w.listings e.asset))
+          ≡ value (lenientPrice (w.listings e.asset) w.now) e.amount * (w.listings e.asset).initial / BPS
+    same e =
+        let l : Listing = w.listings e.asset in
+        rw (price_low l.quote l.maxPrice l.maxAge l.expiry w.now) refl
+
+proceeds_same : (w : World) (p : Portfolio) (cs : List Collateral)
+    → Seen (λ k. collateral-of w.now (w.listings k)) p.held cs
+    → sum-both proceeds-term p.held cs ≡ proceeds w p
+unfolding proceeds
+proceeds_same w p cs s = both_sum _ proceeds-term _ p.held cs zeros same s
+  where
+    zeros : (c : Collateral) → proceeds-term 0 c ≡ 0
+    zeros c =
+        let none : value c.price.low 0 * BPS ≡ 0 = grind in
+        rw none (div-eq_of_lt omega)
+
+    same : (e : Entry)
+        → proceeds-term e.amount (collateral-of w.now (w.listings e.asset))
+          ≡ value (lenientPrice (w.listings e.asset) w.now) e.amount * BPS / (BPS + (w.listings e.asset).bonus)
+    same e =
+        let l : Listing = w.listings e.asset in
+        rw (price_low l.quote l.maxPrice l.maxAge l.expiry w.now) refl
+
+least_same : (w : World) (p : Portfolio) (cs : List Collateral)
+    → Seen (λ k. collateral-of w.now (w.listings k)) p.held cs
+    → sum-both least-term p.held cs ≡ leastProceeds w p
+unfolding leastProceeds
+least_same w p cs s = both_sum _ least-term _ p.held cs zeros same s
+  where
+    zeros : (c : Collateral) → least-term 0 c ≡ 0
+    zeros c =
+        let none : value c.price.low 0 * BPS ≡ 0 = grind in
+        rw none (div-eq_of_lt omega)
+
+    same : (e : Entry)
+        → least-term e.amount (collateral-of w.now (w.listings e.asset))
+          ≡ value (lenientPrice (w.listings e.asset) w.now) e.amount * BPS / (BPS + (w.listings e.asset).leastBonus)
+    same e =
+        let l : Listing = w.listings e.asset in
+        rw (price_low l.quote l.maxPrice l.maxAge l.expiry w.now) refl
+
+-- An entry's cost, by whether it is free
+cost_free : (w : World) (e : Entry) → e.amount ≡ 0 → cost w e ≡ 0
+cost_free w e z = nothing_costs _ _ (owed_none (w.pools e.asset).index e.amount z)
+
+cost_term_same : (w : World) (e : Entry)
+    → cost-term 0 e.amount (loan-of w.now (w.pools e.asset)) ≡ cost w e
+cost_term_same w e = go (eqb e.amount 0) refl
+  where
+    b : Pool
+    b = w.pools e.asset
+
+    go : (c : Bool)
+        → eqb e.amount 0 ≡ c
+        → cond c 0
+            (ceilDiv ((owedAt b.index e.amount + 0) * (loan-of w.now b).price.high) PRICE-ONE)
+          ≡ cost w e
+    go true h = sym (cost_free w e grind_qf)
+    go false h =
+        let more : owedAt b.index e.amount + 0 ≡ owedAt b.index e.amount = omega in
+        rw (more, price_high b.quote b.maxPrice b.maxAge b.expiry w.now) refl
+
+cost_same : (w : World) (p : Portfolio) (ls : List Loan)
+    → Seen (λ k. loan-of w.now (w.pools k)) p.debts ls
+    → sum-both (cost-term 0) p.debts ls ≡ totalCost w p
+unfolding totalCost
+cost_same w p ls s = both_sum _ (cost-term 0) _ p.debts ls (λ c. refl) (cost_term_same w) s
+
+whole_free : (w : World) (e : Entry) → e.amount ≡ 0 → wholeCost w e ≡ 0
+whole_free w e z = nothing_costs _ _ (owed_none (w.pools e.asset).index e.amount z)
+
+whole_same : (w : World) (p : Portfolio) (ls : List Loan)
+    → Seen (λ k. loan-of w.now (w.pools k)) p.debts ls
+    → sum-both whole-term p.debts ls ≡ wholeTotal w p
+unfolding wholeTotal
+whole_same w p ls s = both_sum _ whole-term _ p.debts ls (λ c. refl) same s
+  where
+    same : (e : Entry) → whole-term e.amount (loan-of w.now (w.pools e.asset)) ≡ wholeCost w e
+    same e = go (eqb e.amount 0) refl
+      where
+        b : Pool
+        b = w.pools e.asset
+
+        go : (c : Bool)
+            → eqb e.amount 0 ≡ c
+            → cond c 0 (ceilDiv ((owedAt b.index e.amount + 0) * (loan-of w.now b).price.last) PRICE-ONE) ≡ wholeCost w e
+        go true h = sym (whole_free w e grind_qf)
+        go false h =
+            let more : owedAt b.index e.amount + 0 ≡ owedAt b.index e.amount = omega in
+            rw (more, price_last b.quote b.maxPrice b.maxAge b.expiry w.now) refl
+
+none-weighs : (m : ℕ) → ceilDiv (0 * m) BPS ≡ 0
+none-weighs m = let z : 0 * m ≡ 0 = omega in rw z (ceilDiv_zero_of 9999)
+
+burden_same : (w : World) (p : Portfolio) (ls : List Loan)
+    → Seen (λ k. loan-of w.now (w.pools k)) p.debts ls
+    → sum-both (burden-term 0) p.debts ls ≡ burden w p
+unfolding burden
+burden_same w p ls s = both_sum _ (burden-term 0) _ p.debts ls (λ c. refl) same s
+  where
+    same : (e : Entry)
+        → burden-term 0 e.amount (loan-of w.now (w.pools e.asset))
+          ≡ ceilDiv (cost w e * (w.pools e.asset).weight) BPS
+    same e = go (eqb e.amount 0) refl
+      where
+        b : Pool
+        b = w.pools e.asset
+
+        go : (c : Bool)
+            → eqb e.amount 0 ≡ c
+            → cond c 0
+                (ceilDiv
+                  (ceilDiv ((owedAt b.index e.amount + 0) * (loan-of w.now b).price.high) PRICE-ONE * b.weight) BPS)
+              ≡ ceilDiv (cost w e * b.weight) BPS
+        go true h = rw (cost_free w e grind_qf) (sym (none-weighs b.weight))
+        go false h =
+            let more : owedAt b.index e.amount + 0 ≡ owedAt b.index e.amount = omega in
+            rw (more, price_high b.quote b.maxPrice b.maxAge b.expiry w.now) refl
+
+whole_burden_same : (w : World) (p : Portfolio) (ls : List Loan)
+    → Seen (λ k. loan-of w.now (w.pools k)) p.debts ls
+    → sum-both (whole-burden-term 0) p.debts ls ≡ wholeBurden w p
+unfolding wholeBurden
+whole_burden_same w p ls s = both_sum _ (whole-burden-term 0) _ p.debts ls (λ c. refl) same s
+  where
+    same : (e : Entry)
+        → whole-burden-term 0 e.amount (loan-of w.now (w.pools e.asset))
+          ≡ ceilDiv (wholeCost w e * (w.pools e.asset).weight) BPS
+    same e = go (eqb e.amount 0) refl
+      where
+        b : Pool
+        b = w.pools e.asset
+
+        go : (c : Bool)
+            → eqb e.amount 0 ≡ c
+            → cond c 0
+                (ceilDiv
+                  (ceilDiv ((owedAt b.index e.amount + 0) * (loan-of w.now b).price.last) PRICE-ONE * b.weight) BPS)
+              ≡ ceilDiv (wholeCost w e * b.weight) BPS
+        go true h = rw (whole_free w e grind_qf) (sym (none-weighs b.weight))
+        go false h =
+            let more : owedAt b.index e.amount + 0 ≡ owedAt b.index e.amount = omega in
+            rw (more, price_last b.quote b.maxPrice b.maxAge b.expiry w.now) refl
+
+loan_burden_same : (w : World) (p : Portfolio) (ls : List Loan)
+    → Seen (λ k. loan-of w.now (w.pools k)) p.debts ls
+    → sum-both (burden-term 1) p.debts ls ≡ loanBurden w p
+unfolding loanBurden
+loan_burden_same w p ls s = both_sum _ (burden-term 1) _ p.debts ls (λ c. refl) same s
+  where
+    same : (e : Entry)
+        → burden-term 1 e.amount (loan-of w.now (w.pools e.asset))
+          ≡ ceilDiv (loanCost w e * (w.pools e.asset).weight) BPS
+    same e = go (eqb e.amount 0) refl
+      where
+        b : Pool
+        b = w.pools e.asset
+
+        go : (c : Bool)
+            → eqb e.amount 0 ≡ c
+            → cond c 0
+                (ceilDiv
+                  (ceilDiv ((owedAt b.index e.amount + 1) * (loan-of w.now b).price.high) PRICE-ONE * b.weight) BPS)
+              ≡ ceilDiv
+                  (cond c 0 (ceilDiv ((owedAt b.index e.amount + 1) * debtPrice b w.now) PRICE-ONE) * b.weight) BPS
+        go true h = sym (none-weighs b.weight)
+        go false h = rw (price_high b.quote b.maxPrice b.maxAge b.expiry w.now) refl
+
+fresh_same : {w : World} (p : Portfolio) (ls : List Loan)
+    → Ages w
+    → Seen (λ k. loan-of w.now (w.pools k)) p.debts ls
+    → all-both (λ l. l.price.fresh) p.debts ls ≡ eachOwed w (λ b. fresh b.quote b.maxAge w.now) p
+fresh_same {w} p ls V s = both_all _ _ _ p.debts ls same s
+  where
+    same : (e : Entry)
+        → eqb e.amount 0 || (loan-of w.now (w.pools e.asset)).price.fresh
+          ≡ eqb e.amount 0 || fresh (w.pools e.asset).quote (w.pools e.asset).maxAge w.now
+    same e =
+        let b : Pool = w.pools e.asset in
+        rw (price_fresh b.quote b.maxPrice b.maxAge b.expiry w.now (V.pool e.asset)) refl
+
+good_same : {w : World} (p : Portfolio) (ls : List Loan)
+    → Ages w
+    → Seen (λ k. loan-of w.now (w.pools k)) p.debts ls
+    → all-both (λ l. l.price.fresh && l.price.within-limit) p.debts ls
+      ≡ eachOwed w (λ b. fresh b.quote b.maxAge w.now && withinLimit b) p
+good_same {w} p ls V s = both_all _ _ _ p.debts ls same s
+  where
+    same : (e : Entry)
+        → eqb e.amount 0
+            || ((loan-of w.now (w.pools e.asset)).price.fresh && (loan-of w.now (w.pools e.asset)).price.within-limit)
+          ≡ eqb e.amount 0
+              || (fresh (w.pools e.asset).quote (w.pools e.asset).maxAge w.now && withinLimit (w.pools e.asset))
+    same e =
+        rw (price_fresh b.quote b.maxPrice b.maxAge b.expiry w.now le) (go (fresh b.quote b.maxAge w.now) refl)
+      where
+        b : Pool
+        b = w.pools e.asset
+
+        le : b.maxAge ≤ b.expiry
+        le = V.pool e.asset
+
+        go : (f : Bool)
+            → fresh b.quote b.maxAge w.now ≡ f
+            → eqb e.amount 0 || (f && (loan-of w.now b).price.within-limit)
+              ≡ eqb e.amount 0 || (f && withinLimit b)
+        go true h = rw (price_limit b.quote b.maxPrice b.maxAge b.expiry w.now le h) refl
+        go false h = refl
+
+pub healthy_local : {w : World} (p : Portfolio) (cs : List Collateral) (ls : List Loan)
+    → Ages w
+    → SeenAll w p cs ls
+    → local-healthy p.held cs p.debts ls ≡ healthy w p
+unfolding healthy
+healthy_local {w} p cs ls V s =
+    rw (sym (good_same p ls V s.1), sym (all_and (λ l. l.price.fresh) (λ l. l.price.within-limit) p.debts ls),
+        loan_burden_same w p ls s.1, credit_same p cs V s.0)
+      refl
+
+pub covered_local : {w : World} (p : Portfolio) (cs : List Collateral) (ls : List Loan)
+    → Ages w
+    → SeenAll w p cs ls
+    → local-covered p.held cs p.debts ls ≡ covered w p
+unfolding covered
+covered_local {w} p cs ls V s =
+    rw (fresh_same p ls V s.1, whole_burden_same w p ls s.1, sure_same p cs V s.0) refl
+
+abbrev pub local-missing : List Entry → List Collateral → List Entry → List Loan → ℕ
+local-missing held cs debts ls = sum-both (burden-term 0) debts ls - sum-both last-term held cs
+
+pub missing_local : (w : World) (p : Portfolio) (cs : List Collateral) (ls : List Loan)
+    → SeenAll w p cs ls
+    → local-missing p.held cs p.debts ls ≡ burden w p - lastCredit w p
+missing_local w p cs ls s = rw (burden_same w p ls s.1, last_same w p cs s.0) refl
+
+pub liquidatable_local : (w : World) (p : Portfolio) (cs : List Collateral) (ls : List Loan)
+    → SeenAll w p cs ls
+    → local-liquidatable p.held cs p.debts ls ≡ liquidatable w p
+unfolding liquidatable
+liquidatable_local w p cs ls s = rw (maintenance_same w p cs s.0, burden_same w p ls s.1) refl
+
+pub insolvent_local : (w : World) (p : Portfolio) (cs : List Collateral) (ls : List Loan)
+    → SeenAll w p cs ls
+    → local-insolvent p.held cs p.debts ls ≡ insolvent w p
+unfolding insolvent
+insolvent_local w p cs ls s = rw (proceeds_same w p cs s.0, whole_same w p ls s.1) refl
+
+live_same : {w : World} (p : Portfolio) (ls : List Loan)
+    → Ages w
+    → Seen (λ k. loan-of w.now (w.pools k)) p.debts ls
+    → local-live p.debts ls ≡ anyFresh w p
+unfolding anyFresh
+live_same {w} p ls V s = ap not (both_all _ _ _ p.debts ls same s)
+  where
+    same : (e : Entry)
+        → eqb e.amount 0 || not (loan-of w.now (w.pools e.asset)).price.fresh
+          ≡ eqb e.amount 0 || not (fresh (w.pools e.asset).quote (w.pools e.asset).maxAge w.now)
+    same e =
+        let b : Pool = w.pools e.asset in
+        rw (price_fresh b.quote b.maxPrice b.maxAge b.expiry w.now (V.pool e.asset)) refl
+
+shown_same : (w : World) (p : Portfolio) (live : Bool) (cs : List Collateral)
+    → Ages w
+    → live ≡ anyFresh w p
+    → Seen (λ k. collateral-of w.now (w.listings k)) p.held cs
+    → sum-both (shown-term live) p.held cs ≡ lastProceeds w p
+unfolding lastProceeds
+shown_same w p live cs V is s = both_sum _ (shown-term live) _ p.held cs zeros same s
+  where
+    zeros : (c : Collateral) → shown-term live 0 c ≡ 0
+    zeros c = rw (nothing (cond (live && not c.price.fresh) c.price.low c.price.last-low)) (none BPS (BPS + c.bonus))
+      where
+        none : (a b : ℕ) → 0 * a / b ≡ 0
+        none a b = grind
+
+    same : (e : Entry)
+        → shown-term live e.amount (collateral-of w.now (w.listings e.asset))
+          ≡ value (lossPrice (anyFresh w p) (w.listings e.asset) w.now) e.amount * BPS / (BPS + (w.listings e.asset).bonus)
+    same e =
+        let l : Listing = w.listings e.asset in
+        rw (price_fresh l.quote l.maxPrice l.maxAge l.expiry w.now (V.listing e.asset),
+            price_low l.quote l.maxPrice l.maxAge l.expiry w.now, price_last_low l.quote l.maxPrice l.maxAge l.expiry w.now, is) refl
+
+pub short_local : {w : World} (p : Portfolio) (cs : List Collateral) (ls : List Loan)
+    → Ages w
+    → SeenAll w p cs ls
+    → local-short p.held cs p.debts ls ≡ short w p
+unfolding short
+short_local {w} p cs ls V s =
+    rw (shown_same w p (local-live p.debts ls) cs V (live_same p ls V s.1) s.0, whole_same w p ls s.1) refl
+
+-- The bonus of an insolvent portfolio
+abbrev pub local-spare : List Entry → List Collateral → List Entry → List Loan → Collateral → ℕ
+local-spare held cs debts ls x =
+    spareBonus x.bonus x.least-bonus (sum-both least-term held cs) (sum-both whole-term debts ls)
+
+pub spare_local : (w : World) (p : Portfolio) (cs : List Collateral) (ls : List Loan) (l : Listing)
+    → SeenAll w p cs ls
+    → local-spare p.held cs p.debts ls (collateral-of w.now l)
+      ≡ spareBonus l.bonus l.leastBonus (leastProceeds w p) (wholeTotal w p)
+spare_local w p cs ls l s = rw (least_same w p cs s.0, whole_same w p ls s.1) refl
+
+-- The pool `old` after an operation that made it `b`: its settings stay, and so does what its vault has
+-- besides its cash.
+abbrev pub pool-under : Pool → ℕ → Pool → Pool
+pool-under old surplus b = record old {
+  cash = b.cash;
+  performing = b.performing;
+  flagged = b.flagged;
+  lost = b.lost;
+  reserve = b.reserve;
+  index = b.index;
+  shares = b.shares;
+  lastTime = b.lastTime;
+  room = b.room;
+  vault = b.cash + surplus;
+}

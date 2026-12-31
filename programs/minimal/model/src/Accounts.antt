@@ -1,0 +1,145 @@
+-- A circle's instructions, with the accounts that they need and the tokens that they move.
+--
+--     0  the circle, writable, which signs when it is created
+--     1  whoever asks, who signs
+--     2  their token account, or when a circle is created, the vault of its collateral
+--     3  the vault that is paid or pays, or when a circle is created, the vault of its cash
+--     4  the authority of the vaults
+--     5  the token program
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from native.List use get_elem?, length
+from std.Bool use true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+from lendhouse.Health use ValidListing, ValidPool
+from solana.Bytes use field
+from solana.Chain use Chain, Derivation, Key, Sealed, Unshared, Unsigned, View, balance, stored
+from solana.Transfer use Effects, Executed, Genuine
+
+from minimal.Book use Head, Own, SIZE, Seat, TAG, head-in, seat-in, u64
+from minimal.Turns use Money, Turn, asked-listing, asked-pool, brings, gives, op, stays
+
+-- An instruction writes one account, the circle, and all of it.
+pub record Writes (out : Effects) (new : List ℕ) : Type 0 where
+  pub there : out.written 0 ≡ some new
+  pub alone : (place : ℕ) → out.written (suc place) ≡ none
+  pub long : length new ≡ SIZE
+  pub tag : u64 0 new ≡ TAG
+
+abbrev pub Vault : List View → Key → Type 0
+Vault vs key = (v : View) × (get_elem? vs 3 ≡ some v) × (v.key ≡ key)
+
+-- One transfer at most. The signer pays with their own signature, and the vaults with that of the circle's authority.
+abbrev pub Moves : List View → (bump : ℕ) → Effects → Money → Type 0
+Moves vs bump out stays = out.first ≡ none
+Moves vs bump out (brings key amount) =
+    Vault vs key × (out.first ≡ some (record { from = 2; to = 3; amount = amount; authority = 1; asset = none }))
+Moves vs bump out (gives key amount) =
+    Vault vs key × (out.first ≡ some (record { from = 3; to = 2; amount = amount; authority = 4; asset = some (0, bump) }))
+
+pub record Creates (program token : Key) (derive : Derivation) (vs : List View) (ix : List ℕ) (now : ℕ) (out : Effects) :
+    Type 0 where
+  pub code : op ix ≡ 0
+  pub book : View
+  pub there : get_elem? vs 0 ≡ some book
+  pub owned : book.owner ≡ program
+  pub size : length book.bytes ≡ SIZE
+  pub blank : u64 0 book.bytes ≡ 0
+  pub signs : book.signer ≡ true
+  -- An account without lamports is gone after its transaction.
+  pub funded : 0 < book.lamports
+  pub admin : View
+  pub admin-there : get_elem? vs 1 ≡ some admin
+  pub admin-signs : admin.signer ≡ true
+  -- Nobody else can take from the vaults.
+  pub authority : Key
+  pub derives : derive book.key (field 1 105 ix) ≡ some authority
+  pub collateral : View
+  pub collateral-there : get_elem? vs 2 ≡ some collateral
+  pub collateral-mint : Key
+  pub collateral-sealed : Sealed token collateral-mint authority (stored collateral)
+  pub cash : View
+  pub cash-there : get_elem? vs 3 ≡ some cash
+  pub cash-mint : Key
+  pub cash-sealed : Sealed token cash-mint authority (stored cash)
+  pub apart : collateral.key ≡ cash.key → ⊥
+  pub listing : ValidListing (asked-listing ix)
+  pub pool : ValidPool (asked-pool now ix)
+  pub new : List ℕ
+  pub writes : Writes out new
+  pub head : head-in new ≡ record {
+    owner = admin.key;
+    collateral-vault = collateral.key;
+    cash-vault = cash.key;
+    bump = field 1 105 ix;
+    count = 0;
+    listing = asked-listing ix;
+    pool = asked-pool now ix;
+  }
+  pub first : out.first ≡ none
+  pub second : out.second ≡ none
+
+pub record Works (program : Key) (vs : List View) (ix : List ℕ) (now : ℕ) (out : Effects) : Type 0 where
+  pub book : View
+  pub there : get_elem? vs 0 ≡ some book
+  pub own : Own program (stored book)
+  pub sound : 0 < (head-in book.bytes).pool.index
+  pub who : View
+  pub who-there : get_elem? vs 1 ≡ some who
+  pub signs : who.signer ≡ true
+  pub after : Head
+  pub seats : ℕ → Seat
+  pub money : Money
+  pub turn : Turn now ix (head-in book.bytes) (seat-in book.bytes) who.key after seats money
+  pub new : List ℕ
+  pub writes : Writes out new
+  pub head : head-in new ≡ after
+  pub seated : (i : ℕ) → i < 16 → seat-in new i ≡ seats i
+  pub moves : Moves vs (head-in book.bytes).bump out money
+  pub second : out.second ≡ none
+
+pub data Does (program token : Key) (derive : Derivation) (vs : List View) (ix : List ℕ) (now : ℕ) (out : Effects) : Type 0 where
+  creates : Creates program token derive vs ix now out → Does program token derive vs ix now out
+  works : Works program vs ix now out → Does program token derive vs ix now out
+
+-- What the program promises of an answer that isn't an error
+pub record Accepted (program token : Key) (derive : Derivation) (vs : List View) (ix : List ℕ) (now : ℕ) (out : Effects) :
+    Type 0 where
+  pub genuine : Genuine token vs 5 out
+  pub does : Does program token derive vs ix now out
+
+-- The accounts of a chain that are circles
+abbrev pub Circle : Key → Chain → Key → Type 0
+Circle program C k = Own program (C k)
+
+-- What others can do while the clock goes from `now` to `now'`. Only the program writes its accounts, and one that it is
+-- newly given is blank. Nobody else can take from a circle's vault, but anyone can add to it.
+pub record Passes (program token : Key) (derive : Derivation) (now now' : ℕ) (C C' : Chain) : Type 0 where
+  pub later : now ≤ now'
+  pub ours : (k : Key) → (C k).owner ≡ program → (C k).funded ≡ true → C' k ≡ C k
+  pub new : (k : Key) → (C' k).owner ≡ program → (C' k ≡ C k) ⊎ (u64 0 (C' k).bytes ≡ 0)
+  pub sealed : (k m h of : Key) (bump : ℕ)
+      → Circle program C of
+      → derive of bump ≡ some h
+      → Sealed token m h (C k)
+      → Sealed token m h (C' k) × (balance (C k) ≤ balance (C' k))
+
+pub data History (program token : Key) (derive : Derivation) : ℕ → Chain → Type 0 where
+  -- The program has just been deployed.
+  begins : {now : ℕ} {C : Chain}
+      → ((k : Key) → (C k).owner ≡ program → u64 0 (C k).bytes ≡ 0)
+      → History program token derive now C
+  runs : {now : ℕ} {C C' : Chain} (vs : List View) (ix : List ℕ) (out : Effects)
+      → History program token derive now C
+      → Unshared derive (Circle program C)
+      → Unsigned derive (Circle program C) vs
+      → Accepted program token derive vs ix now out
+      → (Genuine token vs 5 out → Executed program token derive (Circle program C) C C' vs out)
+      → History program token derive now C'
+  passes : {now now' : ℕ} {C C' : Chain}
+      → History program token derive now C
+      → Passes program token derive now now' C C'
+      → History program token derive now' C'

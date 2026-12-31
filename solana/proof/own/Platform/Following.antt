@@ -1,0 +1,319 @@
+-- A run through code of ours that no function has, one instruction at a time.
+--
+-- `Solana.Instructions` says how a function's code meets a goal, and lets it touch only what MIR lets it.
+-- These routines reach further, so here a run that ends well is taken apart instead.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Loaded use Text, sign_extend
+from Rattle.assembler.specs.Machine use load, wrap
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Code use Code, given, size_of, ◌++◌
+from RattleMiniProof.Machine.Placed use
+    At, ends_low, first_of, given_code, past, past-join, rest_of, was_given
+from RattleMiniProof.Solana.Instructions use IsReg, ahead_is, operand_of, small_is
+from RattleMiniProof.Solana.Slots use Fields, size_of_slot, slot_is
+from Solana.Calls use abort_hash, abort_routine
+from Solana.Division use either, move
+use Solana.Isa as I
+from Solana.Isa use Reg
+from Solana.Platform use moves
+use SolanaMachine.Machine as M
+from SolanaMachine.Machine use
+    Core, MayAnswer, Operation, Outcome, Slot, asks, ends, goes, operation_of, outcome, perform, set_register, slot_at,
+    system_call_of, written
+from SolanaMachine.Runs use Asked, Exits, asked_by, exits_here, steps_on
+from native.Bool use ltb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌ as append
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {text : Text} (bound result : ℕ) (last : Core) where
+  -- The run ends after this many steps at most.
+  pub record Ends (pc : ℕ) (s : Core) (calls : List Asked) : Type 0 where
+    pub steps : ℕ
+    pub is_bounded : steps ≤ bound
+    pub exits : Exits text steps pc s calls result last
+
+mod _ {text : Text} {bound result : ℕ} {last : Core} where
+  pub same_place : {pc other : ℕ} {s : Core} {calls : List Asked}
+      → pc ≡ other
+      → Ends {text = text} bound result last pc s calls
+      → Ends {text = text} bound result last other s calls
+  same_place {s = s} {calls = calls} same = subst (λ at. Ends {text = text} bound result last at s calls) same
+
+  pub same_state : {pc : ℕ} {s t : Core} {calls : List Asked}
+      → s ≡ t
+      → Ends {text = text} bound result last pc s calls
+      → Ends {text = text} bound result last pc t calls
+  same_state {pc = pc} {calls = calls} same = subst (λ (s : Core). Ends {text = text} bound result last pc s calls) same
+
+mod _ {text : Text} {bound : ℕ} where
+  went_by : {pc next steps result : ℕ} {s t last : Core} {calls : List Asked}
+      → outcome text pc s ≡ goes next t
+      → steps ≤ bound
+      → Exits text steps pc s calls result last
+      → Ends {text = text} bound result last next t calls
+  went_by goes_there _ (exits_here is_end) = absurd (cc only (sym goes_there ∙ is_end))
+  went_by {pc = pc} {next = next} {result = result} {s = s} {t = t} {last = last} goes_there small
+        (steps_on {steps = left} {next = counter} {t = after} {later = later} step rest) =
+      let there : (counter ≡ next) × (after ≡ t) =
+        subst (λ how. M.Goes how s counter after) goes_there step in
+      let quiet : asked_by (outcome text pc s) s after ≡ [] =
+        ap (λ (it : Outcome). asked_by it s after) goes_there in
+      record {
+        steps = left;
+        is_bounded = omega only small;
+        exits =
+            subst (λ (all : List Asked). Exits text left next t (append all later) result last) (sym quiet)
+              (subst (λ (at : ℕ × Core). Exits text left at.0 at.1 later result last)
+                (λ i. (there.0 i, there.1 i)) rest);
+      }
+
+  -- The machine has exited, so nothing follows.
+  pub ended : {pc n result : ℕ} {s last : Core} {calls : List Asked}
+      → outcome text pc s ≡ ends n
+      → Ends {text = text} bound result last pc s calls
+      → (n ≡ result) × (s ≡ last) × ([] ≡ calls)
+  ended is_end run = by_exits is_end run.exits
+    where
+      by_exits : {pc n steps result : ℕ} {s last : Core} {calls : List Asked}
+          → outcome text pc s ≡ ends n
+          → Exits text steps pc s calls result last
+          → (n ≡ result) × (s ≡ last) × ([] ≡ calls)
+      by_exits is_end (exits_here same) = (cc only (sym is_end ∙ same), refl, refl)
+      by_exits {s = s} is_end (steps_on {next = counter} {t = after} step _) =
+          absurd (subst (λ how. M.Goes how s counter after) is_end step)
+
+  -- After a system call
+  pub record Asks (result : ℕ) (last : Core) (s : Core) (calls : List Asked) (hash next : ℕ) : Type 0 where
+    pub after : Core
+    pub answers : MayAnswer (system_call_of hash) s after
+    pub later : List Asked
+    pub same_calls : append (asked_by (asks hash next) s after) later ≡ calls
+    pub ends : Ends {text = text} bound result last next after later
+
+  asked_in : (hash next : ℕ) {pc steps result : ℕ} {s last : Core} {calls : List Asked}
+      → outcome text pc s ≡ asks hash next
+      → steps ≤ bound
+      → Exits text steps pc s calls result last
+      → Asks result last s calls hash next
+  asked_in _ _ asks_it _ (exits_here is_end) = absurd (cc only (sym asks_it ∙ is_end))
+  asked_in hash next {result = result} {s = s} {last = last} asks_it small
+        (steps_on {steps = left} {next = counter} {t = after} {later = later} step rest) =
+      let there : (counter ≡ next) × MayAnswer (system_call_of hash) s after =
+        subst (λ how. M.Goes how s counter after) asks_it step in
+      record {
+        after = after;
+        answers = there.1;
+        later = later;
+        same_calls = ap (λ (it : Outcome). append (asked_by it s after) later) (sym asks_it);
+        ends = record {
+          steps = left;
+          is_bounded = omega only small;
+          exits = subst (λ at. Exits text left at after later result last) there.0 rest;
+        };
+      }
+
+  mod _ {result pc : ℕ} {s last : Core} {calls : List Asked}
+      (run : Ends {text = text} bound result last pc s calls) where
+    pub went : {next : ℕ} {t : Core} → outcome text pc s ≡ goes next t → Ends {text = text} bound result last next t calls
+    went goes_there = went_by goes_there run.is_bounded run.exits
+
+    pub asked : (hash next : ℕ) → outcome text pc s ≡ asks hash next → Asks result last s calls hash next
+    asked hash next asks_it = asked_in hash next asks_it run.is_bounded run.exits
+
+    -- ---- Each instruction
+
+    does : (operation to from offset number : ℕ) (o : Operation) (it : Outcome)
+        → At text (I.slot operation to from offset number) pc
+        → Fields operation to from
+        → operation_of operation ≡ o
+        → perform o (record {
+              operation = operation;
+              to = to;
+              from = from;
+              offset = offset % 2 ^ 16;
+              number = number % 2 ^ 32;
+            }) (slot_at text (pc + 8)).number (pc + 8) s ≡ it
+        → outcome text pc s ≡ it
+    unfolding outcome
+    does operation to from offset number o it at small is_operation is_it =
+        ap (λ (own : Slot).
+              perform (operation_of own.operation) own (slot_at text (pc + 8)).number (pc + 8) s)
+            (slot_is operation to from offset number at small)
+        ∙ ap (λ o. perform o _ _ _ s) is_operation
+        ∙ is_it
+
+    pub moved : (to from : Reg)
+        → At text (move to from) pc
+        → (to < 16) × (from < 16)
+        → Ends {text = text} bound result last (past (move to from) pc) (set_register to (s.register from) s) calls
+    unfolding I.alu_reg operation_of
+    moved to from at small =
+        same_place (sym (ap (pc +◌) (size_of_slot _ _ _ _ _)))
+          (went (does 0xBF to from 0 0 (M.alu M.move true) _ at (omega, small.0, small.1) refl refl))
+
+    pub numbered : (to n : ℕ)
+        → At text (I.load_number to n) pc
+        → to < 16
+        → n < 2 ^ 64
+        → Ends {text = text} bound result last (past (I.load_number to n) pc) (set_register to n s) calls
+    unfolding I.load_number I.alu operation_of
+    numbered to n at small fits =
+        by_test (ltb n (2 ^ 31))
+          (λ short.
+            let code : At text (given true (I.slot 0xB7 to 0 0 n)) pc = rw short at at in
+            let (_, same) = was_given _ _ code in
+            let is_n = small_is n (grind_qf only short) in
+            rw short (
+              same_place (sym (ap (λ c. pc + size_of c) same ∙ ap (pc +◌) (size_of_slot _ _ _ _ _)))
+                (went (
+                  does 0xB7 to 0 0 n (M.alu M.move false) _ (given_code _ _ code) (omega, small, omega) refl
+                    (rw is_n refl)))))
+          λ long.
+            let code : At text (I.slot 0x18 to 0 0 n ++ I.slot 0 0 0 0 (n / 2 ^ 32)) pc = rw long at at in
+            let sized = size_of_slot 0x18 to 0 0 n in
+            let second = slot_is 0 0 0 0 (n / 2 ^ 32) (rest_of code) omega in
+            let more : (slot_at text (pc + 8)).number ≡ n / 2 ^ 32 % 2 ^ 32 =
+              ap (λ a. (slot_at text (pc + a)).number) (sym sized) ∙ ap (λ (it : Slot). it.number) second in
+            let whole : n % 2 ^ 32 + 2 ^ 32 * (n / 2 ^ 32 % 2 ^ 32) ≡ n = omega only fits in
+            rw long (
+              same_place (
+                sym (past-join _ _ pc ∙ omega only (sized, size_of_slot 0 0 0 0 (n / 2 ^ 32))))
+                (went (
+                  does 0x18 to 0 0 n M.load_long _ (first_of code) (omega, small, omega) refl
+                    (ap (λ m. goes (pc + 8 + 8) (set_register to (n % 2 ^ 32 + 2 ^ 32 * m) s)) more
+                      ∙ ap (λ m. goes (pc + 8 + 8) (set_register to m s)) whole))))
+
+    pub loaded : (to from n : ℕ)
+        → At text (I.load Bits64 to (I.over from n)) pc
+        → (to < 16) × (from < 16)
+        → Ends {text = text} bound result last (past (I.load Bits64 to (I.over from n)) pc)
+            (set_register to (load 8 (wrap (s.register from + n)) s.bytes) s) calls
+    unfolding I.load I.with_offset operation_of
+    loaded to from n at small =
+        let (test, same) = was_given _ _ at in
+        let is_n = ahead_is n (grind_qf only test) in
+        same_place (sym (ap (λ c. pc + size_of c) same ∙ ap (pc +◌) (size_of_slot _ _ _ _ _)))
+          (went (
+            does 0x79 to from n 0 (M.loads Bits64) _ (given_code _ _ at) (omega, small.0, small.1) refl
+              (rw is_n refl)))
+
+    pub calls_system : (hash : ℕ)
+        → At text (I.system_call hash) pc
+        → hash < 2 ^ 32
+        → Asks result last s calls hash (past (I.system_call hash) pc)
+    unfolding I.system_call operation_of
+    calls_system hash at small =
+        let is_hash : hash % 2 ^ 32 ≡ hash = omega only small in
+        asked hash _ (
+          does 0x85 0 0 0 hash M.calls_number _ at omega refl
+            (rw is_hash (ap (λ size. asks hash (pc + size)) (sym (size_of_slot 0x85 0 0 0 hash)))))
+
+    pub left : At text I.leave pc
+        → outcome text pc s ≡ M.returned s.calls s
+    unfolding I.leave operation_of
+    left at = does 0x95 0 0 0 0 M.leaves _ at omega refl refl
+
+    pub never_aborts : ¬ At text abort_routine pc
+    unfolding abort_routine system_call_of
+    never_aborts at = (calls_system abort_hash at omega).answers
+
+    -- The machine's own copy of bytes from one place to another
+    pub record Copied (next : ℕ) : Type 0 where
+      pub after : Core
+      pub registers : (r : ℕ) → 5 < r → after.register r ≡ s.register r
+      pub are_words : (r : ℕ) → after.register r < 2 ^ 64
+      pub calls_stay : after.calls ≡ s.calls
+      pub bytes : after.bytes
+          ≡ written (s.register 1) (s.register 3) (λ i. s.bytes (s.register 2 + i)) s.bytes
+      pub ends : Ends {text = text} bound result last next after calls
+
+    pub copies : At text (I.system_call moves) pc → Copied (past (I.system_call moves) pc)
+    unfolding system_call_of
+    copies at =
+        let it = calls_system moves at omega in
+        record {
+          after = it.after;
+          registers = it.answers.registers;
+          are_words = it.answers.are_words;
+          calls_stay = it.answers.calls;
+          bytes = it.answers.bytes;
+          ends =
+              subst
+                (λ calls. Ends {text = text} bound result last (past (I.system_call moves) pc) it.after calls)
+                it.same_calls it.ends;
+        }
+
+    -- ---- Choosing
+
+    branches : (test : M.Test) (a b taken not_taken : ℕ)
+        → outcome text pc s ≡ goes (cond (M.holds test a b) taken not_taken) s
+        → ((M.holds test a b ≡ true) × Ends {text = text} bound result last taken s calls)
+          ⊎ ((M.holds test a b ≡ false) × Ends {text = text} bound result last not_taken s calls)
+    branches test a b taken not_taken goes_there =
+        by_test (M.holds test a b)
+          (λ holds. inl (holds, went (goes_there ∙ ap (λ t. goes (cond t taken not_taken) s) holds)))
+          λ fails. inr (fails, went (goes_there ∙ ap (λ t. goes (cond t taken not_taken) s) fails))
+
+    -- A check for "differs"
+    pub checked : (a : Reg) (b : I.Operand) (distance : ℕ)
+        → At text (I.jump_if I.ne a b distance) pc
+        → (a < 16) × IsReg b
+        → ((s.register a ≡ operand_of b s)
+            × Ends {text = text} bound result last (past (I.jump_if I.ne a b distance) pc) s calls)
+          ⊎ Ends {text = text} bound result last (past (I.jump_if I.ne a b distance) pc + distance) s calls
+    unfolding I.jump_if operation_of
+    checked a (I.reg b) distance at small =
+        let (test, same) = was_given _ _ at in
+        let sized = ap size_of same ∙ size_of_slot 0x5D a b (distance / 8) 0 in
+        let low = ends_low at in
+        let near : distance < 2 ^ 18 = grind_qf only test in
+        let whole : distance % 8 ≡ 0 = grind_qf only test in
+        let ahead = ahead_is (distance / 8) (omega only near) in
+        elim (
+          branches M.not_equal (s.register a) (s.register b) _ _
+            (does 0x5D a b (distance / 8) 0 (M.jumps_if M.not_equal true) _ (given_code _ _ at)
+              (omega, small.0, small.1) refl refl)) [
+          | inl (_, run) ↦
+              inr (same_place (omega only (sized, near, whole, low, ahead)) run)
+          | inr (equal, run) ↦ inl (grind_qf only equal, same_place (omega only sized) run)
+        ]
+    checked a (I.num n) distance at small =
+        let (test, same) = was_given _ _ at in
+        let there = given_code _ _ at in
+        let (fits, plain) = was_given _ _ there in
+        let is_n = small_is n (grind_qf only fits) in
+        let sized = ap size_of (same ∙ plain) ∙ size_of_slot 0x55 a 0 (distance / 8) n in
+        let low = ends_low at in
+        let near : distance < 2 ^ 18 = grind_qf only test in
+        let whole : distance % 8 ≡ 0 = grind_qf only test in
+        let ahead = ahead_is (distance / 8) (omega only near) in
+        elim (
+          branches M.not_equal (s.register a) n _ _
+            (does 0x55 a 0 (distance / 8) n (M.jumps_if M.not_equal false) _ (given_code _ _ there)
+              (omega, small.0, omega) refl
+              (ap (λ m.
+                    let after = wrap (pc + 8 + 8 * sign_extend 16 (distance / 8 % 2 ^ 16)) in
+                    goes (cond (M.holds M.not_equal (s.register a) m) after (pc + 8)) s) is_n))) [
+          | inl (_, run) ↦
+              inr (same_place (omega only (sized, near, whole, low, ahead)) run)
+          | inr (equal, run) ↦ inl (grind_qf only equal, same_place (omega only sized) run)
+        ]
+
+    -- One of the two goes on, where its code is.
+    pub parted : (a : Reg) (b : I.Operand) (one two : Code)
+        → At text (either I.ne a b one two) pc
+        → (a < 16) × IsReg b
+        → ((s.register a ≡ operand_of b s)
+            × ((at : ℕ) × At text two at × Ends {text = text} bound result last at s calls))
+          ⊎ ((at : ℕ) × At text one at × Ends {text = text} bound result last at s calls)
+    parted a b one two at small =
+        let first = two ++ I.jump (size_of one) in
+        let after = rest_of at in
+        elim (checked a b (size_of first) (first_of at) small) [
+          | inl (equal, run) ↦ inl (equal, (_, first_of (first_of after), run))
+          | inr run ↦ inr (_, rest_of after, run)
+        ]

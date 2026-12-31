@@ -1,0 +1,686 @@
+-- Property 6 of docs/kernel.md §12: a liquidation doesn't push a portfolio further under
+-- water, and is always possible.
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from native.Nat use
+    add-mul, div-mul-le_self, le-div_iff_mul-le, le_refl, le_trans, lt-mul-div-succ,
+    lt_of_mul-lt-mul_right, mul-le-mul, mul-le-mul_left, mul-le-mul_right, mul_assoc,
+    mul_comm, mul_right_comm
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Spec use
+    creditSold, leastProceeds, salePrice, spareBonus, wholeTotal,
+    BPS, Entry, Listing, ONE, PRICE-ONE, Payment, Pool, Portfolio, Terms, World, accrue, burden, ceilDiv, cost,
+    covered, debtPrice, enough, enoughLeft, fresh, guard, insolvent, isEmpty, lastCredit, leave, lenientPrice,
+    limited, liquidatable, liquidate, maintenanceCredit, mark, mayLiquidate, owed-by, owedAt, pay, seizure, strict,
+    strictPrice, terms, termsFor, value
+from lendhouse.Arith use ceilDiv_bounds, ceilDiv_mono, div_mono
+from lendhouse.Inv use Inv, accrue_pres, sumOf_leave
+from lendhouse.Ops use Liquidated, after-liquidation, bought, cleared_le, modest_terms, owed_none, part_fits, seizure_le
+from lendhouse.Health use Valid, flag_goes_or_liquidates, fresh_lenient
+from lendhouse.Isolation use accrue_same, div_add, valid_same
+
+-- Rounded division of sums
+
+pub ceil_add_floor : (x y k : ℕ) → 0 < k → ceilDiv x k + y / k ≤ ceilDiv (x + y) k
+unfolding ceilDiv
+ceil_add_floor x y k pos =
+    le_trans (div_add (x + k - 1) y k pos) (div_mono k omega)
+
+ceil_add : (x y k : ℕ) → 0 < k → ceilDiv x k + ceilDiv y k ≤ ceilDiv (x + y) k + 1
+ceil_add x y k pos =
+    let a = ceilDiv_bounds x k pos in
+    let b = ceilDiv_bounds y k pos in
+    let c = ceilDiv_bounds (x + y) k pos in
+    let lt : (ceilDiv x k + ceilDiv y k) * k < (ceilDiv (x + y) k + 2) * k =
+      omega (a.1, b.1, c.0, add-mul (ceilDiv x k) (ceilDiv y k) k,
+        add-mul (ceilDiv (x + y) k) 2 k)
+    in
+    omega (lt_of_mul-lt-mul_right k lt)
+
+pub floor_le_ceil : (x y k : ℕ) → 0 < k → (x + y) / k ≤ x / k + ceilDiv y k
+floor_le_ceil x y k pos =
+    let low = div-mul-le_self (x + y) k in
+    let high = lt-mul-div-succ x {b = k} pos in
+    let c = (ceilDiv_bounds y k pos).0 in
+    let lt : (x + y) / k * k < (x / k + 1 + ceilDiv y k) * k =
+      omega (low, high, c, add-mul (x / k + 1) (ceilDiv y k) k, mul_comm k (x / k + 1))
+    in
+    omega (lt_of_mul-lt-mul_right k lt)
+
+pub ceil_le : (x k n : ℕ) → 0 < k → x ≤ n * k → ceilDiv x k ≤ n
+ceil_le x k n pos h =
+    let c = (ceilDiv_bounds x k pos).1 in
+    let lt : ceilDiv x k * k < (n + 1) * k = omega (c, h, add-mul n 1 k) in
+    omega (lt_of_mul-lt-mul_right k lt)
+
+-- The debt's side
+
+-- What a debt of `n` atoms weighs.
+abbrev pub weighed : ℕ → ℕ → ℕ → ℕ
+weighed price weight n = ceilDiv (ceilDiv (n * price) PRICE-ONE * weight) BPS
+
+-- Paying more than `p` of a debt lifts at least the value of that, but for one atom's.
+weighed_drop : (price weight before after p : ℕ)
+    → BPS ≤ weight
+    → after + p ≤ before
+    → weighed price weight after + suc p * price / PRICE-ONE
+      ≤ weighed price weight before + ceilDiv price PRICE-ONE
+weighed_drop price weight before after p heavy h =
+    let y : ℕ = p * price / PRICE-ONE in
+    let x : ℕ = ceilDiv (after * price) PRICE-ONE in
+    let inner : x + y ≤ ceilDiv (before * price) PRICE-ONE =
+      le_trans (ceil_add_floor (after * price) (p * price) PRICE-ONE omega)
+        (ceilDiv_mono PRICE-ONE
+          (omega (add-mul after p price, mul-le-mul_right price h)))
+    in
+    let whole : y ≤ y * weight / BPS =
+      (le-div_iff_mul-le {k = BPS} omega).1 (mul-le-mul_left y heavy)
+    in
+    let outer : weighed price weight after + y ≤ weighed price weight before =
+      le_trans (omega whole)
+        (le_trans (ceil_add_floor (x * weight) (y * weight) BPS omega)
+          (ceilDiv_mono BPS (omega (add-mul x y weight, mul-le-mul_right weight inner))))
+    in
+    omega (outer, ap (λ n. n / PRICE-ONE) (add-mul p 1 price),
+      floor_le_ceil (p * price) price PRICE-ONE omega)
+
+-- The collateral's side
+
+-- Taking `got` lowers the credit by no more than the value `v` that was paid, when `got` is worth at
+-- most `v` and the bonus.
+credit_drop : (price m n left got v : ℕ)
+    → m * (BPS + n) ≤ BPS * BPS
+    → got * price ≤ v * (BPS + n) / BPS * PRICE-ONE
+    → value price (left + got) * m / BPS ≤ value price left * m / BPS + v
+credit_drop price m n left got v room h =
+    let u : ℕ = v * (BPS + n) / BPS in
+    let one : value price (left + got) ≤ value price left + u =
+      omega (ap (λ x. x / PRICE-ONE) (add-mul left got price),
+        floor_le_ceil (left * price) (got * price) PRICE-ONE omega,
+        ceil_le (got * price) PRICE-ONE u omega h)
+    in
+    let a : u * BPS * m ≤ v * (BPS + n) * m =
+      mul-le-mul_right m (div-mul-le_self (v * (BPS + n)) BPS)
+    in
+    let b : v * (m * (BPS + n)) ≤ v * (BPS * BPS) = mul-le-mul_left v room in
+    let two : u * m ≤ v * BPS =
+      omega (a, b, mul_right_comm u BPS m, mul_right_comm v (BPS + n) m, mul_assoc v m (BPS + n))
+    in
+    le_trans (div_mono BPS (mul-le-mul_right m one))
+      (omega (ap (λ x. x / BPS) (add-mul (value price left) u m),
+        floor_le_ceil (value price left * m) (u * m) BPS omega, ceil_le (u * m) BPS v omega two))
+
+-- Both together, for a portfolio
+
+-- Collateral counts for no more than what it is sold for.
+pub strict_le_sale : (l : Listing) (now : ℕ) → strictPrice l now ≤ salePrice l now
+unfolding strict salePrice
+strict_le_sale l now = go (fresh l.quote l.maxAge now)
+  where
+    go : (c : Bool) → cond c (min l.quote.low l.maxPrice) 0 ≤ cond c l.quote.low 0
+    go true = omega
+    go false = le_refl 0
+
+-- `seizure` is worth at most what was paid, with the bonus, while something else is owed.
+pub seizure_worth : (paid priceD bonus priceC amount : ℕ)
+    → seizure false paid priceD bonus priceC amount * priceC
+      ≤ paid * priceD / PRICE-ONE * (BPS + bonus) / BPS * PRICE-ONE
+unfolding seizure
+seizure_worth paid priceD bonus priceC amount =
+    let x : ℕ = paid * priceD / PRICE-ONE * (BPS + bonus) / BPS * PRICE-ONE in
+    let part : min amount (x / priceC + (0 - x / priceC)) ≤ x / priceC = omega in
+    le_trans (mul-le-mul_right priceC part) (div-mul-le_self x priceC)
+
+-- For the last debt it is the same, or it is the one atom that a payment buys at least.
+pub last_seizure : (last : Bool) (paid priceD bonus priceC amount : ℕ)
+    → (seizure last paid priceD bonus priceC amount ≡ seizure false paid priceD bonus priceC amount)
+      ⊎ ((last ≡ true) × (seizure last paid priceD bonus priceC amount ≤ 1))
+unfolding seizure
+last_seizure false paid priceD bonus priceC amount = inl refl
+last_seizure true paid priceD bonus priceC amount = go (paid * priceD / PRICE-ONE * (BPS + bonus) / BPS * PRICE-ONE / priceC)
+  where
+    go : (n : ℕ)
+        → (min amount (n + (1 - n)) ≡ min amount (n + (0 - n)))
+          ⊎ ((true ≡ true) × (min amount (n + (1 - n)) ≤ 1))
+    go zero = inr (refl, omega)
+    go (suc n) = inl omega
+
+pub pay_cost : (index s limit : ℕ)
+    → (pay index s limit).cost ≡ owedAt index (pay index s limit).cleared
+unfolding pay
+pay_cost index s limit = refl
+
+pub owed_split : (index s n : ℕ)
+    → n ≤ s
+    → owedAt index (s - n) + owedAt index n ≤ owedAt index s + 1
+unfolding owedAt
+owed_split index s n h =
+    let back : s - n + n ≡ s = omega in
+    omega (ceil_add ((s - n) * index) (n * index) ONE omega,
+      ap (λ x. ceilDiv x ONE) (sym (add-mul (s - n) n index) ∙ ap (λ m. m * index) back))
+
+pub owed_pos : (index n : ℕ) → ONE ≤ index → 0 < n → 0 < owedAt index n
+unfolding owedAt
+owed_pos index n from pos =
+    omega ((ceilDiv_bounds (n * index) ONE omega).0, mul-le-mul {n₁ = 1} {m₁ = ONE} pos from)
+
+-- A liquidation moves a portfolio towards health, or away from it by no more than the price of one
+-- atom of the debt. Or it clears the last debt of a flagged portfolio for one atom of the collateral, and then nobody is owed anything.
+-- `w` is accrued, and `p` is not yet settled.
+pub liquidation_helps : {w : World}
+    → Valid w
+    → Inv w
+    → (p : Portfolio) (dslot : ℕ) (d : Entry) (cslot : ℕ) (c : Entry) (t : Terms)
+    → get_elem? p.debts dslot ≡ some d
+    → get_elem? p.held cslot ≡ some c
+    → fresh (w.listings c.asset).quote (w.listings c.asset).maxAge w.now ≡ true
+    → t.bonus ≤ (w.listings c.asset).bonus
+    → 0 < (pay (w.pools d.asset).index d.amount t.most).cleared
+    → (burden w (after-liquidation w p dslot d cslot c t) + maintenanceCredit w p
+        ≤ burden w p
+          + maintenanceCredit w (after-liquidation w p dslot d cslot c t)
+          + ceilDiv (debtPrice (w.pools d.asset) w.now) PRICE-ONE)
+      ⊎ ((p.flag ≡ true)
+        × (isEmpty (after-liquidation w p dslot d cslot c t).debts ≡ true)
+        × (bought w p dslot d c t ≤ 1))
+unfolding burden maintenanceCredit
+liquidation_helps {w} V I p dslot d cslot c t at at' is-fresh modest pays =
+    elim (last_seizure (p.flag && isEmpty (leave p.debts dslot d (d.amount - r.cleared))) r.cost q t.bonus (salePrice l w.now) c.amount) [
+      | inr (last, little) ↦ let two = both-of last in inr (two.0, two.1, little)
+      | inl same ↦
+        inl (omega (sumOf_leave f p.debts dslot d (d.amount - r.cleared) at,
+          sumOf_leave g p.held cslot c (c.amount - got) at', debt-side, collateral-side same))
+    ]
+  where
+    b : Pool
+    b = w.pools d.asset
+
+    l : Listing
+    l = w.listings c.asset
+
+    q : ℕ
+    q = debtPrice b w.now
+
+    r : Payment
+    r = pay b.index d.amount t.most
+
+    got : ℕ
+    got = bought w p dslot d c t
+
+    v : ℕ
+    v = r.cost * q / PRICE-ONE
+
+    f : Entry → ℕ
+    f e = ceilDiv (cost w e * (w.pools e.asset).weight) BPS
+
+    g : Entry → ℕ
+    g e =
+        value (lenientPrice (w.listings e.asset) w.now) e.amount
+          * (w.listings e.asset).maintenance
+          / BPS
+
+    d' : Entry
+    d' = record d { amount = d.amount - r.cleared }
+
+    owed-less : {n : ℕ}
+        → r.cost ≡ suc n
+        → owedAt b.index (d.amount - r.cleared) + n ≤ owedAt b.index d.amount
+    owed-less {n} e =
+        omega (e, pay_cost b.index d.amount t.most, owed_split b.index d.amount r.cleared
+          (cleared_le b.index d.amount t.most (I.from-one d.asset)))
+
+    some-cost : 0 < r.cost
+    some-cost =
+        omega (pay_cost b.index d.amount t.most, owed_pos b.index r.cleared (I.from-one d.asset) pays)
+
+    debt-side : f d' + v ≤ f d + ceilDiv q PRICE-ONE
+    debt-side = go r.cost refl
+      where
+        go : (n : ℕ) → r.cost ≡ n → f d' + n * q / PRICE-ONE ≤ f d + ceilDiv q PRICE-ONE
+        go zero e = absurd (omega (e, some-cost))
+        go (suc n) e =
+            weighed_drop q b.weight (owedAt b.index d.amount) (owedAt b.index (d.amount - r.cleared)) n
+              (V.pool d.asset).weight.0 (owed-less e)
+
+    room : l.maintenance * (BPS + t.bonus) ≤ BPS * BPS
+    room =
+        le_trans (mul-le-mul_left l.maintenance (omega modest)) (V.listing c.asset).room
+
+    both-of : {a b : Bool} → a && b ≡ true → (a ≡ true) × (b ≡ true)
+    both-of h = (grind h, grind h)
+
+    collateral-side : got ≡ seizure false r.cost q t.bonus (salePrice l w.now) c.amount
+        → g c ≤ g (record c { amount = c.amount - got }) + v
+    collateral-side same =
+        let le : got ≤ c.amount = seizure_le _ _ _ _ _ _ in
+        let all : c.amount - got + got ≡ c.amount = omega in
+        rw (fresh_lenient (V.listing c.asset) w.now is-fresh)
+          (subst
+            (λ n. value (strictPrice l w.now) n * l.maintenance / BPS
+              ≤ value (strictPrice l w.now) (c.amount - got) * l.maintenance / BPS + v)
+            all
+            (credit_drop (strictPrice l w.now) l.maintenance t.bonus (c.amount - got) got v
+              room
+              (le_trans (mul-le-mul_left got (strict_le_sale l w.now)) (rw same (seizure_worth r.cost q t.bonus (salePrice l w.now) c.amount)))))
+
+-- The terms that a payment of up to `limit` would have if there were no limit to what counts
+abbrev pub unlimited : World → Portfolio → Entry → Entry → ℕ → Terms
+unlimited w p d c limit = record (terms w p d c limit) { most = limit }
+
+-- That a payment on these terms makes sense: it clears some debt and buys some collateral, and what it leaves
+-- isn't a speck, unless it took all of `c`.
+pub record Payable (w : World) (p : Portfolio) (dslot : ℕ) (d c : Entry) (t : Terms) : Type 0 where
+  pub allowed : mayLiquidate w p ≡ true
+  pub fresh-debt : fresh (w.pools d.asset).quote (w.pools d.asset).maxAge w.now ≡ true
+  pub fresh-held : fresh (w.listings c.asset).quote (w.listings c.asset).maxAge w.now ≡ true
+  pub pays : 0 < (pay (w.pools d.asset).index d.amount t.most).cleared
+  pub buys : 0 < bought w p dslot d c t
+  pub leaves :
+      eqb (bought w p dslot d c t) c.amount
+        || enoughLeft (w.pools d.asset) (d.amount - (pay (w.pools d.asset).index d.amount t.most).cleared)
+      ≡ true
+
+guard_true : {A : Type 0} {c : Bool} {a : A} → c ≡ true → (a' : A) × (guard c (some a) ≡ some a')
+guard_true {A} {c} {a} h = (a, rw h refl)
+
+-- Such a payment is always accepted, if it gets as much for its cost as the liquidator asks for.
+pub can_liquidate : (w : World) (i dslot cslot limit least : ℕ) (p : Portfolio) (d c : Entry)
+    → get_elem? w.portfolios i ≡ some p
+    → get_elem? p.debts dslot ≡ some d
+    → get_elem? p.held cslot ≡ some c
+    → let a : World = accrue (owed-by p) w in
+      let t : Terms = terms a p d c limit in
+      Payable a p dslot d c t
+    → least * (pay (a.pools d.asset).index d.amount t.most).cost ≤ bought a p dslot d c t * limit
+    → (w' : World) × (liquidate w i dslot cslot limit least ≡ some w')
+unfolding liquidate
+can_liquidate w i dslot cslot limit least p d c atp atd atc y enough =
+    rw (atp, atd, atc)
+      (guard_true (all y.allowed y.fresh-debt y.fresh-held (yes y.pays) (yes y.buys) (at-least enough) y.leaves))
+  where
+    all : {c1 c2 c3 c4 c5 c6 c7 : Bool}
+        → c1 ≡ true
+        → c2 ≡ true
+        → c3 ≡ true
+        → c4 ≡ true
+        → c5 ≡ true
+        → c6 ≡ true
+        → c7 ≡ true
+        → c1 && c2 && c3 && c4 && c5 && c6 && c7 ≡ true
+    all a b c d e f g = rw (a, b, c, d, e, f, g) refl
+
+    yes : {n : ℕ} → 0 < n → ltb 0 n ≡ true
+    yes h = grind_qf
+
+    at-least : {m n : ℕ} → m ≤ n → leb m n ≡ true
+    at-least h = grind_qf
+
+-- Whoever asks for nothing gets as much.
+pub none-asked : {a b : ℕ} → 0 * a ≤ b
+none-asked {a} {b} = let none : 0 * a ≡ 0 = omega in omega none
+
+-- What clears the debt, or takes all of `c`, leaves no speck.
+pub finishing : {got amount cleared shares : ℕ} {b : Pool}
+    → (cleared ≡ shares) ⊎ (got ≡ amount)
+    → eqb got amount || enoughLeft b (shares - cleared) ≡ true
+finishing {got} {amount} {cleared} {shares} {b} (inl e) =
+    let z : shares - cleared ≡ 0 = omega e in rw z (any (eqb got amount))
+  where
+    any : (c : Bool) → c || true ≡ true
+    any true = refl
+    any false = refl
+finishing (inr e) = grind_qf
+
+ceil_sub : (a b k : ℕ) → 0 < k → ceilDiv (a + b) k ≤ ceilDiv a k + ceilDiv b k
+ceil_sub a b k pos =
+    let x : ℕ = ceilDiv a k in
+    let y : ℕ = ceilDiv b k in
+    ceil_le (a + b) k (x + y) pos
+      (omega ((ceilDiv_bounds a k pos).0, (ceilDiv_bounds b k pos).0, add-mul x y k))
+
+owed_whole : (index s n : ℕ) → n ≤ s → owedAt index s ≤ owedAt index (s - n) + owedAt index n
+unfolding owedAt
+owed_whole index s n h =
+    let back : s - n + n ≡ s = omega in
+    omega (ceil_sub ((s - n) * index) (n * index) ONE omega,
+      ap (λ x. ceilDiv x ONE) (sym (add-mul (s - n) n index) ∙ ap (λ m. m * index) back))
+
+-- Something that is bought without the exception for the last debt is the same with it.
+seizure_same : (last : Bool) (paid priceD bonus priceC amount : ℕ)
+    → 0 < seizure false paid priceD bonus priceC amount
+    → seizure last paid priceD bonus priceC amount ≡ seizure false paid priceD bonus priceC amount
+unfolding seizure
+seizure_same false paid priceD bonus priceC amount h = refl
+seizure_same true paid priceD bonus priceC amount h =
+    go (paid * priceD / PRICE-ONE * (BPS + bonus) / BPS * PRICE-ONE / priceC) h
+  where
+    go : (n : ℕ) → 0 < min amount (n + (0 - n)) → min amount (n + (1 - n)) ≡ min amount (n + (0 - n))
+    go n h = omega h
+
+seizure_free : (priceD bonus priceC amount : ℕ) → seizure false 0 priceD bonus priceC amount ≡ 0
+unfolding seizure
+seizure_free priceD bonus priceC amount = grind
+
+pay_part : (index s limit : ℕ)
+    → limit < owedAt index s
+    → pay index s limit ≡ record { cleared = limit * ONE / index; cost = owedAt index (limit * ONE / index) }
+unfolding pay
+pay_part index s limit h = let part : leb (owedAt index s) limit ≡ false = grind_qf h in rw part refl
+
+-- Who offers less pays no more.
+pub pay_less : (index s most limit : ℕ)
+    → ONE ≤ index
+    → most ≤ limit
+    → (pay index s most).cost ≤ (pay index s limit).cost
+unfolding pay owedAt
+pay_less index s most limit big le = go (leb (owedAt index s) limit) (leb (owedAt index s) most) refl refl
+  where
+    go : (a b : Bool)
+        → leb (owedAt index s) limit ≡ a
+        → leb (owedAt index s) most ≡ b
+        → (pay index s most).cost ≤ (pay index s limit).cost
+    go true b h h' =
+        rw h (ceilDiv_mono ONE (mul-le-mul_right index (cleared_le index s most big)))
+    go false true h h' = absurd (grind_qf (h, h', le))
+    go false false h h' =
+        rw (h, h') (ceilDiv_mono ONE (mul-le-mul_right index (div_mono index (mul-le-mul_right ONE le))))
+
+-- If a payment that would be accepted without a limit has one, it is accepted, and leaves some of `c`.
+pub offer_limited : {w : World} {p : Portfolio} {dslot : ℕ} {d c : Entry} {limit : ℕ}
+    → Valid w
+    → Inv w
+    → Payable w p dslot d c (unlimited w p d c limit)
+    → (terms w p d c limit ≡ unlimited w p d c limit)
+      ⊎ (Payable w p dslot d c (terms w p d c limit) × (bought w p dslot d c (terms w p d c limit) < c.amount))
+unfolding termsFor limited
+offer_limited {w} {p} {dslot} {d} {c} {limit} V I y =
+    go (liquidatable w p && not (insolvent w p) && small) refl
+  where
+    Good : Terms → Type 0
+    Good t = Payable w p dslot d c t × (bought w p dslot d c t < c.amount)
+
+    b : Pool
+    b = w.pools d.asset
+
+    l : Listing
+    l = w.listings c.asset
+
+    due : ℕ
+    due = burden w p - lastCredit w p
+
+    sold : ℕ
+    sold = creditSold l.initial l.bonus (strictPrice l w.now) (salePrice l w.now)
+
+    most : ℕ
+    most = enough due b.weight sold (debtPrice b w.now)
+
+    small : Bool
+    small =
+        limited due b.weight sold l.bonus (debtPrice b w.now) (salePrice l w.now) b.index d.amount b.minDebt
+          c.amount
+
+    spare : ℕ
+    spare = spareBonus l.bonus l.leastBonus (leastProceeds w p) (wholeTotal w p)
+
+    bonus : ℕ
+    bonus = cond (liquidatable w p) (cond (insolvent w p) spare l.bonus) 0
+
+    with-most : ℕ → Terms
+    with-most n = record { most = n; bonus = bonus }
+
+    split-le : (m n : ℕ) → (m ≤ n) ⊎ (n < m)
+    split-le m n = by-test (leb m n) refl
+      where
+        by-test : (k : Bool) → leb m n ≡ k → (m ≤ n) ⊎ (n < m)
+        by-test true h = inl (grind_qf h)
+        by-test false h = inr (grind_qf h)
+
+    n : ℕ
+    n = most * ONE / b.index
+
+    got : ℕ
+    got = seizure false (owedAt b.index n) (debtPrice b w.now) l.bonus (salePrice l w.now) c.amount
+
+    or-right : (k : Bool) {m : Bool} → m ≡ true → k || m ≡ true
+    or-right true h = refl
+    or-right false h = h
+
+    -- What the test for the limit says
+    capped :
+        liquidatable w p ≡ true
+        → insolvent w p ≡ false
+        → most + b.minDebt ≤ owedAt b.index d.amount
+        → 0 < got
+        → got < c.amount
+        → Good (with-most most)
+    capped is-due solvent room buys some-left = (record {
+      allowed = y.allowed;
+      fresh-debt = y.fresh-debt;
+      fresh-held = y.fresh-held;
+      pays = rw pay-is clears;
+      buys = rw got-is buys;
+      leaves = rw pay-is (or-right _ left);
+    }, rw got-is some-left)
+      where
+        index : ONE ≤ b.index
+        index = I.from-one d.asset
+
+        pay-is : pay b.index d.amount most ≡ record { cleared = n; cost = owedAt b.index n }
+        pay-is = pay_part b.index d.amount most (omega (room, (V.pool d.asset).least.0))
+
+        full : bonus ≡ l.bonus
+        full = rw (is-due, solvent) refl
+
+        clears : 0 < n
+        clears = some-of n refl
+          where
+            some-of : (m : ℕ) → n ≡ m → 0 < m
+            some-of zero h =
+                let free : owedAt b.index n ≡ 0 = owed_none b.index n h in
+                let none : got ≡ 0 = rw free (seizure_free _ _ _ _) in
+                absurd (omega (buys, none))
+            some-of (suc m) h = omega
+
+        got-is : bought w p dslot d c (with-most most) ≡ got
+        got-is =
+            let last : Payment → Bool = λ r. p.flag && isEmpty (leave p.debts dslot d (d.amount - r.cleared)) in
+            ap (λ (r : Payment).
+                seizure (last r) r.cost (debtPrice b w.now) bonus (salePrice l w.now) c.amount) pay-is
+            ∙ ap (λ k. seizure (last (record { cleared = n; cost = owedAt b.index n })) (owedAt b.index n) (debtPrice b w.now) k (salePrice l w.now) c.amount)
+              full
+            ∙ seizure_same _ _ _ _ _ _ buys
+
+        part-of : n ≤ d.amount
+        part-of = subst (λ (r : Payment). r.cleared ≤ d.amount) pay-is (cleared_le b.index d.amount most index)
+
+        left : enoughLeft b (d.amount - n) ≡ true
+        left =
+            let sum = owed_whole b.index d.amount n part-of in
+            let paid = (part_fits b.index most index).0 in
+            let more : b.minDebt ≤ owedAt b.index (d.amount - n) = omega (sum, paid, room) in
+            let enough-is : leb b.minDebt (owedAt b.index (d.amount - n)) ≡ true = grind_qf more in
+            or-right _ enough-is
+
+    go : (k : Bool)
+        → liquidatable w p && not (insolvent w p) && small ≡ k
+        → let t : Terms = record { most = cond k (min limit most) limit; bonus = bonus } in
+          (t ≡ unlimited w p d c limit) ⊎ Good t
+    go false is = inl refl
+    go true is = pick (split-le most limit)
+      where
+        capped-here : Good (with-most most)
+        capped-here =
+            let is-due : liquidatable w p ≡ true = grind_qf is in
+            let solvent : insolvent w p ≡ false = grind_qf is in
+            let room : most + b.minDebt ≤ owedAt b.index d.amount = grind_qf is in
+            let buys : 0 < got = grind_qf is in
+            let some-left : got < c.amount = grind_qf is in
+            capped is-due solvent room buys some-left
+
+        pick : (most ≤ limit) ⊎ (limit < most)
+            → (with-most (min limit most) ≡ with-most limit) ⊎ Good (with-most (min limit most))
+        pick (inr h) = inl (ap with-most (omega h))
+        pick (inl h) = inr (subst (λ n. Good (with-most n)) (omega h) capped-here)
+
+-- Whatever would be accepted if a payment had no limit is accepted with the limit, too: that takes no more than
+-- it needs, but never so little that it is refused.
+pub offer_stands : {w : World} {p : Portfolio} {dslot : ℕ} {d c : Entry} {limit : ℕ}
+    → Valid w
+    → Inv w
+    → Payable w p dslot d c (unlimited w p d c limit)
+    → Payable w p dslot d c (terms w p d c limit)
+offer_stands {w} {p} {dslot} {d} {c} V I y = elim (offer_limited V I y) [
+  | inl same ↦ subst (Payable w p dslot d c) (sym same) y
+  | inr (ok, _) ↦ ok
+]
+
+-- So the flag of a portfolio goes as soon as anybody asks, once the portfolio is covered. If it isn't, a
+-- liquidation is accepted that pays all of a debt `d` for the collateral `c`, with whatever is there. That
+-- takes a fresh price for both, and a debt that is worth an atom of the collateral. The flag may still be
+-- there after it, for the other debts. If one of those has no fresh price, it can't be liquidated, and the
+-- portfolio isn't covered either, so the flag stays until somebody repays that debt, its price is back, or liquidations for the
+-- other debts take all collateral, which writes the rest off.
+pub flag_ends : (w : World) (i : ℕ) (p : Portfolio)
+    → Valid w
+    → Inv w
+    → get_elem? w.portfolios i ≡ some p
+    → p.flag ≡ true
+    → let a : World = accrue (owed-by p) w in
+      (covered a p ≡ true → (w' : World) × (mark w i false ≡ some w'))
+      × (covered a p ≡ false
+        → (dslot cslot limit : ℕ) (d c : Entry)
+        → get_elem? p.debts dslot ≡ some d
+        → get_elem? p.held cslot ≡ some c
+        → 0 < d.amount
+        → owedAt (a.pools d.asset).index d.amount ≤ limit
+        → fresh (a.pools d.asset).quote (a.pools d.asset).maxAge w.now ≡ true
+        → fresh (a.listings c.asset).quote (a.listings c.asset).maxAge w.now ≡ true
+        → 0 < bought a p dslot d c (unlimited a p d c limit)
+        → (w' : World) × (liquidate w i dslot cslot limit 0 ≡ some w'))
+unfolding mark pay
+flag_ends w i p V I at flagged =
+    (λ ok. rw at (guard_true (both flagged ok)),
+    λ no dslot cslot limit d c atd atc owes enough fd fc buys.
+      let all : (pay ((accrue (owed-by p) w).pools d.asset).index d.amount limit).cleared ≡ d.amount =
+        let e : leb (owedAt ((accrue (owed-by p) w).pools d.asset).index d.amount) limit ≡ true = grind_qf enough in
+        rw e refl in
+      can_liquidate w i dslot cslot limit 0 p d c at atd atc
+        (offer_stands (valid_same V (accrue_same (owed-by p) w)) (accrue_pres (owed-by p) w I) (record {
+          allowed = elim (flag_goes_or_liquidates (accrue (owed-by p) w) p flagged) [
+            | inl ok ↦ absurd (grind_qf (sym ok ∙ no))
+            | inr m ↦ m
+          ];
+          fresh-debt = fd;
+          fresh-held = fc;
+          pays = rw all owes;
+          buys = buys;
+          leaves = finishing {b = (accrue (owed-by p) w).pools d.asset} (inl all);
+        }))
+        none-asked)
+  where
+    both : {c d : Bool} → c ≡ true → d ≡ true → c && d ≡ true
+    both a b = rw (a, b) refl
+
+-- `liquidation_helps`, about the operation itself.
+pub liquidate_helps : {w w' : World} {i dslot cslot limit least : ℕ}
+    → Valid w
+    → Inv w
+    → (L : Liquidated w w' i dslot cslot limit least)
+    → let a : World = accrue (owed-by L.p) w in
+      let p' : Portfolio = after-liquidation a L.p dslot L.d cslot L.c L.t in
+      (burden a p' + maintenanceCredit a L.p
+        ≤ burden a L.p + maintenanceCredit a p' + ceilDiv (debtPrice (a.pools L.d.asset) w.now) PRICE-ONE)
+        ⊎ ((L.p.flag ≡ true) × (isEmpty p'.debts ≡ true) × (bought a L.p dslot L.d L.c L.t ≤ 1))
+liquidate_helps {w} {w'} {i} {dslot} {cslot} {limit} V I L =
+    liquidation_helps (valid_same V (accrue_same (owed-by L.p) w)) (accrue_pres (owed-by L.p) w I) L.p dslot
+      L.d cslot L.c L.t L.at-d L.at-c L.fresh-held (modest_terms L) L.pays
+
+-- What a payment without a limit would do, a limit doesn't prevent.
+pub offer_accepted : (w : World) (i dslot cslot limit : ℕ) (p : Portfolio) (d c : Entry)
+    → Valid w
+    → Inv w
+    → get_elem? w.portfolios i ≡ some p
+    → get_elem? p.debts dslot ≡ some d
+    → get_elem? p.held cslot ≡ some c
+    → let a : World = accrue (owed-by p) w in Payable a p dslot d c (unlimited a p d c limit)
+    → (w' : World) × (liquidate w i dslot cslot limit 0 ≡ some w')
+offer_accepted w i dslot cslot limit p d c V I atp atd atc y =
+    can_liquidate w i dslot cslot limit 0 p d c atp atd atc
+      (offer_stands (valid_same V (accrue_same (owed-by p) w)) (accrue_pres (owed-by p) w I) y) none-asked
+
+-- A portfolio that isn't past its limit loses no bonus: what is taken is
+-- worth no more than what is paid, or it is the one atom for the last debt.
+pub no_bonus : {w w' : World} {i dslot cslot limit least : ℕ}
+    → (L : Liquidated w w' i dslot cslot limit least)
+    → let a : World = accrue (owed-by L.p) w in
+      liquidatable a L.p ≡ false
+    → let r : Payment = pay (a.pools L.d.asset).index L.d.amount L.t.most in
+      (bought a L.p dslot L.d L.c L.t * salePrice (a.listings L.c.asset) w.now
+        ≤ r.cost * debtPrice (a.pools L.d.asset) w.now)
+        ⊎ ((L.p.flag ≡ true) × (bought a L.p dslot L.d L.c L.t ≤ 1))
+unfolding termsFor
+no_bonus {w} {dslot = dslot} {limit = limit} L not-due =
+    elim (last_seizure last r.cost q L.t.bonus price L.c.amount) [
+      | inl same ↦ inl (rw same
+          (le_trans (seizure_worth r.cost q L.t.bonus price L.c.amount)
+            (subst (λ n. r.cost * q / PRICE-ONE * (BPS + n) / BPS * PRICE-ONE ≤ r.cost * q) (sym none)
+              (omega (div-mul-le_self (r.cost * q) PRICE-ONE)))))
+      | inr (was-last, one) ↦ inr (grind_qf was-last, one)
+    ]
+  where
+    a : World
+    a = accrue (owed-by L.p) w
+
+    r : Payment
+    r = pay (a.pools L.d.asset).index L.d.amount L.t.most
+
+    q : ℕ
+    q = debtPrice (a.pools L.d.asset) w.now
+
+    price : ℕ
+    price = salePrice (a.listings L.c.asset) w.now
+
+    last : Bool
+    last = L.p.flag && isEmpty (leave L.p.debts dslot L.d (L.d.amount - r.cleared))
+
+    none : L.t.bonus ≡ 0
+    none = ap (λ (t : Terms). t.bonus) L.t-is ∙ rw not-due refl
+
+-- `enough` is enough, counted in fractions: what it pays, times how much each unit of value helps, is at least what
+-- is missing. And it isn't more than needed by more than a quote unit and an atom of the debt.
+pub enough_exact : (missing weight sold priceD : ℕ)
+    → sold < weight * BPS
+    → 0 < priceD
+    → let gain = weight * BPS - sold in
+      let paid = enough missing weight sold priceD * priceD in
+      (missing * (BPS * BPS) * PRICE-ONE ≤ paid * gain)
+        × (paid * gain < missing * (BPS * BPS) * PRICE-ONE + (PRICE-ONE + priceD) * gain)
+unfolding enough
+enough_exact missing weight sold priceD helps pos =
+    let gain : ℕ = weight * BPS - sold in
+    let some-gain : 0 < gain = omega helps in
+    let lack : ℕ = missing * (BPS * BPS) in
+    let worth : ℕ = ceilDiv lack gain in
+    let paid : ℕ = ceilDiv (worth * PRICE-ONE) priceD * priceD in
+    let a = ceilDiv_bounds lack gain some-gain in
+    let b = ceilDiv_bounds (worth * PRICE-ONE) priceD pos in
+    let swap : worth * PRICE-ONE * gain ≡ worth * gain * PRICE-ONE = mul_right_comm worth PRICE-ONE gain in
+    (le_trans (mul-le-mul_right PRICE-ONE a.0) (subst (λ n. n ≤ paid * gain) swap (mul-le-mul_right gain b.0)),
+      omega (mul-le-mul_right gain b.1, add-mul (suc paid) 0 gain, add-mul paid 1 gain, swap, a.1,
+        add-mul (worth * PRICE-ONE) priceD gain, add-mul PRICE-ONE priceD gain, some-gain, mul_comm PRICE-ONE gain))
+
+-- A sale takes away at most what the collateral's price and bonus say, and less if that price is above its limit. So
+-- with valid settings every payment helps, and `enough` is a limit.
+pub sold_le : (initial bonus price sale : ℕ)
+    → 0 < sale
+    → price ≤ sale
+    → creditSold initial bonus price sale ≤ initial * (BPS + bonus)
+unfolding creditSold
+sold_le initial bonus price sale pos le =
+    ceil_le (initial * (BPS + bonus) * price) sale (initial * (BPS + bonus)) pos
+      (mul-le-mul_left (initial * (BPS + bonus)) le)

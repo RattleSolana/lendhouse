@@ -1,0 +1,177 @@
+-- Parts of this are Rattle's, from its bootstrap/backend/src/Program.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- A program for Solana, in pieces that separate processes compute.
+--
+-- Hints say where everything goes. They aren't trusted: a wrong one only makes some piece `none`. A piece
+-- is a list of 64-bit words, each with its first byte lowest.
+--
+-- Constants start at the address 0, after a page of zeros, so that nothing is at null. Code starts at 2^32,
+-- with the few instructions that call `main`. An item's place counts from the end of that page.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from RattleLanguage.Options use all, bind, is_some, only_if, repeat, ◌>>=◌
+from RattleLanguage.Syntax use StaticId
+from RattleMini.Chunks use Chunk, Datum, literal, pointer, size_of, zeros
+from RattleMini.Code use Code, bytes_of, is_valid
+use RattleMini.Code as Code
+from RattleMini.Data use descriptor_datum, digits, static_datum, table_datum
+from RattleMini.Item use
+    Item, Places, descriptor_item, function_item, routine_item, static_item, table_item
+from RattleMini.Linker use pack
+from RattleMini.Linker.Directory use Entries, Entry, entries_before, hash, same_item, search_entries
+from RattleMini.Program use are_distinct, is_among, is_like_main, main_callee
+from RattleMini.Source use Source
+from Solana.Control use compiled
+from Solana.Isa use call_reg, concat, leave, load_number
+from Solana.Platform use routine_code
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Places
+
+pub record Layout : Type 0 where
+  pub constants : Entries
+  pub constants_end : ℕ
+  pub code : Entries
+  pub code_end : ℕ
+
+abbrev pub image_start : ℕ
+image_start = 4096
+
+abbrev pub code_start : ℕ
+code_start = 2 ^ 32
+
+-- Where the first function is
+abbrev pub functions_start : ℕ
+functions_start = code_start - image_start + 48
+
+abbrev pub is_code : Item → Bool
+is_code (function_item _) = true
+is_code (routine_item _) = true
+is_code _ = false
+
+mod _ (layout : Layout) where
+  abbrev pub tree_for : Item → Entries
+  tree_for item = elim (is_code item) [ true ↦ layout.code | false ↦ layout.constants ]
+
+  unfoldable pub look_up : Item → Option Entry
+  look_up item =
+      bind (search_entries (λ key _. key) (hash item) (tree_for item))
+        λ it. only_if (same_item it.item item) it
+
+  unfoldable pub places : Places
+  places item = bind (look_up item) λ it. some it.offset
+
+-- ---- What is there
+
+unfoldable pub chunk_bytes : Places → List Chunk → Option (List ℕ)
+chunk_bytes _ [] = some []
+chunk_bytes known (literal bytes ∷ rest) = bind (chunk_bytes known rest) λ later. some (bytes ++ later)
+chunk_bytes known (zeros size ∷ rest) =
+    bind (chunk_bytes known rest) λ later. some (repeat size 0 ++ later)
+chunk_bytes known (pointer item addend ∷ rest) = bind (known item) λ offset.
+    bind (chunk_bytes known rest) λ later. some (digits 8 (image_start + offset + addend) ++ later)
+
+-- There is no way to write what is in the file.
+unfoldable pub datum_bytes : Places → (offset : ℕ) → Datum → Option (List ℕ)
+datum_bytes known offset it =
+    only_if (not it.is_writable && (ltb 0 it.align && eqb ((image_start + offset) % it.align) 0)) tt
+    >>= λ _. chunk_bytes known it.chunks
+
+mod _ (source : Source) (ids : List StaticId) (known : Places) where
+  abbrev pub if_valid : Code → Option Code
+  if_valid code = only_if (is_valid code) code
+
+  unfoldable pub code_of : Item → Option Code
+  code_of (function_item callee) =
+      if_valid (compiled source.declarations known (source.functions callee.id) callee)
+  code_of (routine_item routine) = bind (routine_code routine) if_valid
+  code_of _ = none
+
+  unfoldable pub datum_of : Item → Option Datum
+  datum_of (descriptor_item callee) = some (descriptor_datum callee)
+  datum_of (table_item it) = table_datum source.declarations it
+  datum_of (static_item id) = bind (only_if (is_among ids id) tt) λ _.
+      bind (source.statics id) (static_datum source.declarations (is_among ids) known)
+  datum_of _ = none
+
+  unfoldable pub define : Item → (offset : ℕ) → Option (List ℕ)
+  define item offset = elim (is_code item) [
+    | true ↦ bind (code_of item) λ code. some (bytes_of code)
+    | false ↦ bind (datum_of item) (datum_bytes known offset)
+  ]
+
+  abbrev pub has_static : StaticId → Bool
+  has_static id = elim (source.statics id) [
+    | some it ↦ eqb it.id id && is_some (known (static_item id))
+    | none ↦ false
+  ]
+
+  -- `r9` has the frame of the start, which is empty.
+  unfoldable pub start : Option Code
+  start = bind (known (function_item (main_callee source)))
+      λ offset. if_valid (
+        concat [ load_number 9 0x2_0003_fff0, load_number 8 (image_start + offset), call_reg 8, leave ])
+
+  unfoldable pub is_complete : Bool
+  is_complete =
+      elim (source.functions source.main) [ some f ↦ is_like_main f | none ↦ false ]
+      && (all has_static ids && are_distinct ids)
+
+-- ---- Pieces
+
+pub record Row : Type 0 where
+  pub item : Item
+  pub offset : ℕ
+  pub end : ℕ
+
+abbrev pub first_offset : List Entry → (end : ℕ) → ℕ
+first_offset [] end = end
+first_offset (first ∷ _) _ = first.offset
+
+-- An item ends where the next one starts.
+abbrev pub rows : List Entry → (end : ℕ) → List Row
+rows [] _ = []
+rows (first ∷ rest) end =
+    record { item = first.item; offset = first.offset; end = first_offset rest end } ∷ rows rest end
+
+mod _ (define : Item → (offset : ℕ) → Option (List ℕ)) where
+  -- Zeros follow it, up to the next item.
+  unfoldable pub row_bytes : Row → Option (List ℕ)
+  row_bytes it = bind (define it.item it.offset) λ bytes.
+      let size = it.end - it.offset in
+      only_if (ltb it.offset it.end && leb (length bytes) size)
+        (bytes ++ repeat (size - length bytes) 0)
+
+mod _ (layout : Layout) where
+  abbrev pub constants : List Entry
+  constants = entries_before layout.constants []
+
+  abbrev pub functions : List Entry
+  functions = entries_before layout.code []
+
+  unfoldable pub fits : Bool
+  fits =
+      eqb (first_offset constants layout.constants_end) 0
+      && (eqb (first_offset functions layout.code_end) functions_start
+          && (leb (image_start + layout.constants_end) code_start && ltb layout.code_end (2 ^ 33 - 2 ^ 20)))
+
+  unfoldable pub all_rows : List Row
+  all_rows = rows constants layout.constants_end ++ rows functions layout.code_end
+
+  mod _ (define : Item → (offset : ℕ) → Option (List ℕ)) where
+    unfoldable pub row_piece : (index : ℕ) → Option (List ℕ)
+    row_piece index = bind (get_elem? all_rows index) λ it. bind (row_bytes define it) pack
+
+mod _ (source : Source) (ids : List StaticId) (layout : Layout) where
+  -- The program is made of the pieces up to the number of rows, if all of them have a value. The first is
+  -- the start's code.
+  unfoldable pub piece : (index : ℕ) → Option (List ℕ)
+  piece zero =
+      only_if (fits layout && is_complete source ids (places layout)) tt
+      >>= λ _. start source ids (places layout) >>= λ code. only_if (eqb (Code.size_of code) 48) (bytes_of code)
+      >>= pack
+  piece (suc index) = row_piece layout (define source ids (places layout)) index

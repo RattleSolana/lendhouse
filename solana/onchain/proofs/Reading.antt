@@ -1,0 +1,21 @@
+-- Parts of what was read
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.onchain.specs.World use World, number, read
+from solana.Bytes use field, piece
+from native.List use drop, get_elem?, get_or, length, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+take_read : (w : World) (n m a : ℕ) → n ≤ m → take n (read w m a) ≡ read w n a
+take_read w zero m a h = refl
+take_read w (suc n) zero a h = absurd (omega h)
+take_read w (suc n) (suc m) a h = ap (λ l. w a ∷ l) (take_read w n m (suc a) (omega h))
+
+pub piece_read : (w : World) (at n m a : ℕ) → at + n ≤ m → piece at n (read w m a) ≡ read w n (a + at)
+piece_read w zero n m a h = take_read w n m a (omega h) ∙ (let same : a ≡ a + 0 = omega in ap (read w n) same)
+piece_read w (suc at) n zero a h = absurd (omega h)
+piece_read w (suc at) n (suc m) a h =
+    piece_read w at n m (suc a) (omega h) ∙ (let same : suc a + at ≡ a + suc at = omega in ap (read w n) same)
+
+pub field_read : (w : World) (at m a : ℕ) → at + 8 ≤ m → field 8 at (read w m a) ≡ number w (a + at)
+field_read w at m a h = ap solana.Bytes.number (piece_read w at 8 m a h)

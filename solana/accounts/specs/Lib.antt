@@ -1,0 +1,37 @@
+-- What an account stands for in the model of Solana
+from Prim.Native.Nat use ℕ
+from Rattle.accounts.types use transfer-Transfer, view-View
+from RattleGenerated.Prelude use None, Option, Some
+from solana.Chain use Derivation, Key, View
+from solana.Transfer use Move
+from std.List use List, map
+from std.Option use Option as Maybe, none, some
+
+abbrev pub view : view-View → View
+view v = record {
+  key = v.key.now;
+  owner = v.owner.now;
+  signer = v.signer;
+  writable = v.writable;
+  lamports = v.lamports;
+  bytes = v.«data».now;
+}
+
+abbrev pub views : List view-View → List View
+views vs = map view vs
+
+abbrev pub maybe : {A B : Type 0} → (A → B) → Option A → Maybe B
+maybe f None = none
+maybe f (Some a) = some (f a)
+
+abbrev pub derivation : (Key → ℕ → Option Key) → Derivation
+derivation f of bump = maybe (λ k. k) (f of bump)
+
+abbrev pub move : transfer-Transfer → Move
+move t = record {
+  from = t.from;
+  to = t.to;
+  amount = t.amount;
+  authority = t.authority;
+  asset = maybe (λ a. a) t.asset;
+}

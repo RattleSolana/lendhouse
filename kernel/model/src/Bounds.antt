@@ -1,0 +1,720 @@
+-- Property 8 of docs/kernel.md §12: no value that the kernel computes overflows, and a
+-- debt can always be paid in full.
+from Prim.Native.Nat use min, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from lendhouse.Arith use ceilDiv_bounds, div_mono
+from lendhouse.Fair use liquidate_fair, settle_books
+from lendhouse.Health use Valid, ValidPool
+from lendhouse.Inv use Inv, accrue_pres, owingAs, sumOf_leave
+from lendhouse.Isolation use accrue_same, step_settings, valid_same
+from lendhouse.Ops use at_update, bind_spec, cleared_le, entry_le, guard_spec, liquidate_is, traded, within
+from lendhouse.Others use accrued_lost, dropped_lost, settle_lost, step_lost, updated_lost
+from lendhouse.Reach use Start, start_inv, step_preserves
+from lendhouse.Resets use Reset, reset_debt_cap, reset_inv, reset_shares, reset_valid
+from lendhouse.Spec use
+    BPS, Entry, Listing, MAX-INDEX, MAX-SHARES, ONE, Op, PRICE-ONE, Payment, Pool, Portfolio, Quote, U64MAX, World,
+    accrue, accruePool, addDebt, amountIn, borrow, borrows, ceilDiv, clearAll, cost, debtPrice, debtShares,
+    deposit, deposits, donate-listing, donate-pool, dropDebt, emptyPortfolio, entryBook, exitBook, expired,
+    grossBook, isEmpty, leave, lenient, liquidate, liquidates, loanCost, mark, marks, only, open-portfolio,
+    open-stake, owed-by, owedAt, owing, pay, put, quote-listing, quote-pool, rate, redeem, redeems, reflag, repay,
+    repays, settle, step, sumOf, supplies, supply, sureBook, tick, update, utilization, value, wantsFlag, withdraw,
+    withdraws, writeOff
+from lendhouse.Sums use le_sumOf, sumOf_append, sumOf_set
+from lendhouse.Lists use some_injective
+from lendhouse.Numbers use U128MAX, prod
+from native.Bool use eqb, leb
+from native.List use get_elem?, length, set
+from native.Nat use
+    div-le_of_le-mul, le_of_mul-le-mul_right, le_refl, le_trans, lt_of_mul-lt-mul_right,
+    mul-le-mul_left, mul-le-mul_right, mul_comm
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from lendhouse.Books use exit_le_entry
+
+-- A world that a market which began with valid settings can get to, by operations and by changes of its settings, if
+-- the program around it allows those. Whatever is true of all of these is true of the kernel, as far as the model goes.
+pub data Live : World → Type 0 where
+  start : {w : World} → Start w → Valid w → Live w
+  next : {w w' : World} (op : Op) → Live w → step op w ≡ some w' → Live w'
+  resets : {w w' : World} → Live w → Reset w w' → Live w'
+
+pub live_inv : {w : World} → Live w → Inv w
+live_inv (start s v) = start_inv s
+live_inv (next op l h) = step_preserves op (live_inv l) h
+live_inv (resets l r) = reset_inv (live_inv l) r
+
+pub live_valid : {w : World} → Live w → Valid w
+live_valid (start s v) = v
+live_valid (next op l h) = valid_same (live_valid l) (step_settings op h)
+live_valid (resets l r) = reset_valid (live_valid l) r
+
+-- Debts
+
+-- The most debt shares that a pool can have, 2^56.
+abbrev pub MAX-DEBT : ℕ
+MAX-DEBT = 72057594037927936
+
+abbrev owed-all : ℕ → World → ℕ
+owed-all k w = sumOf (owing k) w.portfolios
+
+both_flags : (k : ℕ) (ps : List Portfolio)
+    → sumOf (owingAs false k) ps + sumOf (owingAs true k) ps ≡ sumOf (owing k) ps
+both_flags k [] = refl
+both_flags k (p ∷ ps) = omega (both_flags k ps, one p.flag)
+  where
+    one : (f : Bool) → cond f 0 (owing k p) + cond f (owing k p) 0 ≡ owing k p
+    one true = omega
+    one false = omega
+
+pub debts_are_owed : {w : World} → Inv w → (k : ℕ) → debtShares (w.pools k) ≡ owed-all k w
+debts_are_owed {w} I k = omega (I.performing k, I.flagged k, both_flags k w.portfolios)
+
+owed_more : (index s : ℕ) → ONE ≤ index → s ≤ owedAt index s
+unfolding owedAt
+owed_more index s from =
+    let a : s * ONE ≤ s * index = mul-le-mul_left s from in
+    let c = (ceilDiv_bounds (s * index) ONE omega).0 in le_of_mul-le-mul_right (le_trans a c) omega
+
+less_owed : (k : ℕ) (es : List Entry) (slot : ℕ) (e : Entry) (n : ℕ)
+    → get_elem? es slot ≡ some e
+    → sumOf (amountIn k) (leave es slot e (e.amount - n)) ≤ sumOf (amountIn k) es
+less_owed k es slot e n at =
+    omega (sumOf_leave (amountIn k) es slot e (e.amount - n) at, one (eqb e.asset k))
+  where
+    one : (c : Bool) → cond c (e.amount - n) 0 ≤ cond c e.amount 0
+    one true = omega
+    one false = omega
+
+set_owed : (k : ℕ) (ps : List Portfolio) (i : ℕ) (p p' : Portfolio)
+    → get_elem? ps i ≡ some p
+    → owing k p' ≤ owing k p
+    → sumOf (owing k) (set ps i p') ≤ sumOf (owing k) ps
+set_owed k ps i p p' at le = omega (sumOf_set (owing k) ps i p p' at, le)
+
+none_owed : (k : ℕ) (es : List Entry) → sumOf (amountIn k) (clearAll es) ≡ 0
+none_owed k [] = refl
+none_owed k (e ∷ es) = omega (none_owed k es, one (eqb e.asset k))
+  where
+    one : (c : Bool) → cond {A = ℕ} c 0 0 ≡ 0
+    one true = refl
+    one false = refl
+
+settle_owed : (k : ℕ) (w : World) (i : ℕ) (p p' : Portfolio)
+    → get_elem? w.portfolios i ≡ some p
+    → owing k p' ≤ owing k p
+    → owed-all k (settle w i p') ≤ owed-all k w
+unfolding settle writeOff reflag
+settle_owed k w i p p' at le = go (isEmpty p'.held)
+  where
+    go : (c : Bool)
+        → owed-all k (cond c (writeOff w i p') (reflag w i p' (wantsFlag w p'))) ≤ owed-all k w
+    go true = set_owed k w.portfolios i p _ at (omega (none_owed k p'.debts))
+    go false = set_owed k w.portfolios i p _ at le
+
+borrow_bounded : (i slot n a : ℕ) {w w' : World} (k : ℕ)
+    → Inv w
+    → debtShares (w.pools k) ≤ (w.pools k).debtCap
+    → borrow w i slot n a ≡ some w'
+    → debtShares (w'.pools k) ≤ (w.pools k).debtCap
+unfolding borrow
+borrow_bounded i slot n a {w = w0} k I le h =
+    let p = bind_spec (get_elem? w0.portfolios i) _ h in
+    let which : ℕ → Bool = λ j. owed-by p.0 j || only n j in
+    let w : World = accrue which w0 in
+    let b : Pool = w.pools n in
+    let s : ℕ = ceilDiv (a * ONE) b.index in
+    let debts = bind_spec (put p.0.debts slot n s) _ p.2 in
+    let g = guard_spec _ debts.2 in
+    let cap : owedAt b.index (debtShares b + s) + b.lost ≤ b.debtCap = grind_qf in
+    let same : b.debtCap ≡ (w0.pools n).debtCap = ((accrue_same which w0).pool n).debtCap in
+    let more = owed_more b.index (debtShares b + s) ((accrue_pres which w0 I).from-one n) in
+    rw (sym (some_injective g.1)) (
+      at_update {A = Pool}
+        (λ j b'.
+          (debtShares (w0.pools j) ≤ (w0.pools j).debtCap) → debtShares b' ≤ (w0.pools j).debtCap)
+        w.pools n _ k (λ _. omega (cap, same, more))
+        (λ _ le. accrued_debt (which k) w0.now (w0.pools k) le) le)
+  where
+    accrued_debt : (c : Bool) (now : ℕ) (b : Pool) {limit : ℕ}
+        → debtShares b ≤ limit
+        → debtShares (cond c (accruePool now b) b) ≤ limit
+    accrued_debt true now b h = h
+    accrued_debt false now b h = h
+
+-- Every operation but a loan leaves no more owed than before.
+abbrev lends : Op → Bool
+lends (borrows i slot n a) = true
+lends _ = false
+
+step_owed : (op : Op) {w w' : World} (k : ℕ)
+    → step op w ≡ some w'
+    → lends op ≡ false
+    → owed-all k w' ≤ owed-all k w
+unfolding step supply redeem deposit withdraw repay mark reflag
+step_owed open-portfolio {w} k h quiet =
+    rw (sym (some_injective h))
+      (omega (sumOf_append (owing k) w.portfolios emptyPortfolio, nothing-owed))
+  where
+    nothing-owed : owing k emptyPortfolio ≡ 0
+    nothing-owed = grind
+step_owed (open-stake n) k h quiet = rw (sym (some_injective h)) (le_refl _)
+step_owed (supplies i a least) {w} k h quiet =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    rw (sym (some_injective (guard_spec _ s.2).1)) (le_refl _)
+step_owed (redeems i n least) {w} k h quiet =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    rw (sym (some_injective (guard_spec _ s.2).1)) (le_refl _)
+step_owed (deposits i slot n a) {w} k h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot n a) _ p.2 in
+    rw (sym (some_injective (guard_spec _ held.2).1))
+      (set_owed k w.portfolios i p.0 (record p.0 { held = held.0 }) p.1 (le_refl _))
+step_owed (borrows i slot n a) k h quiet = absurd grind
+step_owed (withdraws i slot a) {w} k h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1)) (
+      set_owed k w.portfolios i p.0 (record p.0 { held = leave p.0.held slot e.0 (e.0.amount - a) })
+        p.1 (le_refl _))
+step_owed (repays i slot limit) {w} k h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1))
+      (set_owed k w.portfolios i p.0 _ p.1 (less_owed k p.0.debts slot e.0 _ e.1))
+step_owed (liquidates i dslot cslot limit least) {w} k h quiet =
+    let L = liquidate_is i dslot cslot limit least h in
+    rw L.result (settle_owed k _ i L.p _ L.at-p (less_owed k L.p.debts dslot L.d _ L.at-d))
+step_owed (marks i fl) {w} k h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    rw (sym (some_injective (guard_spec _ p.2).1))
+      (set_owed k w.portfolios i p.0 (record p.0 { flag = fl }) p.1 (le_refl _))
+step_owed (quote-listing n q) k h quiet = rw (sym (some_injective h)) (le_refl _)
+step_owed (quote-pool n q) k h quiet = rw (sym (some_injective h)) (le_refl _)
+step_owed (donate-listing n a) k h quiet = rw (sym (some_injective h)) (le_refl _)
+step_owed (donate-pool n a) k h quiet = rw (sym (some_injective h)) (le_refl _)
+step_owed (tick t) k h quiet = rw (sym (some_injective (guard_spec _ h).1)) (le_refl _)
+
+loan : (op : Op) {w w' : World} (k : ℕ)
+    → Inv w
+    → debtShares (w.pools k) ≤ (w.pools k).debtCap
+    → lends op ≡ true
+    → step op w ≡ some w'
+    → debtShares (w'.pools k) ≤ (w.pools k).debtCap
+unfolding step
+loan (borrows i slot n a) k I le e h = borrow_bounded i slot n a k I le h
+loan open-portfolio k I le e h = absurd grind
+loan (open-stake n) k I le e h = absurd grind
+loan (supplies i a least) k I le e h = absurd grind
+loan (redeems i n least) k I le e h = absurd grind
+loan (deposits i slot n a) k I le e h = absurd grind
+loan (withdraws i slot a) k I le e h = absurd grind
+loan (repays i slot limit) k I le e h = absurd grind
+loan (liquidates i d c limit least) k I le e h = absurd grind
+loan (marks i fl) k I le e h = absurd grind
+loan (quote-listing n q) k I le e h = absurd grind
+loan (quote-pool n q) k I le e h = absurd grind
+loan (donate-listing n a) k I le e h = absurd grind
+loan (donate-pool n a) k I le e h = absurd grind
+loan (tick t) k I le e h = absurd grind
+
+kept : (op : Op) {w w' : World} (k : ℕ)
+    → Inv w
+    → debtShares (w.pools k) ≤ (w.pools k).debtCap
+    → step op w ≡ some w'
+    → debtShares (w'.pools k) ≤ (w.pools k).debtCap
+kept op {w} {w'} k I le h = go (lends op) refl
+  where
+    go : (c : Bool) → lends op ≡ c → debtShares (w'.pools k) ≤ (w.pools k).debtCap
+    go true e = loan op k I le e h
+    go false e =
+        omega (debts_are_owed (step_preserves op I h) k, debts_are_owed I k, step_owed op k h e, le)
+
+-- No pool ever has more debt shares than its `debt_cap`, which is 2^56 at most.
+pub live_debt_cap : {w : World} → Live w → (k : ℕ) → debtShares (w.pools k) ≤ (w.pools k).debtCap
+live_debt_cap (start s v) k = omega (s.debts k)
+live_debt_cap (next op l h) k =
+    rw ((step_settings op h).pool k).debtCap (kept op k (live_inv l) (live_debt_cap l k) h)
+live_debt_cap (resets l r) k = reset_debt_cap (live_debt_cap l) r k
+
+pub live_debt : {w : World} → Live w → (k : ℕ) → debtShares (w.pools k) ≤ MAX-DEBT
+live_debt L k = le_trans (live_debt_cap L k) ((live_valid L).pool k).cap
+
+-- Shares and losses
+
+accrued_shares : (c : Bool) (now : ℕ) (b : Pool) → (cond c (accruePool now b) b).shares ≡ b.shares
+accrued_shares true now b = refl
+accrued_shares false now b = refl
+
+supply_shares : (i a least : ℕ) {w w' : World} (k : ℕ)
+    → (w.pools k).shares ≤ MAX-SHARES
+    → supply w i a least ≡ some w'
+    → (w'.pools k).shares ≤ MAX-SHARES
+unfolding supply
+supply_shares i a least {w} k le h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    let g = guard_spec _ s.2 in
+    rw (sym (some_injective g.1)) (
+      at_update {A = Pool} (λ j b'. b'.shares ≤ MAX-SHARES) (accrue (only s.0.pool) w).pools
+        s.0.pool _ k grind_qf λ _. omega (accrued_shares (only s.0.pool k) w.now (w.pools k), le))
+
+redeem_shares :
+    (i n least : ℕ) {w w' : World} (k : ℕ) (all : (j : ℕ) → (w.pools j).shares ≤ MAX-SHARES)
+    → redeem w i n least ≡ some w'
+    → (w'.pools k).shares ≤ MAX-SHARES
+unfolding redeem
+redeem_shares i n least {w} k all h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    let g = guard_spec _ s.2 in
+    rw (sym (some_injective g.1)) (
+      at_update {A = Pool} (λ j b'. b'.shares ≤ MAX-SHARES) (accrue (only s.0.pool) w).pools
+        s.0.pool _ k
+        (omega (accrued_shares (only s.0.pool s.0.pool) w.now (w.pools s.0.pool), all s.0.pool))
+        λ _. omega (accrued_shares (only s.0.pool k) w.now (w.pools k), all k))
+
+dropped_shares : (old : Bool) (n : ℕ) (b : Pool) → (dropDebt old n b).shares ≡ b.shares
+dropped_shares true n b = refl
+dropped_shares false n b = refl
+
+reflagged_shares :
+    (old new : Bool) (n : ℕ) (b : Pool) → (addDebt new n (dropDebt old n b)).shares ≡ b.shares
+reflagged_shares true true n b = refl
+reflagged_shares true false n b = refl
+reflagged_shares false true n b = refl
+reflagged_shares false false n b = refl
+
+updated_shares : (which : ℕ → Bool) (w : World) (n : ℕ) (b' : Pool) (k : ℕ)
+    → b'.shares ≡ ((accrue which w).pools n).shares
+    → (update (accrue which w).pools n b' k).shares ≡ (w.pools k).shares
+updated_shares which w n b' k h =
+    at_update {A = Pool} (λ j b. b.shares ≡ (w.pools j).shares) (accrue which w).pools n b' k
+      (h ∙ accrued_shares (which n) w.now (w.pools n))
+      λ e. accrued_shares (which k) w.now (w.pools k)
+
+-- Nothing but a liquidation changes `lost`.
+abbrev pub liquidation : Op → Bool
+liquidation (liquidates i dslot cslot limit least) = true
+liquidation _ = false
+
+-- The operations that need an argument of their own.
+abbrev trades : Op → Bool
+trades (supplies i a least) = true
+trades (redeems i n least) = true
+trades (liquidates i dslot cslot limit least) = true
+trades _ = false
+
+step_shares : (op : Op) {w w' : World} (k : ℕ)
+    → step op w ≡ some w'
+    → trades op ≡ false
+    → (w'.pools k).shares ≡ (w.pools k).shares
+unfolding step supply redeem deposit withdraw borrow repay liquidate mark reflag
+step_shares open-portfolio k h quiet = rw (sym (some_injective h)) refl
+step_shares (open-stake n) k h quiet = rw (sym (some_injective h)) refl
+step_shares (supplies i a least) k h quiet = absurd grind
+step_shares (redeems i n least) k h quiet = absurd grind
+step_shares (deposits i slot n a) {w} k h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot n a) _ p.2 in
+    rw (sym (some_injective (guard_spec _ held.2).1)) refl
+step_shares (borrows i slot n a) {w} k h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let debts = bind_spec (put p.0.debts slot n _) _ p.2 in
+    rw (sym (some_injective (guard_spec _ debts.2).1))
+      (updated_shares (λ j. owed-by p.0 j || only n j) w n _ k refl)
+step_shares (withdraws i slot a) {w} k h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1))
+      (accrued_shares (owed-by p.0 k) w.now (w.pools k))
+step_shares (repays i slot limit) {w} k h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1))
+      (updated_shares (only e.0.asset) w e.0.asset _ k (dropped_shares p.0.flag _ _))
+step_shares (liquidates i dslot cslot limit least) k h quiet = absurd grind
+step_shares (marks i fl) {w} k h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    rw (sym (some_injective (guard_spec _ p.2).1)) (
+      reflagged_shares p.0.flag fl (owing k p.0) _
+      ∙ accrued_shares (owed-by p.0 k) w.now (w.pools k))
+step_shares (quote-listing n q) k h quiet = rw (sym (some_injective h)) refl
+step_shares (quote-pool n q) {w} k h quiet =
+    rw (sym (some_injective h))
+      (at_update {A = Pool} (λ j b. b.shares ≡ (w.pools j).shares) w.pools n _ k refl λ _. refl)
+step_shares (donate-listing n a) k h quiet = rw (sym (some_injective h)) refl
+step_shares (donate-pool n a) {w} k h quiet =
+    rw (sym (some_injective h))
+      (at_update {A = Pool} (λ j b. b.shares ≡ (w.pools j).shares) w.pools n _ k refl λ _. refl)
+step_shares (tick t) k h quiet = rw (sym (some_injective (guard_spec _ h).1)) refl
+
+liquidate_shares : (i dslot cslot limit least : ℕ) {w w' : World} (k : ℕ)
+    → Inv w
+    → liquidate w i dslot cslot limit least ≡ some w'
+    → (w'.pools k).shares ≡ (w.pools k).shares
+liquidate_shares i dslot cslot limit least {w} k I h =
+    let L = liquidate_is i dslot cslot limit least h in
+    let f = liquidate_fair I L in
+    rw L.result (
+      (settle_books _ i _ k f.0).1
+      ∙ updated_shares (owed-by L.p) w L.d.asset _ k (dropped_shares L.p.flag _ _))
+
+kept_shares : (op : Op) {w w' : World} (k : ℕ)
+    → Inv w
+    → ((j : ℕ) → (w.pools j).shares ≤ MAX-SHARES)
+    → step op w ≡ some w'
+    → (w'.pools k).shares ≤ MAX-SHARES
+unfolding step
+kept_shares (supplies i a least) k I all h = supply_shares i a least k (all k) h
+kept_shares (redeems i n least) k I all h = redeem_shares i n least k all h
+kept_shares (liquidates i d c limit least) k I all h =
+    omega (liquidate_shares i d c limit least k I h, all k)
+kept_shares open-portfolio k I all h = omega (step_shares open-portfolio k h refl, all k)
+kept_shares (open-stake n) k I all h = omega (step_shares (open-stake n) k h refl, all k)
+kept_shares (deposits i slot n a) k I all h =
+    omega (step_shares (deposits i slot n a) k h refl, all k)
+kept_shares (borrows i slot n a) k I all h =
+    omega (step_shares (borrows i slot n a) k h refl, all k)
+kept_shares (withdraws i slot a) k I all h =
+    omega (step_shares (withdraws i slot a) k h refl, all k)
+kept_shares (repays i slot limit) k I all h =
+    omega (step_shares (repays i slot limit) k h refl, all k)
+kept_shares (marks i fl) k I all h = omega (step_shares (marks i fl) k h refl, all k)
+kept_shares (quote-listing n q) k I all h = omega (step_shares (quote-listing n q) k h refl, all k)
+kept_shares (quote-pool n q) k I all h = omega (step_shares (quote-pool n q) k h refl, all k)
+kept_shares (donate-listing n a) k I all h =
+    omega (step_shares (donate-listing n a) k h refl, all k)
+kept_shares (donate-pool n a) k I all h = omega (step_shares (donate-pool n a) k h refl, all k)
+kept_shares (tick t) k I all h = omega (step_shares (tick t) k h refl, all k)
+
+pub live_shares : {w : World} → Live w → (k : ℕ) → (w.pools k).shares ≤ MAX-SHARES
+live_shares (start s v) k = omega (s.lenders k)
+live_shares (next op l h) k = kept_shares op k (live_inv l) (live_shares l) h
+live_shares (resets l r) k = rw (reset_shares k r).0 (live_shares l k)
+
+capped_lost : (c : Bool) (x y : ℕ) → y ≤ U64MAX → cond c (min x U64MAX) y ≤ U64MAX
+capped_lost true x y h = omega
+capped_lost false x y h = h
+
+kept_lost : (op : Op) {w w' : World} (k : ℕ)
+    → (w.pools k).lost ≤ U64MAX
+    → step op w ≡ some w'
+    → (w'.pools k).lost ≤ U64MAX
+unfolding step
+kept_lost (liquidates i dslot cslot limit least) {w} k le h =
+    let L = liquidate_is i dslot cslot limit least h in
+    let traded-lost : ((traded (accrue (owed-by L.p) w) L.p dslot L.d L.c L.t).pools k).lost
+        ≤ U64MAX =
+      omega (updated_lost (owed-by L.p) w L.d.asset _ k (dropped_lost L.p.flag _ _), le) in
+    rw (L.result, settle_lost _ i _ k) (capped_lost _ _ _ traded-lost)
+kept_lost open-portfolio k le h = omega (step_lost open-portfolio k h refl, le)
+kept_lost (open-stake n) k le h = omega (step_lost (open-stake n) k h refl, le)
+kept_lost (supplies i a least) k le h = omega (step_lost (supplies i a least) k h refl, le)
+kept_lost (redeems i n least) k le h = omega (step_lost (redeems i n least) k h refl, le)
+kept_lost (deposits i slot n a) k le h = omega (step_lost (deposits i slot n a) k h refl, le)
+kept_lost (borrows i slot n a) k le h = omega (step_lost (borrows i slot n a) k h refl, le)
+kept_lost (withdraws i slot a) k le h = omega (step_lost (withdraws i slot a) k h refl, le)
+kept_lost (repays i slot limit) k le h = omega (step_lost (repays i slot limit) k h refl, le)
+kept_lost (marks i fl) k le h = omega (step_lost (marks i fl) k h refl, le)
+kept_lost (quote-listing n q) k le h = omega (step_lost (quote-listing n q) k h refl, le)
+kept_lost (quote-pool n q) k le h = omega (step_lost (quote-pool n q) k h refl, le)
+kept_lost (donate-listing n a) k le h = omega (step_lost (donate-listing n a) k h refl, le)
+kept_lost (donate-pool n a) k le h = omega (step_lost (donate-pool n a) k h refl, le)
+kept_lost (tick t) k le h = omega (step_lost (tick t) k h refl, le)
+
+-- `lost` stays within 64 bits, as a write-off stops there.
+pub live_lost : {w : World} → Live w → (k : ℕ) → (w.pools k).lost ≤ U64MAX
+live_lost (start s v) k = omega (s.debts k)
+live_lost (next op l h) k = kept_lost op k (live_lost l k) h
+live_lost (resets l r) k = rw (reset_shares k r).1 (live_lost l k)
+
+-- Arithmetic
+
+-- What is assumed of the world around: every balance of tokens is less than 2^64 atoms, and the time is below 2^56,
+-- which takes 900 million years. The rest is proved, for a live world and after interest as well.
+pub record Sized (w : World) : Type 0 where
+  pub inv : Inv w
+  pub valid : Valid w
+  pub debt : (k : ℕ) → debtShares (w.pools k) ≤ MAX-DEBT
+  pub shares : (k : ℕ) → (w.pools k).shares ≤ MAX-SHARES
+  pub lost : (k : ℕ) → (w.pools k).lost ≤ U64MAX
+  pub vault : (k : ℕ) → (w.pools k).vault ≤ U64MAX
+  pub now : w.now < 72057594037927936
+
+pub live_sized : {w : World}
+    → Live w
+    → ((k : ℕ) → (w.pools k).vault ≤ U64MAX)
+    → w.now < 72057594037927936
+    → Sized w
+live_sized l v n = record {
+  inv = live_inv l;
+  valid = live_valid l;
+  debt = live_debt l;
+  shares = live_shares l;
+  lost = live_lost l;
+  vault = v;
+  now = n;
+}
+
+pub accrue_sized : (which : ℕ → Bool) {w : World} → Sized w → Sized (accrue which w)
+accrue_sized which {w} S = record {
+  inv = accrue_pres which w S.inv;
+  valid = valid_same S.valid (accrue_same which w);
+  debt = λ k. debts (which k) (w.pools k) (S.debt k);
+  shares = λ k. omega (accrued_shares (which k) w.now (w.pools k), S.shares k);
+  lost = λ k. omega (accrued_lost (which k) w.now (w.pools k), S.lost k);
+  vault = λ k. vaults (which k) (w.pools k) (S.vault k);
+  now = S.now;
+}
+  where
+    debts : (c : Bool) (b : Pool)
+        → debtShares b ≤ MAX-DEBT
+        → debtShares (cond c (accruePool w.now b) b) ≤ MAX-DEBT
+    debts true b h = h
+    debts false b h = h
+
+    vaults :
+        (c : Bool) (b : Pool) → b.vault ≤ U64MAX → (cond c (accruePool w.now b) b).vault ≤ U64MAX
+    vaults true b h = h
+    vaults false b h = h
+
+-- The debt of `s` shares. All of a pool's debt fits in 64 bits, whatever the index.
+pub owed_fits : (index s : ℕ)
+    → index ≤ MAX-INDEX
+    → s ≤ MAX-DEBT
+    → (s * index + ONE ≤ U128MAX) × (owedAt index s ≤ 9223372036854775808)
+unfolding owedAt
+owed_fits index s i d =
+    let p = prod d i in let c = ceilDiv_bounds (s * index) ONE omega in (omega p, omega (p, c))
+
+-- A payment. An offer of 2^64 - 1 atoms always pays all of a debt.
+pub pay_fits : (index s limit : ℕ)
+    → ONE ≤ index
+    → index ≤ MAX-INDEX
+    → s ≤ MAX-DEBT
+    → limit ≤ U64MAX
+    → (limit * ONE ≤ U128MAX)
+      × ((pay index s limit).cost ≤ 9223372036854775808)
+      × (pay index s U64MAX ≡ record { cleared = s; cost = owedAt index s })
+unfolding pay
+pay_fits index s limit from to d l = (omega l,
+    (owed_fits index _ to (le_trans (cleared_le index s limit from) d)).1,
+    all (leb (owedAt index s) U64MAX) (fits (owed_fits index s to d).1))
+  where
+    paid : ℕ → Payment
+    paid n = record { cleared = n; cost = owedAt index n }
+
+    fits : owedAt index s ≤ 9223372036854775808 → leb (owedAt index s) U64MAX ≡ true
+    fits h = grind_qf
+
+    all : (c : Bool) → c ≡ true → paid (cond c s (U64MAX * ONE / index)) ≡ paid s
+    all c e = rw e refl
+
+eq_le : {a b : ℕ} → a ≡ b → a ≤ b
+eq_le h = omega h
+
+part_le : (a x d : ℕ) → x ≤ d → 0 < d → a * x / d ≤ a
+part_le a x d h pos = div-le_of_le-mul d (le_trans (mul-le-mul_left a h) (eq_le (mul_comm a d)))
+
+utilization_le : (b : Pool) → utilization b ≤ BPS
+unfolding utilization
+utilization_le b =
+    go b.cash (owedAt b.index (debtShares b)) (eqb (b.cash + owedAt b.index (debtShares b)) 0) refl
+  where
+    go : (c o : ℕ) (z : Bool) → eqb (c + o) 0 ≡ z → cond z 0 (BPS * o / (c + o)) ≤ BPS
+    go c o true e = omega
+    go c o false e = part_le BPS o (c + o) omega grind_qf
+
+rate_le : (b : Pool) → ValidPool b → rate b ≤ 100000
+unfolding rate
+rate_le b v = go (leb (utilization b) b.kink) refl
+  where
+    u : ℕ
+    u = utilization b
+
+    go : (c : Bool)
+        → leb u b.kink ≡ c
+        → cond c
+            (b.base + b.slope1 * u / b.kink)
+            (b.base + b.slope1 + b.slope2 * (u - b.kink) / (BPS - b.kink))
+          ≤ 100000
+    go true e = omega (part_le b.slope1 u b.kink grind_qf v.kink.0, v.rate)
+    go false e =
+        omega
+          (part_le b.slope2 (u - b.kink) (BPS - b.kink) (omega (utilization_le b)) (omega v.kink.1),
+            v.rate)
+
+at-most : (a b : ℕ) → a ≤ a + b
+at-most a b = omega
+
+-- Interest
+pub interest_fits : {w : World} (k : ℕ)
+    → Sized w
+    → let b : Pool = w.pools k in
+      (rate b ≤ 100000)
+      × (BPS * owedAt b.index (debtShares b) ≤ U128MAX)
+      × (b.index * rate b * (w.now - b.lastTime) ≤ U128MAX)
+      × (b.reserve + b.performing * MAX-INDEX * b.cut ≤ U128MAX)
+interest_fits {w} k S =
+    let b : Pool = w.pools k in
+    let r = rate_le b (S.valid.pool k) in
+    let o = (owed_fits b.index (debtShares b) (S.inv.to-max k) (S.debt k)).1 in
+    let seconds : w.now - b.lastTime ≤ 72057594037927936 = omega S.now in
+    let some-of : b.performing ≤ MAX-DEBT = le_trans (at-most b.performing b.flagged) (S.debt k) in
+    let R = S.inv.reserve k in
+    (r, omega o, omega (prod (prod (S.inv.to-max k) r) seconds),
+      omega (prod (mul-le-mul_right MAX-INDEX some-of) R.cut, R.small))
+
+-- Lenders. `a` is what comes in, and `n` shares go.
+min_left : (x y : ℕ) → min x y ≤ x
+min_left x y = omega
+
+pub book_fits : {w : World} (k : ℕ)
+    → Sized w
+    → let b : Pool = w.pools k in
+      (b.cash ≤ U64MAX)
+      × (exitBook b ≤ entryBook b)
+      × (entryBook b ≤ grossBook b)
+      × ((a : ℕ) → a ≤ U64MAX → grossBook b + a * ONE + ONE ≤ U128MAX)
+      × ((a : ℕ) → a ≤ U64MAX → a * b.shares ≤ U128MAX)
+      × ((n : ℕ) → n ≤ b.shares → n * (exitBook b / ONE) ≤ U128MAX)
+unfolding entryBook exitBook grossBook sureBook
+book_fits {w} k S =
+    let b : Pool = w.pools k in
+    let cash : b.cash ≤ U64MAX = le_trans (S.inv.cash k) (S.vault k) in
+    let all = prod (S.debt k) (S.inv.to-max k) in
+    let some-owed : b.performing * b.index ≤ debtShares b * b.index =
+      mul-le-mul_right b.index (at-most b.performing b.flagged) in
+    let exits : (b.cash * ONE + b.performing * b.index) / ONE ≤ 27670116110564327423 =
+      omega (cash, all, some-owed) in
+    let exit : exitBook b / ONE ≤ 27670116110564327423 = le_trans (div_mono ONE (min_left (sureBook b) (entryBook b))) exits in
+    (cash, exit_le_entry b, omega, λ a h. omega (cash, all, h), λ a h. omega (prod h (S.shares k)),
+      λ n h. omega (prod (le_trans h (S.shares k)) exit))
+
+-- A new loan of `a` atoms, before anything is checked.
+pub loan_fits : {w : World} (k a : ℕ)
+    → Sized w
+    → a ≤ U64MAX
+    → let b : Pool = w.pools k in
+      let s : ℕ = ceilDiv (a * ONE) b.index in
+      (a * ONE + b.index ≤ U128MAX)
+      × (s ≤ U64MAX)
+      × ((debtShares b + s) * b.index + ONE ≤ U128MAX)
+      × (owedAt b.index (debtShares b + s) + b.lost ≤ U128MAX)
+unfolding owedAt
+loan_fits {w} k a S h =
+    let b : Pool = w.pools k in
+    let from = S.inv.from-one k in
+    let to = S.inv.to-max k in
+    let c = ceilDiv_bounds (a * ONE) b.index omega in
+    let few : ceilDiv (a * ONE) b.index ≤ a = few-shares a b.index from c.1 in
+    let sum : debtShares b + ceilDiv (a * ONE) b.index ≤ 18518801667747479551 =
+      omega (few, S.debt k, h) in
+    let p = prod sum to in
+    let o = ceilDiv_bounds ((debtShares b + ceilDiv (a * ONE) b.index) * b.index) ONE omega in
+    (omega (h, to), omega (few, h), omega p, omega (p, o, S.lost k))
+  where
+    few-shares : (a index : ℕ)
+        → ONE ≤ index
+        → ceilDiv (a * ONE) index * index < a * ONE + index
+        → ceilDiv (a * ONE) index ≤ a
+    few-shares a index from h =
+        let m : a * ONE ≤ a * index = mul-le-mul_left a from in
+        let q : ceilDiv (a * ONE) index * index < suc a * index = grind_qf (h, m) in
+        omega (lt_of_mul-lt-mul_right index q)
+
+-- Health. What an entry `e` counts for, and `n` entries together. A portfolio has 12 at most.
+min_right : (x y : ℕ) → min x y ≤ y
+min_right x y = omega
+
+pub lenient_le : (q : Quote) (expiry now price limit : ℕ) → lenient q expiry now price limit ≤ limit
+unfolding lenient expired
+lenient_le q expiry now price limit = go (expired q expiry now)
+  where
+    go : (c : Bool) → cond c 0 (min price limit) ≤ limit
+    go true = omega
+    go false = omega
+
+pub debt_fits : {w : World} (e : Entry)
+    → Sized w
+    → e.amount ≤ MAX-DEBT
+    → let b : Pool = w.pools e.asset in
+      ((owedAt b.index e.amount + 1) * debtPrice b w.now + PRICE-ONE ≤ U128MAX)
+      × (cost w e ≤ 39614081257132177591077601280)
+      × (loanCost w e ≤ 39614081257132177591077601280)
+      × (cost w e * b.weight + BPS ≤ U128MAX)
+      × (loanCost w e * b.weight + BPS ≤ U128MAX)
+debt_fits {w} e S d =
+    let b : Pool = w.pools e.asset in
+    let v = S.valid.pool e.asset in
+    let o = (owed_fits b.index e.amount (S.inv.to-max e.asset) d).1 in
+    let price : debtPrice b w.now ≤ 72057594037927936 =
+      le_trans (lenient_le b.quote b.expiry w.now b.quote.high b.maxPrice) (omega v.price.1) in
+    let more : owedAt b.index e.amount + 1 ≤ 9223372036854775809 = omega o in
+    let p = prod o price in
+    let q = prod more price in
+    let c = ceilDiv_bounds (owedAt b.index e.amount * debtPrice b w.now) PRICE-ONE omega in
+    let l = ceilDiv_bounds ((owedAt b.index e.amount + 1) * debtPrice b w.now) PRICE-ONE omega in
+    let cc : cost w e ≤ 39614081257132177591077601280 = omega (c, p) in
+    let ll : loanCost w e ≤ 39614081257132177591077601280 = small (eqb e.amount 0) (omega (l, q)) in
+    (omega q, cc, ll, omega (prod cc v.weight.1), omega (prod ll v.weight.1))
+  where
+    small : (c : Bool) {x m : ℕ} → x ≤ m → cond c 0 x ≤ m
+    small true h = omega
+    small false h = h
+
+pub credit_fits : {w : World} (e : Entry) (price : ℕ)
+    → Sized w
+    → e.amount ≤ U64MAX
+    → price ≤ (w.listings e.asset).maxPrice
+    → (e.amount * price ≤ U128MAX)
+      × (value price e.amount ≤ 79228162514264337593543950336)
+      × (value price e.amount * BPS ≤ U128MAX)
+      × (value price e.amount * (w.listings e.asset).initial ≤ U128MAX)
+      × (value price e.amount * (w.listings e.asset).maintenance ≤ U128MAX)
+credit_fits {w} e price S d h =
+    let v = S.valid.listing e.asset in
+    let l : Listing = w.listings e.asset in
+    let small : price ≤ 72057594037927936 = le_trans h (omega v.price.1) in
+    let p = prod d small in
+    let c : value price e.amount ≤ 79228162514264337593543950336 = omega p in
+    let i : l.initial ≤ BPS = omega (v.initial.1, v.maintenance) in
+    let m : l.maintenance ≤ BPS = omega v.maintenance in
+    (omega p, c, omega c, omega (prod c i), omega (prod c m))
+
+-- What a liquidator gets for paying `paid` atoms.
+pub seizure_fits : {w : World} (d c : Entry) (paid : ℕ)
+    → Sized w
+    → paid ≤ 9223372036854775808
+    → let x : ℕ = paid * debtPrice (w.pools d.asset) w.now in
+      let bonus : ℕ = (w.listings c.asset).bonus in
+      (x ≤ U128MAX)
+      × (x / PRICE-ONE * (BPS + bonus) ≤ U128MAX)
+      × (x / PRICE-ONE * (BPS + bonus) / BPS * PRICE-ONE ≤ U128MAX)
+seizure_fits {w} d c paid S h =
+    let b : Pool = w.pools d.asset in
+    let price : debtPrice b w.now ≤ 72057594037927936 =
+      le_trans (lenient_le b.quote b.expiry w.now b.quote.high b.maxPrice)
+        (omega (S.valid.pool d.asset).price.1) in
+    let p = prod h price in
+    let y : paid * debtPrice b w.now / PRICE-ONE ≤ 39614081257132168796771975168 = omega p in
+    let factor : BPS + (w.listings c.asset).bonus ≤ 12000 = omega (S.valid.listing c.asset).bonus in
+    let q = prod y factor in (omega p, omega q, omega q)
+
+-- And no sum of `n` such terms overflows.
+pub sum_fits : (f : Entry → ℕ) (m : ℕ) (es : List Entry)
+    → ((i : ℕ) (e : Entry) → get_elem? es i ≡ some e → f e ≤ m)
+    → sumOf f es ≤ length es * m
+sum_fits f m [] h = omega
+sum_fits f m (e ∷ es) h = grind_qf (h 0 e refl, sum_fits f m es λ i. h (suc i))
+
+-- The entries of a portfolio have such amounts.
+pub entries_fit : {w : World} {i : ℕ} {p : Portfolio}
+    → Sized w
+    → get_elem? w.portfolios i ≡ some p
+    → ((j : ℕ) (e : Entry) → get_elem? p.debts j ≡ some e → e.amount ≤ MAX-DEBT)
+      × ((j : ℕ) (e : Entry) → get_elem? p.held j ≡ some e → e.amount ≤ U64MAX)
+entries_fit {w} {i} {p} S at =
+    (λ j e h. omega (entry_le p.debts j e h, le_sumOf (owing e.asset) w.portfolios i p at,
+        debts_are_owed S.inv e.asset, S.debt e.asset),
+      λ j e h. omega (entry_le p.held j e h, (within S.inv at).held e.asset, S.inv.capped e.asset,
+        (S.valid.listing e.asset).cap))

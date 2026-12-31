@@ -1,0 +1,167 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a function's code assumes of the program around it, on Solana's machine.
+--
+-- Partly copied from Rattle's `RattleMiniProof.Host` (Apache-2.0).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Interface use result_of
+from RattleBehavior.Locals use layout_of_local
+from RattleDenotation.Expressions use declares_method, impl_of, method_of
+from RattleFunction.Cache use Cache
+from RattleFunction.Processor use Image, Routine, Setting, function, overflow, panic, system_call
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Impl, StaticId, TraitId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, part_of
+from RattleLanguage.Value use Callee, Provenance, to_function, to_table
+from RattleMini.Control use routine_named
+from RattleMini.Item use
+    Item, Places, descriptor_item, function_item, local_item, routine_item, static_item, table_item
+from RattleMiniProof.Machine.Placed use At
+from RattleMiniProof.Solana.Convention use
+    HasReturned, IsStart, arguments_end, result_place, signature_for
+from RattleMiniProof.Solana.Running use Abi, Linked, Runner, core_of
+from Solana.Division use division
+from Solana.Evaluate use image_start
+from native.List use length
+from std.Bool use false, true
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## The convention
+
+mod _ (image : ℕ) (places : Places) where
+  abbrev pub IsAt : Item → (address : ℕ) → Type 0
+  IsAt item address = (offset : ℕ) × (places item ≡ some offset) × (address ≡ image + offset)
+
+  abbrev pub Describes : Provenance → Type 0
+  Describes (to_function origin callee) =
+      (address : ℕ) × IsAt (descriptor_item callee) address × (origin ≡ address + 8)
+  Describes (to_table origin witness) = IsAt (table_item witness) origin
+  Describes _ = ⊥
+
+  -- All tables are constants.
+  abbrev pub no_cache : Cache (Unit {0})
+  no_cache = record {
+    empty = tt;
+    bytes = λ _ _. 0;
+    Update = λ _ _ _. ⊥;
+    is_fixed = λ _ _. false;
+    Describes = λ _. Describes;
+    stays_fixed = λ _ _ _ _ never. absurd never;
+    stays_described = λ _ _ _ _ never. absurd never;
+  }
+
+abbrev pub solana_abi : (image : ℕ) → Places → Abi
+solana_abi image places = record {
+  Tables = Unit;
+  Passes = λ setting _ Stands is_private routine arguments start.
+      IsStart setting (core_of start) Stands is_private arguments
+        (signature_for routine arguments) (result_of routine);
+  Returns = λ setting Stands routine arguments start result cpu.
+      HasReturned setting (core_of start) Stands (signature_for routine arguments) result
+        cpu.registers.counter (core_of cpu);
+  frame_top = λ setting routine arguments start. arguments_end setting (core_of start) arguments;
+  is_lent = λ setting routine arguments start. in_range (
+      result_place setting (core_of start) arguments (signature_for routine arguments).result
+        (result_of routine));
+  cache = λ _ _. no_cache image places;
+}
+
+-- The two aborts share their code, and the machine has no other routine of Rattle's.
+abbrev pub item_for : Routine → Option Item
+item_for (function callee _ (suc zero)) = some (function_item callee)
+item_for overflow = some (routine_item Runtime.Overflow)
+item_for (system_call name) = some (routine_item (routine_named name))
+item_for panic = some (routine_item Runtime.Panic)
+item_for _ = none
+
+-- ## The executable
+
+pub record HasWord (image : Image) (address n : ℕ) : Type 0 where
+  pub is_word : n < 2 ^ 64
+  pub each : (i : ℕ) → i < 8 → image.bytes (address + i) ≡ some (word_bytes n i)
+
+-- A witness's table has its methods' pointers in the even words, and its parts' tables in the odd
+-- ones. A type's has its size and its alignment.
+pub record HasTables (declarations : Declarations) (image : Image) (start : ℕ) (places : Places)
+    : Type 0 where
+  pub descriptor : (callee : Callee) (address : ℕ)
+      → IsAt start places (descriptor_item callee) address
+      → (code : ℕ) × IsAt start places (function_item callee) code × HasWord image address code
+  pub method : (witness : Concrete) (address : ℕ) (trait : TraitId) (index : ℕ) (callee : Callee)
+      → IsAt start places (table_item witness) address
+      → method_of declarations witness trait index [] ≡ some callee
+      → (origin : ℕ) × Describes start places (to_function origin callee)
+        × HasWord image (address + 16 * index) origin
+  pub part : (witness : Concrete) (address index : ℕ) (own : Concrete)
+      → IsAt start places (table_item witness) address
+      → part_of declarations declarations.limits.max_type_depth witness index ≡ some own
+      → (table : ℕ) × IsAt start places (table_item own) table
+        × HasWord image (address + 16 * index + 8) table
+  -- Nothing that a table's impl declares is too deep.
+  pub has_all : (witness : Concrete) (address : ℕ) (impl : Impl) (index : ℕ)
+      → IsAt start places (table_item witness) address
+      → impl_of declarations witness ≡ some impl
+      → (index < length impl.parts
+          → is_some (part_of declarations declarations.limits.max_type_depth witness index) ≡ true)
+        × ((trait : TraitId)
+            → declares_method witness trait index impl ≡ true
+            → is_some (method_of declarations witness trait index []) ≡ true)
+  pub layout : (ty : Concrete) (address : ℕ) (it : Layout)
+      → IsAt start places (table_item ty) address
+      → layout_of declarations ty ≡ some it
+      → HasWord image address it.size × HasWord image (address + 8) it.align
+  pub differ : (a b : Concrete) (address : ℕ)
+      → IsAt start places (table_item a) address
+      → IsAt start places (table_item b) address
+      → a ≡ b
+
+-- A program in the machine's memory. Its constants start at `linked.start`, and its code follows them.
+pub record Host (linked : Linked) : Type 1 where
+  pub places : Places
+  pub setting : Setting
+  pub is_for_x86 : setting.program.declarations.target ≡ x86_64
+  pub is_not_null : 0 < linked.start
+  pub starts : linked.start ≡ image_start
+  pub places_fit : (item : Item) (offset : ℕ)
+      → places item ≡ some offset
+      → offset < 2 ^ 33 × linked.start + offset + 8 < 2 ^ 47
+  pub has_no_instances : (callee : Callee) → setting.image.instance callee ≡ []
+  pub entry : (routine : Routine) (item : Item) (address : ℕ)
+      → item_for routine ≡ some item
+      → IsAt linked.start places item address
+      → setting.image.entry routine ≡ some address
+  -- The machine rounds the address of a call down to a multiple of 8.
+  pub is_aligned : (routine : Routine) (item : Item) (offset : ℕ)
+      → item_for routine ≡ some item
+      → places item ≡ some offset
+      → (linked.start + offset) % 8 ≡ 0
+  -- Rattle's code never waits here, so that item stands for the routine that divides.
+  pub has_division : (offset : ℕ)
+      → places (routine_item Runtime.Wait) ≡ some offset
+      → ((linked.start + offset) % 8 ≡ 0) × At linked.text division (linked.start + offset)
+  pub static_address : (id : StaticId) (address : ℕ)
+      → IsAt linked.start places (static_item id) address
+      → setting.image.static_address id ≡ address
+  -- A thread local is this far from the thread pointer.
+  pub local_offset : (id : StaticId) (address : ℕ) (it : Layout)
+      → IsAt linked.start places (local_item id) address
+      → layout_of_local setting.program.declarations id ≡ some it
+      → setting.image.thread_local_offset id it.size it.align ≡ some address
+  pub has_tables : HasTables setting.program.declarations setting.image linked.start places
+  -- All of the memory that the machine has for the stack
+  pub has_stack : setting.stack ≡ range (2 ^ 33) (2 ^ 18)
+
+abbrev pub runner_of : {linked : Linked} → Host linked → Runner linked
+runner_of {linked} host = record {
+  abi = solana_abi linked.start host.places;
+  setting = host.setting;
+}

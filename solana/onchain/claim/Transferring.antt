@@ -1,0 +1,368 @@
+-- ./Transfers.antt assumes something of each `Ask` that could be a call that a program made. There is only one such, but for
+-- the memory below the heap. So the assumption asks nothing more than what holds of the call as it was made, and real
+-- calls can meet it. `enough` says so. And `ordinary` says that a token program that just moves an amount, whatever it is,
+-- does what is assumed of a transfer, and what the program checks after it.
+
+from Keeps.Accounts use Quiet, held
+from Keeps.Calls use IsCall
+from Keeps.Transfers use Behaves, Its, Transfers
+from Keeps.Memory use compare, field_read, piece_read, put_else, put_there, read_is, read_length, read_same
+from Keeps.Paying use from_there
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.onchain.specs.Paying use Settled, balance, is_token
+from Rattle.onchain.specs.Calls use
+    CLOCK, CREATE, INVOKE, IsAddress, Payable, Payment, Place, Placed, SYSVAR, bit, clock_words, create_words,
+    invoke_words, joined, restart_words
+from Rattle.onchain.specs.Input use is_set
+from Rattle.onchain.specs.World use Ask, HEAP, INPUT, World, number as number_at, put, read
+from SolanaMachine.Runs use Asked
+from solana.Bytes use bytes-of, field, number, number_bytes, piece
+from solana.Chain use Derivation, Key, Sealed, TOKEN
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The four calls that it is about
+pub data Made : Ask → Type 0 where
+  clock : (w : World) → Made (record { hash = CLOCK; words = joined clock_words; before = w })
+  restart : (w : World) → Made (record { hash = SYSVAR; words = joined restart_words; before = w })
+  creates : (w : World) (asset at bump : ℕ)
+      → IsAddress asset
+      → IsAddress at
+      → Made (record { hash = CREATE; words = joined (create_words asset at bump); before = w })
+  pays : (w : World) (p : Payment)
+      → Payable p
+      → Made (record { hash = INVOKE; words = joined (invoke_words p); before = w })
+
+-- ---- Of one call, there is one `Ask`.
+
+same_memory : {it it' : Ask} {after : World} {call : Asked}
+    → IsCall it after call
+    → IsCall it' after call
+    → (a : ℕ) → HEAP ≤ a → it'.before a ≡ it.before a
+same_memory one other a high = sym (other.before a high) ∙ one.before a high
+
+same_words : {it it' : Ask} {after : World} {call : Asked}
+    → IsCall it after call
+    → IsCall it' after call
+    → length it.words ≡ length it'.words
+    → it.words ≡ it'.words
+same_words {it} {it'} one other long =
+    sym one.sent
+      ∙ sym (read_same {w = it.before} {w' = it'.before} (length it.words) HEAP
+        (λ a high _. same_memory {it = it} {it' = it'} one other a high))
+      ∙ ap (λ n. read it'.before n HEAP) long
+      ∙ other.sent
+
+same_number : (n m : ℕ) → n < 2 ^ 64 → m < 2 ^ 64 → bytes-of 8 n ≡ bytes-of 8 m → n ≡ m
+same_number n m low low' same = sym (number_bytes 8 n low) ∙ ap number same ∙ number_bytes 8 m low'
+
+same_bit : (a b : Bool) → bit a ≡ bit b → a ≡ b
+same_bit true true _ = refl
+same_bit false false _ = refl
+same_bit true false is = absurd (omega is)
+same_bit false true is = absurd (omega is)
+
+-- What the assumption about a transfer says depends on this much of the payment.
+record Same (p q : Payment) : Type 0 where
+  tokens : p.tokens.start ≡ q.tokens.start
+  from : p.from.start ≡ q.from.start
+  from_long : p.from.long ≡ q.from.long
+  to : p.to.start ≡ q.to.start
+  to_long : p.to.long ≡ q.to.long
+  authority : p.authority.start ≡ q.authority.start
+  signs : p.signs ≡ q.signs
+
+abbrev in_words : (at : ℕ) → Payment → List ℕ
+in_words at p = native.List.take 8 (native.List.drop at (joined (invoke_words p)))
+
+same_payment : (p q : Payment)
+    → Payable p
+    → Placed q.tokens × Placed q.from × Placed q.to × Placed q.authority
+    → joined (invoke_words p) ≡ joined (invoke_words q)
+    → Same p q
+same_payment p q may (tokens, from, to, authority) same =
+    let start : (at n m : ℕ) → n ≤ 2 ^ 62 → m ≤ 2 ^ 62 → bytes-of 8 (n + 8) ≡ bytes-of 8 (m + 8) → n ≡ m =
+      λ at n m low low' is. omega only (same_number (n + 8) (m + 8) (omega only low) (omega only low') is) in
+    record {
+      tokens = start 40 _ _ may.tokens.1 tokens.1 (ap (λ l. native.List.take 8 (native.List.drop 40 l)) same);
+      from = start 80 _ _ may.from.1 from.1 (ap (λ l. native.List.take 8 (native.List.drop 80 l)) same);
+      from_long = same_number _ _ may.from.2 from.2 (ap (λ l. native.List.take 8 (native.List.drop 144 l)) same);
+      to = start 96 _ _ may.to.1 to.1 (ap (λ l. native.List.take 8 (native.List.drop 96 l)) same);
+      to_long = same_number _ _ may.to.2 to.2 (ap (λ l. native.List.take 8 (native.List.drop 200 l)) same);
+      authority = start 112 _ _ may.authority.1 authority.1 (ap (λ l. native.List.take 8 (native.List.drop 112 l)) same);
+      signs = same_bit p.signs q.signs
+        (same_number _ _ (small p.signs) (small q.signs) (ap (λ l. native.List.take 8 (native.List.drop 32 l)) same));
+    }
+  where
+    small : (b : Bool) → bit b < 2 ^ 64
+    small true = omega
+    small false = omega
+
+same_transfer : (p q : Payment) {given before after : World}
+    → Same p q
+    → Transfers p given before after
+    → Transfers q given before after
+same_transfer p q {given} {before} {after} S T = record {
+  others = λ a high not_from not_to.
+    T.others a high (λ its. not_from (moved p.from q.from S.from S.from_long a its))
+      (λ its. not_to (moved p.to q.to S.to S.to_long a its));
+  keeps_from = λ m a closed.
+    subst (λ s. Sealed TOKEN m a (held after s)) S.from
+      (T.keeps_from m a (subst (λ s. Sealed TOKEN m a (held before s)) (sym S.from) closed));
+  keeps_to = λ m a closed.
+    subst (λ s. Sealed TOKEN m a (held after s)) S.to
+      (T.keeps_to m a (subst (λ s. Sealed TOKEN m a (held before s)) (sym S.to) closed));
+  signed = λ none_signs m a closed.
+    subst (λ s. (read before 32 (s + 8) ≡ a) × (is_set (given (s + 1)) ≡ true)) S.authority
+      (T.signed (S.signs ∙ none_signs) m a (subst (λ s. Sealed TOKEN m a (held before s)) (sym S.from) closed));
+}
+  where
+    moved : (a b : Place) → a.start ≡ b.start → a.long ≡ b.long → (at : ℕ) → Its before a at → Its before b at
+    moved a b start long at (token, inside) =
+        (ap (λ s. read before 32 (s + 40)) (sym start) ∙ token, elim inside [
+          | inl (low, high) ↦ inl (omega only (start, low), omega only (start, high))
+          | inr (low, high) ↦ inr (omega only (start, low), omega only (start, long, high))
+        ])
+
+-- ---- What is assumed of the call that was made is enough for each `Ask` that could be it.
+
+pub enough : {id : Key} {derive : Derivation} {now : ℕ} {given : World} {it it' : Ask} {after : World} {call : Asked}
+    → Made it
+    → IsCall it after call
+    → IsCall it' after call
+    → Behaves id derive now given it after
+    → Behaves id derive now given it' after
+enough {id} {derive} {now} {given} {it} {it'} {after} {call} made one other B = go made one B
+  where
+    still : {it : Ask} → IsCall it after call → Quiet it.before after → Quiet it'.before after
+    still one quiet a high = quiet a high ∙ sym (same_memory one other a (omega only high))
+
+    go : {it : Ask} → Made it → IsCall it after call → Behaves id derive now given it after → Behaves id derive now given it' after
+    go {it} (clock w) one B =
+        let hash : CLOCK ≡ it'.hash = one.hash ∙ sym other.hash in
+        let (time, quiet) = B.clock refl refl in
+        record {
+          clock = λ _ _. (time, still one quiet);
+          restart = λ is. absurd (omega only (hash, is));
+          derives = λ asset at bump is. absurd (omega only (hash, is));
+          transfers = λ p is. absurd (omega only (hash, is));
+        }
+    go (restart w) one B =
+        let hash : SYSVAR ≡ it'.hash = one.hash ∙ sym other.hash in
+        record {
+          clock = λ is. absurd (omega only (hash, is));
+          restart = λ _ _. still one (B.restart refl refl);
+          derives = λ asset at bump is. absurd (omega only (hash, is));
+          transfers = λ p is. absurd (omega only (hash, is));
+        }
+    go (creates w asset at bump asset_in at_in) one B =
+        let hash : CREATE ≡ it'.hash = one.hash ∙ sym other.hash in
+        record {
+          clock = λ is. absurd (omega only (hash, is));
+          restart = λ is. absurd (omega only (hash, is));
+          derives = λ asset' at' bump' _ asset_in' at_in' is runs.
+            let same : joined (create_words asset at bump) ≡ joined (create_words asset' at' bump') =
+              same_words one other (ap length (sym is)) ∙ is in
+            let same_asset : asset ≡ asset' =
+              same_number _ _ (omega only (asset_in.1)) (omega only (asset_in'.1)) (ap (λ l. native.List.take 8 (native.List.drop 56 l)) same) in
+            let same_at : at ≡ at' =
+              same_number _ _ (omega only (at_in.1)) (omega only (at_in'.1)) (ap (λ l. native.List.take 8 (native.List.drop 16 l)) same) in
+            let same_bump : bump ≡ bump' = ap (λ l. get_or l 93 0) same in
+            let there : (a : ℕ) → INPUT ≤ a → read it'.before 32 a ≡ read w 32 a =
+              λ a high. read_same {w = w} {w' = it'.before} 32 a (λ b low _. same_memory one other b (omega only (high, low))) in
+            let runs_it : read w 32 at ≡ id = sym (there at at_in.0) ∙ ap (read it'.before 32) same_at ∙ runs in
+            let (is_one, quiet) = B.derives asset at bump refl asset_in at_in refl runs_it in
+            (ap₂ derive (there asset' asset_in'.0 ∙ ap (read w 32) (sym same_asset)) (sym same_bump) ∙ is_one, still one quiet);
+          transfers = λ p is. absurd (omega only (hash, is));
+        }
+    go (pays w p may) one B =
+        let hash : INVOKE ≡ it'.hash = one.hash ∙ sym other.hash in
+        record {
+          clock = λ is. absurd (omega only (hash, is));
+          restart = λ is. absurd (omega only (hash, is));
+          derives = λ asset at bump is. absurd (omega only (hash, is));
+          transfers = λ q _ placed is token.
+            let same : Same p q =
+              same_payment p q may placed (same_words one other (ap length (sym is)) ∙ is) in
+            let tokens_in = may.tokens.0 in
+            let its_token : read w 32 (p.tokens.start + 8) ≡ TOKEN =
+              ap (λ s. read w 32 (s + 8)) same.tokens
+                ∙ sym (read_same {w = w} {w' = it'.before} 32 (q.tokens.start + 8)
+                  (λ b low _. same_memory one other b (omega only (low, placed.0.0)))) ∙ token in
+            from_there q {w = given} {before = it'.before} {before' = w} {after = after} placed.1.0 placed.2.0 placed.3.0
+              (λ a high. sym (same_memory one other a (omega only high)))
+              (same_transfer p q same (B.transfers p refl (may.tokens, may.from, may.to, may.authority) refl its_token));
+        }
+
+-- ---- An ordinary transfer
+
+-- A token account whose balance alone changes is as sealed as before.
+kept : {w w' : World} (s : ℕ) (mint authority : Key)
+    → ((a : ℕ) → s ≤ a → a < s + 253 → (a < s + 152) ⊎ (s + 160 ≤ a) → w' a ≡ w a)
+    → Sealed TOKEN mint authority (held w s)
+    → Sealed TOKEN mint authority (held w' s)
+kept {w} {w'} s mint authority same closed =
+    let long : number_at w (s + 80) ≡ 165 = sym (read_length w (number_at w (s + 80)) (s + 88)) ∙ closed.size in
+    let long' : number_at w' (s + 80) ≡ 165 =
+      ap (field 8 0) (read_same {w = w} {w' = w'} 8 (s + 80) (λ a low high. same a (omega only low) (omega only high) (inl (omega only high)))) ∙ long in
+    let was = subst (λ n. Sealed TOKEN mint authority (record { owner = read w 32 (s + 40); funded = (held w s).funded; bytes = read w n (s + 88) })) long closed in
+    subst (λ n. Sealed TOKEN mint authority (record { owner = read w' 32 (s + 40); funded = (held w' s).funded; bytes = read w' n (s + 88) })) (sym long') record {
+      owner = there 40 32 (inl omega) omega ∙ was.owner;
+      size = read_length w' 165 (s + 88);
+      initialized = subst (λ n. 0 < n) (sym (fields 1 108 (inr omega) omega)) was.initialized;
+      of-mint = pieces 0 32 (inl omega) omega ∙ was.of-mint;
+      held = pieces 32 32 (inl omega) omega ∙ was.held;
+      no-delegate = fields 4 72 (inr omega) omega ∙ was.no-delegate;
+      no-closer = fields 4 129 (inr omega) omega ∙ was.no-closer;
+    }
+  where
+    there : (at n : ℕ) → (at + n ≤ 152) ⊎ (160 ≤ at) → at + n ≤ 253 → read w' n (s + at) ≡ read w n (s + at)
+    there at n beside inside = read_same {w = w} {w' = w'} n (s + at) λ a low high.
+        same a (omega only low) (omega only (high, inside)) (elim beside [
+          | inl before ↦ inl (omega only (high, before))
+          | inr after ↦ inr (omega only (low, after))
+        ])
+
+    further : (at n : ℕ) → (at + n ≤ 64) ⊎ (72 ≤ at) → at + n ≤ 165 → read w' n (s + 88 + at) ≡ read w n (s + 88 + at)
+    further at n beside inside =
+        let place : s + 88 + at ≡ s + (88 + at) = omega in
+        rw place (there (88 + at) n (elim beside [
+          | inl before ↦ inl (omega only before)
+          | inr after ↦ inr (omega only after)
+        ]) (omega only inside))
+
+    pieces : (at n : ℕ) → (at + n ≤ 64) ⊎ (72 ≤ at) → at + n ≤ 165
+        → piece at n (read w' 165 (s + 88)) ≡ piece at n (read w 165 (s + 88))
+    pieces at n beside inside =
+        piece_read w' 165 (s + 88) at n inside ∙ further at n beside inside ∙ sym (piece_read w 165 (s + 88) at n inside)
+
+    fields : (n at : ℕ) → (at + n ≤ 64) ⊎ (72 ≤ at) → at + n ≤ 165
+        → field n at (read w' 165 (s + 88)) ≡ field n at (read w 165 (s + 88))
+    fields n at beside inside =
+        field_read w' 165 (s + 88) at n inside ∙ ap (field n 0) (further at n beside inside)
+          ∙ sym (field_read w 165 (s + 88) at n inside)
+
+-- Two token accounts apart from each other, and an amount that the first one has
+pub record Ordinary (p : Payment) (given before : World) : Type 0 where
+  pub from : Placed p.from
+  pub to : Placed p.to
+  pub apart : (p.from.start + 253 ≤ p.to.start) ⊎ (p.to.start + 253 ≤ p.from.start)
+  pub owned : (read before 32 (p.from.start + 40) ≡ TOKEN) × (read before 32 (p.to.start + 40) ≡ TOKEN)
+  pub long : (p.from.long ≡ 165) × (p.to.long ≡ 165)
+  pub tokens : is_token before p.from × is_token before p.to
+  -- The balances after it are numbers of 64 bits.
+  pub enough : p.amount ≤ balance before p.from
+  pub least : balance before p.from < 2 ^ 64
+  pub most : balance before p.to + p.amount < 2 ^ 64
+  -- The token program checks who signs.
+  pub signed : p.signs ≡ false
+      → (mint authority : Key)
+      → Sealed TOKEN mint authority (held before p.from.start)
+      → (read before 32 (p.authority.start + 8) ≡ authority) × (is_set (given (p.authority.start + 1)) ≡ true)
+
+abbrev pub paid_out : Payment → World → World
+paid_out p w = put (p.from.start + 152) (bytes-of 8 (balance w p.from - p.amount)) w
+
+abbrev pub moving : Payment → World → World
+moving p w = put (p.to.start + 152) (bytes-of 8 (balance w p.to + p.amount)) (paid_out p w)
+
+pub ordinary : (p : Payment) (given before : World)
+    → Ordinary p given before
+    → Transfers p given before (moving p before) × Settled before (moving p before) p
+ordinary p given w O =
+    (record {
+      others = λ a high not_from not_to.
+        same a (elim (within p.from a) [
+          | inl far ↦ far
+          | inr (low, near) ↦ absurd (not_from (O.owned.0, inr (omega only low, omega only (near, O.long.0))))
+        ]) (elim (within p.to a) [
+          | inl far ↦ far
+          | inr (low, near) ↦ absurd (not_to (O.owned.1, inr (omega only low, omega only (near, O.long.1))))
+        ]);
+      keeps_from = λ m a closed. kept {w = w} {w' = after} p.from.start m a
+        (λ b low high far. same b far (elim O.apart [
+          | inl first ↦ inl (omega only (first, high))
+          | inr last ↦ inr (omega only (last, low))
+        ])) closed;
+      keeps_to = λ m a closed. kept {w = w} {w' = after} p.to.start m a
+        (λ b low high far. same b (elim O.apart [
+          | inl first ↦ inr (omega only (first, low))
+          | inr last ↦ inl (omega only (last, high))
+        ]) far) closed;
+      signed = O.signed;
+    },
+    record {
+      tokens = (O.tokens.0, O.tokens.1, size_from ∙ O.tokens.0, size_to ∙ O.tokens.1);
+      took = omega only (new_from, O.enough);
+      brought = new_to;
+    })
+  where
+    after : World
+    after = moving p w
+
+    split : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    split a b = elim (compare a b) [
+      | inl is ↦ inr (omega only is)
+      | inr (inl low) ↦ inl low
+      | inr (inr high) ↦ inr (omega only high)
+    ]
+
+    within : (q : Place) (a : ℕ)
+        → ((a < q.start + 152) ⊎ (q.start + 160 ≤ a)) ⊎ ((q.start + 152 ≤ a) × (a < q.start + 160))
+    within q a = elim (split a (q.start + 152)) [
+      | inl low ↦ inl (inl low)
+      | inr low ↦ elim (split a (q.start + 160)) [
+        | inl near ↦ inr (low, near)
+        | inr high ↦ inl (inr high)
+      ]
+    ]
+
+    same : (a : ℕ)
+        → (a < p.from.start + 152) ⊎ (p.from.start + 160 ≤ a)
+        → (a < p.to.start + 152) ⊎ (p.to.start + 160 ≤ a)
+        → after a ≡ w a
+    same a far_from far_to =
+        put_else (p.to.start + 152) (bytes-of 8 (balance w p.to + p.amount)) (paid_out p w) a (eight p.to far_to)
+          ∙ put_else (p.from.start + 152) (bytes-of 8 (balance w p.from - p.amount)) w a (eight p.from far_from)
+      where
+        eight : (q : Place) → (a < q.start + 152) ⊎ (q.start + 160 ≤ a) → (a < q.start + 152) ⊎ (q.start + 152 + 8 ≤ a)
+        eight q (inl low) = inl low
+        eight q (inr high) = inr (omega only high)
+
+    size_from : number_at after (p.from.start + 80) ≡ number_at w (p.from.start + 80)
+    size_from = ap (field 8 0) (read_same {w = w} {w' = after} 8 (p.from.start + 80)
+        (λ b low high. same b (inl (omega only high)) (elim O.apart [
+          | inl first ↦ inl (omega only (first, high))
+          | inr last ↦ inr (omega only (last, low))
+        ])))
+
+    size_to : number_at after (p.to.start + 80) ≡ number_at w (p.to.start + 80)
+    size_to = ap (field 8 0) (read_same {w = w} {w' = after} 8 (p.to.start + 80)
+        (λ b low high. same b (elim O.apart [
+          | inl first ↦ inr (omega only (first, low))
+          | inr last ↦ inl (omega only (last, high))
+        ]) (inl (omega only high))))
+
+    -- A number that was just written is there.
+    is_new : (s n : ℕ) (u : World) → n < 2 ^ 64 → number_at (put s (bytes-of 8 n) u) s ≡ n
+    is_new s n u small =
+        ap (field 8 0) (read_is (put s (bytes-of 8 n) u) (bytes-of 8 n) s
+          (λ k few.
+            put_there s (bytes-of 8 n) u (s + k) omega (omega only few)
+              ∙ ap (λ i. get_or (bytes-of 8 n) i 0) omega))
+          ∙ number_bytes 8 n small
+
+    new_to : balance after p.to ≡ balance w p.to + p.amount
+    new_to = is_new (p.to.start + 152) _ (paid_out p w) O.most
+
+    new_from : balance after p.from ≡ balance w p.from - p.amount
+    new_from =
+        ap (field 8 0) (read_same {w = paid_out p w} {w' = after} 8 (p.from.start + 152)
+          (λ b low high. put_else (p.to.start + 152) (bytes-of 8 (balance w p.to + p.amount)) (paid_out p w) b (elim O.apart [
+            | inl first ↦ inl (omega only (first, high))
+            | inr last ↦ inr (omega only (last, low))
+          ])))
+          ∙ is_new (p.from.start + 152) _ w (omega only (O.least))

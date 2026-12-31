@@ -1,0 +1,22 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== nothing updates the cache
+    reaches_then (by_cache depth is_word has_frame chosen safe next) a b =
+        by_cache depth is_word has_frame chosen safe
+          λ tables cpu others went. reaches_then (next tables cpu others went) a omega
+---- becomes
+
+==== nothing is atomic
+    reaches_then (by_atomic is_at in_sync safe next) a b =
+        by_atomic is_at in_sync safe λ before after thread memory cpu first performed went second.
+          let one = synchronizes_counts first in
+          let two = synchronizes_counts second in
+          reaches_then (next before after thread memory cpu first performed went second)
+            (omega (one.0, two.0)) (omega (one.1, two.1))
+---- becomes
+
+==== the names
+from RattleMiniProof.Sequential.Simulation use Reaches, State, Synchronizes, aborts, arrives, assumes, by_atomic, by_cache, by_finding, by_instruction, by_memory, by_routine, by_step, faults, panics, synchronizes
+---- becomes
+from RattleMiniProof.Sequential.Simulation use Reaches, State, Synchronizes, aborts, arrives, assumes, by_finding, by_instruction, by_memory, by_routine, by_step, faults, panics, synchronizes

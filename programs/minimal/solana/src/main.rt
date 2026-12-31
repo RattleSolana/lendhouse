@@ -1,0 +1,99 @@
+//! The lending circle for Solana. `specs/` says what it does there; `../../../solana/onchain` has Solana's side of it.
+//!
+//! It reads the accounts, asks for the time, has `minimal` decide, has the token program move the tokens, checks that
+//! they moved, and writes the circle.
+
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use accounts::bytes::Key;
+use accounts::view::View;
+use minimal::codes;
+use minimal::layout::SIZE;
+use minimal::program::run;
+use onchain::calls::{clock, vault_authority};
+use onchain::input::{self, Head, NO_HEAD};
+use onchain::paying::{transfer, WRONG_ACCOUNT};
+use onchain::views::views;
+
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { from Rattle.minimal_solana.specs use Did, Exits, answered, asks_address, finish };
+ghost { from Rattle.minimal.specs use maybe };
+ghost { from Rattle.onchain.specs.Calls use AllFine, IsAddress };
+ghost { from Rattle.onchain.specs.Shown use Based, shown };
+ghost { from Rattle.onchain.specs.Steps use Leads };
+ghost { from Rattle.std.specs.System.Io use Own };
+ghost { from RattleDescriptions.Io.Sessions use all_calls };
+ghost { from solana.Transfer use Effects as Changes };
+ghost { from native.List use length };
+ghost { from std.List use [], map };
+
+/// Nothing here allocates.
+#[global_allocator]
+static HEAP: heapless::Nothing = heapless::Nothing;
+
+/// The most accounts that an instruction may name
+const MAX_ACCOUNTS: usize = 6;
+/// Where the token program stands
+const TOKENS: usize = 5;
+/// More than the longest instruction
+const MAX_INSTRUCTION: usize = 128;
+
+/// For a new circle, the address of its vaults' authority
+fn authority(heads: &[Head], data: &[u8], program: usize) -> Result<Option<Key>, u64>
+    requires { Based heads.now × (0 < length heads.now) × IsAddress program }
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures io {
+        AllFine io.new
+        × ((k : _) → result ≡ Ok k
+          → Leads io.old io.new (asks_address (map shown heads.now) «data».now program)
+            (λ answers s. maybe (λ k. k) k ≡ answered «data».now answers s))
+    }
+{
+    if data.len() == 106 && data[0] == 0 {
+        Ok(Some(vault_authority(heads[0].place.start + 8, program, data[105])?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn process() -> Result<(), u64>
+    requires io { [] ≡ io.old }
+    always io { Own AllFine io.log }
+    ensures io { AllFine io.new × (result ≡ Ok tt → (e : Changes) × Leads [] io.new (finish e) (Did e)) }
+{
+    let mut heads = [NO_HEAD; MAX_ACCOUNTS];
+    let (count, at) = input::heads(&mut heads)?;
+    if count == 0 {
+        return Err(WRONG_ACCOUNT);
+    }
+    let heads = &heads[..count];
+    let mut contents = [[0; SIZE]; MAX_ACCOUNTS];
+    input::contents(heads, &mut contents)?;
+    let mut data = [0; MAX_INSTRUCTION];
+    let mut program = [0; 32];
+    let long = input::instruction(at, &mut data, &mut program)?;
+    let data = &data[..long];
+    let (_, now) = clock()?;
+    let authority = authority(heads, data, at + 8 + long)?;
+
+    let nobody = View { key: &program, owner: &program, signer: false, writable: false, lamports: 0, data: &[] };
+    let mut circle = [0; SIZE];
+    let accounts = views::<MAX_ACCOUNTS, SIZE>(heads, &contents, nobody);
+    let moved = run(&program, authority, now, &accounts[..count], data, &mut circle)?;
+
+    transfer(heads, TOKENS, moved)?;
+    onchain::write(heads[0].place.start + 88, &circle)
+}
+
+#[never_panics]
+fn main() -> u8
+    always io { Own AllFine io.log }
+    ensures io { Exits result (all_calls io.log) }
+{
+    match process() {
+        Ok(()) => 0,
+        Err(code) => if 0 < code && code < 256 { code as u8 } else { 255 },
+    }
+}

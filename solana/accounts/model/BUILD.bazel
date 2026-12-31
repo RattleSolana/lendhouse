@@ -1,0 +1,10 @@
+load("@rattle//bazel:antt.bzl", "antt_library")
+
+antt_library(
+    name = "model",
+    project = "antt-project.bazel.json",  # the other one mounts paths outside of the sandbox
+    visibility = ["//visibility:public"],
+    deps = [
+        "//kernel/model",
+    ],
+)

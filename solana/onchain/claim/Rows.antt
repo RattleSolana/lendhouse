@@ -1,0 +1,14 @@
+-- Rows of bytes that are the same have the same parts.
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from native.List use drop, get_or, length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, ◌≡◌
+
+-- The parts of a row, if the first ones are as long
+pub split : (a b c d : List ℕ) → length a ≡ length b → a ++ c ≡ b ++ d → (a ≡ b) × (c ≡ d)
+split [] [] c d _ is = (refl, is)
+split [] (_ ∷ _) c d long _ = absurd (omega long)
+split (_ ∷ _) [] c d long _ = absurd (omega long)
+split (x ∷ a) (y ∷ b) c d long is =
+    let (rest, last) = split a b c d (omega only long) (ap (drop 1) is) in
+    (ap₂ ◌∷◌ (ap (λ l. get_or l 0 0) is) rest, last)

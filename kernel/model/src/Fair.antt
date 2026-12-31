@@ -1,0 +1,601 @@
+-- Properties 3 and 4 of docs/kernel.md §12: what lenders have for each share never falls,
+-- except in a write-off, which takes what the portfolio owed, and at the exit also for a flag.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from native.Nat use
+    add-mul, div-mul-le_self, le_refl, le_trans, mul-add, mul-div-le, mul-le-mul_left,
+    mul-le-mul_right, mul-sub, mul_assoc, mul_comm, mul_right_comm
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Lists use some_injective
+from lendhouse.Spec use
+    DEAD, Entry, MAX-INDEX, ONE, Op, Payment, Pool, Portfolio, Quote, World, accrue, accruePool, addDebt, amountIn,
+    borrow, borrows, ceilDiv, deposit, deposits, donate-listing, donate-pool, dropDebt, entryBook, exitBook,
+    grossBook, isEmpty, leave, lend, liquidates, mark, marks, only, open-portfolio, open-stake, owed-by, owedAt,
+    owing, pay, payIn, put, quote-listing, quote-pool, redeem, redeems, reflag, repay, repays, roomier, settle, step,
+    supplies, supply, sureBook, tick, wantsFlag, withdraw, withdraws, writeDown, writeOff
+from lendhouse.Arith use ceilDiv_bounds
+from lendhouse.Inv use Inv, accrue_pres, accrued
+from lendhouse.Ops use
+    Liquidated, Within, after-liquidation, at_update, bind_spec, cleared_le, entry_le, guard_spec, owes_false,
+    owes_true, payIn_moves, pay_worth, seizure_le, sumOf_empty, takeOut_moves, traded, within, within_moves,
+    writeOff_moves
+from lendhouse.Books use
+    Reserved, accrue_books, entry_redeem, entry_supply, exit_le_entry, exit_redeem, exit_supply, lent_books,
+    moved_books, paid_books, writeDown_books, writeDown_exit
+
+-- `book / shares` is no lower for `b'` than for `b`, once `loss` is added back.
+abbrev pub Keeps : (Pool → ℕ) → Pool → ℕ → Pool → Type 0
+Keeps book b loss b' = book b * b'.shares ≤ (book b' + loss) * b.shares
+
+pub record Fair (b b' : Pool) : Type 0 where
+  pub entry : Keeps entryBook b 0 b'
+  pub exit : Keeps exitBook b 0 b'
+
+-- With the shares as they were, the books alone count.
+pub keeps_books : (book : Pool → ℕ) (b b' : Pool) (loss : ℕ)
+    → b'.shares ≡ b.shares
+    → book b ≤ book b' + loss
+    → Keeps book b loss b'
+keeps_books book b b' loss same h = omega (ap (λ n. book b * n) same, mul-le-mul_right b.shares h)
+
+-- Lenders
+
+-- Shares minted for `a` atoms, when the pool is worth `N`, are worth no more than `a`.
+fair_mint : (a s E N : ℕ) → N ≤ E → N * (s + a * s / ceilDiv E ONE) ≤ (N + a * ONE + 0) * s
+fair_mint a s E N le =
+    let c : ℕ = ceilDiv E ONE in
+    let n : ℕ = a * s / c in
+    let up : N ≤ c * ONE = omega (le, (ceilDiv_bounds E ONE omega).0) in
+    let one : N * n ≤ c * ONE * n = mul-le-mul_right n up in
+    let two : c * n * ONE ≤ a * s * ONE = mul-le-mul_right ONE (mul-div-le (a * s) c) in
+    let swap : c * ONE * n ≡ c * n * ONE = mul_right_comm c ONE n in
+    let swap' : a * ONE * s ≡ a * s * ONE = mul_right_comm a ONE s in
+    rw (mul-add N s n, add-mul (N + a * ONE) 0 s, add-mul N (a * ONE) s) omega
+
+-- What `n` shares of `s` are paid from a pool worth at least `N` is no more than their part.
+fair_burn : (n s E N out : ℕ)
+    → E ≤ N
+    → out ≡ n * (E / ONE) / s
+    → N * (s - n) ≤ (N - out * ONE + 0) * s
+fair_burn n s E N out le is =
+    let a : out * s ≤ n * (E / ONE) = rw is (div-mul-le_self (n * (E / ONE)) s) in
+    let b : out * s * ONE ≤ n * (E / ONE) * ONE = mul-le-mul_right ONE a in
+    let c : n * (E / ONE * ONE) ≤ n * N =
+      mul-le-mul_left n (omega (div-mul-le_self E ONE, le)) in
+    let swap : out * ONE * s ≡ out * s * ONE = mul_right_comm out ONE s in
+    omega (b, c, swap, mul_assoc n (E / ONE) ONE, mul-sub N s n, mul_comm n N,
+      mul_comm (N - out * ONE + 0) s, mul-sub s N (out * ONE), mul_comm s N,
+      mul_comm s (out * ONE))
+
+-- From before the accrual
+pub after_accrual : (c : Bool) (now : ℕ) (b b' : Pool)
+    → b.index ≤ MAX-INDEX
+    → b.cut ≤ 5000
+    → Fair (cond c (accruePool now b) b) b'
+    → Fair b b'
+after_accrual c now b b' le cut f =
+    let a = accrue_books c now b le cut in
+    record {
+      entry = one entryBook a.0 a.2 f.entry;
+      exit = one exitBook a.1 a.2 f.exit;
+    }
+  where
+    one : (book : Pool → ℕ)
+        → book b ≤ book (cond c (accruePool now b) b)
+        → (cond c (accruePool now b) b).shares ≡ b.shares
+        → Keeps book (cond c (accruePool now b) b) 0 b'
+        → Keeps book b 0 b'
+    one book up same k =
+        le_trans (mul-le-mul_right b'.shares up)
+          (omega (k, ap (λ n. (book b' + 0) * n) same))
+
+pub same_fair : (b : Pool) → Fair b b
+same_fair b = record {
+  entry = keeps_books entryBook b b 0 refl omega;
+  exit = keeps_books exitBook b b 0 refl omega;
+}
+
+pub supply_fair : (i a least : ℕ) {w w' : World} (k : ℕ)
+    → Inv w
+    → supply w i a least ≡ some w'
+    → 0 < (w.pools k).shares
+    → Fair (w.pools k) (w'.pools k)
+unfolding supply
+supply_fair i a least {w = w0} k I h some-shares =
+    let s = bind_spec (get_elem? w0.stakes i) _ h in
+    let g = guard_spec _ s.2 in
+    let w : World = accrue (only s.0.pool) w0 in
+    let I1 : Inv w = accrue_pres (only s.0.pool) w0 I in
+    rw (sym (some_injective g.1))
+      (at_update (λ j b'. 0 < (w0.pools j).shares → Fair (w0.pools j) b') w.pools s.0.pool _ k
+        (λ pos. after_accrual (only s.0.pool s.0.pool) w0.now (w0.pools s.0.pool) _
+            (I.to-max s.0.pool) (I.reserve s.0.pool).cut
+            (minted (w.pools s.0.pool) (eqb (w.pools s.0.pool).shares 0)
+              (later (w.pools s.0.pool)
+                (omega (pos, (accrued (only s.0.pool s.0.pool) w0.now (w0.pools s.0.pool)).shares)))
+              (I1.reserve s.0.pool)))
+        (λ _ _. after_accrual (only s.0.pool k) w0.now (w0.pools k) _ (I.to-max k) (I.reserve k).cut (same_fair _))
+        some-shares)
+  where
+    later : (b : Pool) → 0 < b.shares → eqb b.shares 0 ≡ false
+    later b pos = grind_qf
+
+    minted : (b : Pool) (first : Bool)
+        → first ≡ false
+        → Reserved b
+        → Fair b (record b {
+          cash = b.cash + a;
+          shares =
+              cond first a
+                (b.shares + cond first (a - DEAD) (a * b.shares / ceilDiv (entryBook b) ONE));
+          room = roomier b.room a;
+          vault = b.vault + a;
+        })
+    minted b true e R = absurd grind_qf
+    minted b false e R = record {
+      entry =
+          rw (entry_supply b a _ _ (b.vault + a) R)
+            (fair_mint a b.shares (entryBook b) (entryBook b) (le_refl _));
+      exit =
+          rw (exit_supply b a _ _ (b.vault + a) R)
+            (fair_mint a b.shares (entryBook b) (exitBook b) (exit_le_entry b));
+    }
+
+pub redeem_fair : (i n least : ℕ) {w w' : World} (k : ℕ)
+    → Inv w
+    → redeem w i n least ≡ some w'
+    → Fair (w.pools k) (w'.pools k)
+unfolding redeem
+redeem_fair i n least {w = w0} k I h =
+    let s = bind_spec (get_elem? w0.stakes i) _ h in
+    let g = guard_spec _ s.2 in
+    let w : World = accrue (only s.0.pool) w0 in
+    rw (sym (some_injective g.1))
+      (at_update (λ j b'. Fair (w0.pools j) b') w.pools s.0.pool _ k
+        (after_accrual (only s.0.pool s.0.pool) w0.now (w0.pools s.0.pool) _ (I.to-max s.0.pool) (I.reserve s.0.pool).cut
+          (burnt (w.pools s.0.pool) _ refl grind_qf))
+        (λ _. after_accrual (only s.0.pool k) w0.now (w0.pools k) _ (I.to-max k) (I.reserve k).cut (same_fair _)))
+  where
+    burnt : (b : Pool) (out : ℕ)
+        → out ≡ n * (exitBook b / ONE) / b.shares
+        → out ≤ b.cash
+        → Fair b
+          (record b { cash = b.cash - out; shares = b.shares - n; room = b.room - out; vault = b.vault - out })
+    burnt b out is le = record {
+      entry =
+          rw (entry_redeem b out (b.shares - n) _ (b.vault - out) le)
+            (fair_burn n b.shares (exitBook b) (entryBook b) out (exit_le_entry b) is);
+      exit =
+          rw (exit_redeem b out (b.shares - n) _ (b.vault - out) le)
+            (fair_burn n b.shares (exitBook b) (exitBook b) out (le_refl _) is);
+    }
+
+-- Borrowers
+
+pub books_fair : (b b' : Pool)
+    → b'.shares ≡ b.shares
+    → (entryBook b ≤ entryBook b') × (exitBook b ≤ exitBook b')
+    → Fair b b'
+books_fair b b' same up = record {
+  entry = keeps_books entryBook b b' 0 same (omega up.0);
+  exit = keeps_books exitBook b b' 0 same (omega up.1);
+}
+
+pub lend_fair : (w : World) (k a s j : ℕ)
+    → a ≤ (w.pools k).cash
+    → a * ONE ≤ s * (w.pools k).index
+    → Fair (w.pools j) ((lend w k a s).pools j)
+lend_fair w k a s j le worth =
+    at_update (λ j b'. Fair (w.pools j) b') w.pools k _ j
+      (books_fair (w.pools k) _ refl (lent_books (w.pools k) a s _ _ le worth)) λ _. same_fair _
+
+pub borrow_fair : (i slot n a : ℕ) {w w' : World} (k : ℕ)
+    → Inv w
+    → borrow w i slot n a ≡ some w'
+    → Fair (w.pools k) (w'.pools k)
+unfolding borrow
+borrow_fair i slot n a {w = w0} k I h =
+    let p = bind_spec (get_elem? w0.portfolios i) _ h in
+    let which : ℕ → Bool = λ j. owed-by p.0 j || only n j in
+    let w : World = accrue which w0 in
+    let s : ℕ = ceilDiv (a * ONE) (w.pools n).index in
+    let debts = bind_spec (put p.0.debts slot n s) _ p.2 in
+    let g = guard_spec _ debts.2 in
+    let from : ONE ≤ (w.pools n).index = (accrue_pres which w0 I).from-one n in
+    rw (sym (some_injective g.1))
+      (after_accrual (which k) w0.now (w0.pools k) _ (I.to-max k) (I.reserve k).cut
+        (lend_fair w n a s k grind_qf (ceilDiv_bounds (a * ONE) (w.pools n).index omega).0))
+
+pub payIn_fair : (w : World) (fl : Bool) (e : Entry) (limit k : ℕ)
+    → e.amount ≤ cond fl (w.pools e.asset).flagged (w.pools e.asset).performing
+    → ONE ≤ (w.pools e.asset).index
+    → Fair (w.pools k)
+      ((payIn w fl e (pay (w.pools e.asset).index e.amount limit)).pools k)
+unfolding pay owedAt
+payIn_fair w fl e limit k le from =
+    let b : Pool = w.pools e.asset in
+    let r : Payment = pay b.index e.amount limit in
+    at_update (λ j b'. Fair (w.pools j) b') w.pools e.asset _ k
+      (books_fair b _ (same-shares fl r.cleared b)
+        (paid_books fl b r.cleared r.cost _ _ (le_trans (cleared_le b.index e.amount limit from) le)
+          (ceilDiv_bounds (r.cleared * b.index) ONE omega).0))
+      λ _. same_fair _
+  where
+    same-shares : (fl : Bool) (n : ℕ) (b : Pool) → (dropDebt fl n b).shares ≡ b.shares
+    same-shares true n b = refl
+    same-shares false n b = refl
+
+-- A debt entry of `p` is part of the bucket that `p`'s flag names.
+pub entry_in_bucket : {w : World} (p : Portfolio) (slot : ℕ) (e : Entry)
+    → Within w p
+    → get_elem? p.debts slot ≡ some e
+    → e.amount ≤ cond p.flag (w.pools e.asset).flagged (w.pools e.asset).performing
+entry_in_bucket {w} p slot e W at = go p.flag refl
+  where
+    part : e.amount ≤ owing e.asset p
+    part = entry_le p.debts slot e at
+
+    go : (fl : Bool)
+        → p.flag ≡ fl
+        → e.amount ≤ cond fl (w.pools e.asset).flagged (w.pools e.asset).performing
+    go true f = omega (part, W.flagged e.asset, (owes_true e.asset p f).0)
+    go false f = omega (part, W.performing e.asset, (owes_false e.asset p f).1)
+
+pub repay_fair : (i slot limit : ℕ) {w w' : World} (k : ℕ)
+    → Inv w
+    → repay w i slot limit ≡ some w'
+    → Fair (w.pools k) (w'.pools k)
+unfolding repay
+repay_fair i slot limit {w = w0} k I h =
+    let p = bind_spec (get_elem? w0.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    let g = guard_spec _ e.2 in
+    let w : World = accrue (only e.0.asset) w0 in
+    let I1 = accrue_pres (only e.0.asset) w0 I in
+    rw (sym (some_injective g.1))
+      (after_accrual (only e.0.asset k) w0.now (w0.pools k) _ (I.to-max k) (I.reserve k).cut
+        (payIn_fair w p.0.flag e.0 limit k (entry_in_bucket p.0 slot e.0 (within I1 p.1) e.1)
+          (I1.from-one e.0.asset)))
+
+-- Flags
+
+pub owing_in_bucket : {w : World} (p : Portfolio) (k : ℕ)
+    → Within w p
+    → owing k p ≤ cond p.flag (w.pools k).flagged (w.pools k).performing
+owing_in_bucket {w} p k W = go p.flag refl
+  where
+    go : (fl : Bool) → p.flag ≡ fl → owing k p ≤ cond fl (w.pools k).flagged (w.pools k).performing
+    go true f = omega (W.flagged k, (owes_true k p f).0)
+    go false f = omega (W.performing k, (owes_false k p f).1)
+
+same_moved : (was fl : Bool) (s : ℕ) (b : Pool)
+    → (addDebt fl s (dropDebt was s b)).shares ≡ b.shares
+same_moved true true s b = refl
+same_moved true false s b = refl
+same_moved false true s b = refl
+same_moved false false s b = refl
+
+-- Moving a portfolio's debts between the buckets leaves the entry value alone, and the exit value
+-- falls only when the flag is set, by those debts.
+pub record Moved (b b' : Pool) (loss : ℕ) : Type 0 where
+  pub shares : b'.shares ≡ b.shares
+  pub entry : entryBook b' ≡ entryBook b
+  pub exit : exitBook b ≤ exitBook b' + loss
+
+pub reflag_moved : (w : World) (i : ℕ) (p : Portfolio) (fl : Bool) (k : ℕ)
+    → Within w p
+    → Moved (w.pools k) ((reflag w i p fl).pools k)
+      (cond fl (cond p.flag 0 (owing k p * (w.pools k).index)) 0)
+unfolding reflag
+reflag_moved w i p fl k W =
+    let m = moved_books p.flag fl (owing k p) (w.pools k) (owing_in_bucket p k W) in
+    record { shares = same_moved p.flag fl (owing k p) (w.pools k); entry = m.0; exit = m.1 }
+
+pub mark_moved : (i : ℕ) (fl : Bool) {w w' : World} (k : ℕ)
+    → Inv w
+    → mark w i fl ≡ some w'
+    → (Keeps entryBook (w.pools k) 0 (w'.pools k))
+      × (fl ≡ false → Keeps exitBook (w.pools k) 0 (w'.pools k))
+unfolding mark
+mark_moved i fl {w = w0} k I h =
+    let p = bind_spec (get_elem? w0.portfolios i) _ h in
+    let g = guard_spec _ p.2 in
+    let w : World = accrue (owed-by p.0) w0 in
+    let m = reflag_moved w i p.0 fl k (within (accrue_pres (owed-by p.0) w0 I) p.1) in
+    let a = accrue_books (owed-by p.0 k) w0.now (w0.pools k) (I.to-max k) (I.reserve k).cut in
+    rw (sym (some_injective g.1))
+      (keeps_books entryBook (w0.pools k) _ 0 (m.shares ∙ a.2) (omega (m.entry, a.0)),
+        λ off. keeps_books exitBook (w0.pools k) _ 0 (m.shares ∙ a.2)
+          (omega (a.1, m.exit, ap (λ c. cond c (cond p.0.flag 0 (owing k p.0 * (w.pools k).index)) 0) off)))
+
+-- What the lenders of the pool `k` who leave lose when the flag of `p` becomes `fl`: its debts there, if
+-- it had no flag.
+abbrev pub newly-flagged : Bool → World → Portfolio → ℕ → ℕ
+newly-flagged fl w p k = cond fl (cond p.flag 0 (owing k p * (w.pools k).index)) 0
+
+keeps_after : (b b1 b2 : Pool) (loss : ℕ)
+    → Keeps exitBook b 0 b1
+    → b2.shares ≡ b1.shares
+    → exitBook b1 ≤ exitBook b2 + loss
+    → Keeps exitBook b loss b2
+keeps_after b b1 b2 loss f same h =
+    omega (f, ap (λ n. exitBook b * n) same, mul-le-mul_right b.shares h)
+
+-- At the exit value, setting a flag costs exactly that at most, and clearing one costs nothing.
+pub mark_exit : (i : ℕ) (fl : Bool) {w w' : World} (k : ℕ)
+    → Inv w
+    → mark w i fl ≡ some w'
+    → (p : Portfolio)
+      × (get_elem? w.portfolios i ≡ some p)
+      × Keeps exitBook (w.pools k) (newly-flagged fl (accrue (owed-by p) w) p k) (w'.pools k)
+unfolding mark
+mark_exit i fl {w = w0} k I h =
+    let p = bind_spec (get_elem? w0.portfolios i) _ h in
+    let g = guard_spec _ p.2 in
+    let w : World = accrue (owed-by p.0) w0 in
+    let m = reflag_moved w i p.0 fl k (within (accrue_pres (owed-by p.0) w0 I) p.1) in
+    let a = accrue_books (owed-by p.0 k) w0.now (w0.pools k) (I.to-max k) (I.reserve k).cut in
+    (p.0, p.1,
+      rw (sym (some_injective g.1))
+        (keeps_books exitBook (w0.pools k) _ _ (m.shares ∙ a.2) (omega (a.1, m.exit))))
+
+-- Write-offs
+
+-- What the lenders of the pool `k` lose in the end of a liquidation that leaves `p`: what its reserve
+-- doesn't pay.
+abbrev pub written-off : World → Portfolio → ℕ → ℕ
+written-off w p k = cond (isEmpty p.held) (owing k p * (w.pools k).index - (w.pools k).reserve) 0
+
+written : (w : World) (i : ℕ) (p : Portfolio) (k : ℕ)
+    → Within w p
+    → entryBook (cond (owed-by p k) (writeDown p.flag (owing k p) (w.pools k)) (w.pools k))
+        + (owing k p * (w.pools k).index - (w.pools k).reserve)
+      ≡ entryBook (w.pools k)
+    → entryBook ((writeOff w i p).pools k) + (owing k p * (w.pools k).index - (w.pools k).reserve) ≡ entryBook (w.pools k)
+unfolding writeOff
+written w i p k W h = h
+
+-- Exactly the debts of a portfolio without collateral are written off, in every pool that it owes,
+-- and `lost` counts them.
+pub settle_books : (w : World) (i : ℕ) (p : Portfolio) (k : ℕ)
+    → Within w p
+    → (entryBook ((settle w i p).pools k) + written-off w p k ≡ entryBook (w.pools k))
+      × (((settle w i p).pools k).shares ≡ (w.pools k).shares)
+unfolding settle
+settle_books w i p k W = go (isEmpty p.held)
+  where
+    unfolded : (c : Bool)
+        → ltb 0 (owing k p) ≡ c
+        → entryBook (cond c (writeDown p.flag (owing k p) (w.pools k)) (w.pools k))
+            + (owing k p * (w.pools k).index - (w.pools k).reserve)
+          ≡ entryBook (w.pools k)
+    unfolded true e = writeDown_books p.flag (owing k p) (w.pools k) (owing_in_bucket p k W)
+    unfolded false e = none grind_qf
+      where
+        none : owing k p ≡ 0
+            → entryBook (w.pools k) + (owing k p * (w.pools k).index - (w.pools k).reserve) ≡ entryBook (w.pools k)
+        none z = omega (ap (λ m. m * (w.pools k).index) z)
+
+    go : (c : Bool)
+        → (entryBook ((cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).pools k)
+            + cond c (owing k p * (w.pools k).index - (w.pools k).reserve) 0
+          ≡ entryBook (w.pools k))
+          × (((cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).pools k).shares
+            ≡ (w.pools k).shares)
+    go true = (written w i p k W (unfolded (ltb 0 (owing k p)) refl), (writeOff_moves w i p W).shares k)
+    go false =
+        let m = reflag_moved w i p (wantsFlag w p) k W in (omega m.entry, m.shares)
+
+settled : (w : World) (i : ℕ) (p : Portfolio)
+    → isEmpty p.held ≡ false
+    → wantsFlag w p ≡ false
+    → settle w i p ≡ reflag w i p false
+unfolding settle
+settled w i p a b = rw (a, b) refl
+
+no_debt_no_flag : (w : World) (p : Portfolio) → isEmpty p.debts ≡ true → wantsFlag w p ≡ false
+unfolding wantsFlag
+no_debt_no_flag w p h = rw h refl
+
+owes_nothing : (k : ℕ) (p : Portfolio) → isEmpty p.debts ≡ true → owing k p ≡ 0
+owes_nothing k p h = sumOf_empty (amountIn k) p.debts (λ e z. grind) h
+
+-- A portfolio without debts takes nothing with it.
+settled_empty : (w : World) (i : ℕ) (p : Portfolio) (k : ℕ)
+    → isEmpty p.held ≡ true
+    → isEmpty p.debts ≡ true
+    → (settle w i p).pools k ≡ w.pools k
+unfolding settle writeOff
+settled_empty w i p k a b = rw (a, owes_nothing k p b) refl
+
+-- What the lenders of the pool `k` who leave lose in the end of a liquidation that leaves `p`: its debts
+-- there, if it had no flag and they are written off or get one. Those with a flag count for nothing
+-- already.
+abbrev pub exit-loss : World → Portfolio → ℕ → ℕ
+exit-loss w p k = cond (isEmpty p.held || wantsFlag w p) (cond p.flag 0 (owing k p * (w.pools k).index)) 0
+
+settle_exit : (w : World) (i : ℕ) (p : Portfolio) (k : ℕ)
+    → Within w p
+    → exitBook (w.pools k) ≤ exitBook ((settle w i p).pools k) + exit-loss w p k
+unfolding settle writeOff
+settle_exit w i p k W = go (isEmpty p.held)
+  where
+    down : (c : Bool)
+        → ltb 0 (owing k p) ≡ c
+        → exitBook (w.pools k)
+          ≤ exitBook (cond c (writeDown p.flag (owing k p) (w.pools k)) (w.pools k))
+            + cond p.flag 0 (owing k p * (w.pools k).index)
+    down true e = writeDown_exit p.flag (owing k p) (w.pools k) (owing_in_bucket p k W)
+    down false e = omega
+
+    go : (c : Bool)
+        → exitBook (w.pools k)
+          ≤ exitBook ((cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).pools k)
+            + cond (c || wantsFlag w p) (cond p.flag 0 (owing k p * (w.pools k).index)) 0
+    go true = down (ltb 0 (owing k p)) refl
+    go false = (reflag_moved w i p (wantsFlag w p) k W).exit
+
+-- What a liquidation does to lenders. The trade itself costs them nothing. Then what is left of the
+-- debts of a portfolio without collateral is lost at the entry value, and nothing else. At the exit
+-- value, nothing is lost either unless the portfolio ends with a flag, or with its debts written off.
+pub liquidate_fair : {w w' : World} {i dslot cslot limit least : ℕ}
+    → Inv w
+    → (L : Liquidated w w' i dslot cslot limit least)
+    → let w1 : World = traded (accrue (owed-by L.p) w) L.p dslot L.d L.c L.t in
+      let p' : Portfolio = after-liquidation (accrue (owed-by L.p) w) L.p dslot L.d cslot L.c L.t in
+      (Within w1 p')
+        × ((k : ℕ) → Fair (w.pools k) (w1.pools k))
+        × ((k : ℕ) → Keeps entryBook (w.pools k) (written-off w1 p' k) (w'.pools k))
+        × ((isEmpty p'.held ≡ false) × (wantsFlag w1 p' ≡ false) ⊎ (isEmpty p'.debts ≡ true)
+          → (k : ℕ) → Keeps exitBook (w.pools k) 0 (w'.pools k))
+liquidate_fair {w = w0} {w'} {i} {dslot} {cslot} {limit} I L = (W2, paid, entered, left)
+  where
+    w : World
+    w = accrue (owed-by L.p) w0
+
+    I1 : Inv w
+    I1 = accrue_pres (owed-by L.p) w0 I
+
+    b : Pool
+    b = w.pools L.d.asset
+
+    r : Payment
+    r = pay b.index L.d.amount L.t.most
+
+    p' : Portfolio
+    p' = after-liquidation w L.p dslot L.d cslot L.c L.t
+
+    w1 : World
+    w1 = traded w L.p dslot L.d L.c L.t
+
+    W2 : Within w1 p'
+    W2 =
+        let le = cleared_le b.index L.d.amount L.t.most (I1.from-one L.d.asset) in
+        let m = payIn_moves w L.p dslot L.d r (within I1 L.at-p) L.at-d le (pay_worth _ _ _) in
+        within_moves (within_moves (within I1 L.at-p) m)
+          (takeOut_moves (payIn w L.p.flag L.d r)
+            (record L.p { debts = leave L.p.debts dslot L.d (L.d.amount - r.cleared) }) cslot L.c _
+            (within_moves (within I1 L.at-p) m) L.at-c (seizure_le _ _ _ _ _ _))
+
+    paid : (k : ℕ) → Fair (w0.pools k) (w1.pools k)
+    paid k =
+        after_accrual (owed-by L.p k) w0.now (w0.pools k) _ (I.to-max k) (I.reserve k).cut
+          (payIn_fair w L.p.flag L.d L.t.most k
+            (entry_in_bucket L.p dslot L.d (within I1 L.at-p) L.at-d) (I1.from-one L.d.asset))
+
+    lost : (b b1 b2 : Pool) (loss : ℕ)
+        → Keeps entryBook b 0 b1
+        → (entryBook b2 + loss ≡ entryBook b1) × (b2.shares ≡ b1.shares)
+        → Keeps entryBook b loss b2
+    lost b b1 b2 loss f s =
+        omega (f, ap (λ n. entryBook b * n) s.1, ap (λ n. n * b.shares) s.0)
+
+    entered : (k : ℕ) → Keeps entryBook (w0.pools k) (written-off w1 p' k) (w'.pools k)
+    entered k =
+        rw L.result (lost (w0.pools k) (w1.pools k) _ _ (paid k).entry (settle_books w1 i p' k W2))
+
+    kept : (b b1 b2 : Pool)
+        → Keeps exitBook b 0 b1
+        → Moved b1 b2 0
+        → Keeps exitBook b 0 b2
+    kept b b1 b2 f m =
+        omega (f, ap (λ n. exitBook b * n) m.shares,
+          up (omega m.exit))
+      where
+        up : exitBook b1 ≤ exitBook b2 → exitBook b1 * b.shares ≤ exitBook b2 * b.shares
+        up h = mul-le-mul_right b.shares h
+
+    still-held : isEmpty p'.held ≡ false
+        → wantsFlag w1 p' ≡ false
+        → (k : ℕ)
+        → Keeps exitBook (w0.pools k) 0 (w'.pools k)
+    still-held some-held no-flag k =
+        rw (L.result, settled w1 i p' some-held no-flag)
+          (kept (w0.pools k) (w1.pools k) _ (paid k).exit (reflag_moved w1 i p' false k W2))
+
+    paid-off : isEmpty p'.debts ≡ true
+        → (k : ℕ)
+        → (c : Bool)
+        → isEmpty p'.held ≡ c
+        → Keeps exitBook (w0.pools k) 0 (w'.pools k)
+    paid-off no-debt k true e =
+        rw (L.result, settled_empty w1 i p' k e no-debt) (paid k).exit
+    paid-off no-debt k false e = still-held e (no_debt_no_flag w1 p' no-debt) k
+
+    left : (isEmpty p'.held ≡ false) × (wantsFlag w1 p' ≡ false) ⊎ (isEmpty p'.debts ≡ true)
+        → (k : ℕ)
+        → Keeps exitBook (w0.pools k) 0 (w'.pools k)
+    left (inl (some-held, no-flag)) k = still-held some-held no-flag k
+    left (inr no-debt) k = paid-off no-debt k (isEmpty p'.held) refl
+
+-- What it costs those who leave, whatever the portfolio ends with
+pub liquidate_exit : {w w' : World} {i dslot cslot limit least : ℕ}
+    → Inv w
+    → (L : Liquidated w w' i dslot cslot limit least)
+    → let w1 : World = traded (accrue (owed-by L.p) w) L.p dslot L.d L.c L.t in
+      let p' : Portfolio = after-liquidation (accrue (owed-by L.p) w) L.p dslot L.d cslot L.c L.t in
+      (k : ℕ) → Keeps exitBook (w.pools k) (exit-loss w1 p' k) (w'.pools k)
+liquidate_exit {w} {w'} {i} {dslot} {cslot} {limit} I L k =
+    let F = liquidate_fair I L in
+    rw L.result
+      (keeps_after (w.pools k) _ _ _ (F.1 k).exit (settle_books _ i _ k F.0).1 (settle_exit _ i _ k F.0))
+
+-- All operations at once
+
+-- Whether an operation may take something from lenders: a liquidation, and setting a flag.
+pub may-cost : Op → Bool
+may-cost (liquidates i d c limit least) = true
+may-cost (marks i fl) = fl
+may-cost _ = false
+
+quote_fair : (b : Pool) (q : Quote) (v : ℕ) → Fair b (record b { quote = q; vault = v })
+unfolding entryBook exitBook grossBook sureBook
+quote_fair b q v = books_fair b (record b { quote = q; vault = v }) refl (le_refl _, le_refl _)
+
+-- No operation but a liquidation or a flag lowers what a share is worth, at the entry or the exit.
+-- `liquidate_fair` and `mark_moved` say what those two do.
+pub step_fair : (op : Op) {w w' : World} (k : ℕ)
+    → Inv w
+    → step op w ≡ some w'
+    → may-cost op ≡ false
+    → 0 < (w.pools k).shares
+    → Fair (w.pools k) (w'.pools k)
+unfolding step may-cost deposit withdraw
+step_fair open-portfolio {w} k I h m pos = rw (sym (some_injective h)) (same_fair (w.pools k))
+step_fair (open-stake n) {w} k I h m pos = rw (sym (some_injective h)) (same_fair (w.pools k))
+step_fair (supplies i a least) k I h m pos = supply_fair i a least k I h pos
+step_fair (redeems i n least) k I h m pos = redeem_fair i n least k I h
+step_fair (deposits i slot n a) {w} k I h m pos =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot n a) _ p.2 in
+    rw (sym (some_injective (guard_spec _ held.2).1)) (same_fair (w.pools k))
+step_fair (borrows i slot n a) k I h m pos = borrow_fair i slot n a k I h
+step_fair (withdraws i slot a) {w} k I h m pos =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1))
+      (after_accrual (owed-by p.0 k) w.now (w.pools k) _ (I.to-max k) (I.reserve k).cut (same_fair _))
+step_fair (repays i slot limit) k I h m pos = repay_fair i slot limit k I h
+step_fair (liquidates i d c limit least) k I h m pos = absurd grind
+step_fair (marks i true) k I h m pos = absurd grind
+step_fair (marks i false) {w} {w'} k I h m pos =
+    let r = mark_moved i false k I h in record { entry = r.0; exit = r.1 refl }
+step_fair (quote-listing n q) {w} k I h m pos =
+    rw (sym (some_injective h)) (same_fair (w.pools k))
+step_fair (quote-pool n q) {w} k I h m pos =
+    rw (sym (some_injective h))
+      (at_update (λ j b. Fair (w.pools j) b) w.pools n _ k (quote_fair (w.pools n) q _)
+        λ _. same_fair _)
+step_fair (donate-listing n a) {w} k I h m pos =
+    rw (sym (some_injective h)) (same_fair (w.pools k))
+step_fair (donate-pool n a) {w} k I h m pos =
+    rw (sym (some_injective h))
+      (at_update (λ j b. Fair (w.pools j) b) w.pools n _ k (quote_fair (w.pools n) _ _)
+        λ _. same_fair _)
+step_fair (tick t) {w} k I h m pos =
+    rw (sym (some_injective (guard_spec _ h).1)) (same_fair (w.pools k))

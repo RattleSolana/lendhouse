@@ -1,0 +1,315 @@
+-- What the loops of the two kernels over lists do. An invariant that speaks of what is left of a list,
+-- `drop i xs`, needs no induction where it is used: `drop_here` takes the next one off.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from native.List use
+    drop, drop-drop, get_elem?, length, length-drop, length-take, set, take, take-add,
+    take-length
+from native.Nat use mul_assoc, mul_comm, pow-suc, suc-add
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from solana.Bytes use apart, field, number, overlay, overlay_none, piece
+from lendhouse.Lists use get_inside, some_injective
+from solana.Chain use Distinct, View
+
+pub drop_here : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → drop i xs ≡ x ∷ drop (i + 1) xs
+drop_here [] i x h = absurd grind
+drop_here (y ∷ xs) zero x h = rw (some_injective h) refl
+drop_here (y ∷ xs) (suc i) x h =
+    let next : suc i + 1 ≡ suc (i + 1) = omega in
+    rw next (drop_here xs i x h)
+
+pub drop_all : {A : Type 0} (xs : List A) (i : ℕ) → length xs ≤ i → drop i xs ≡ []
+drop_all [] zero h = refl
+drop_all [] (suc i) h = refl
+drop_all (x ∷ xs) zero h = absurd (omega h)
+drop_all (x ∷ xs) (suc i) h = drop_all xs i (omega h)
+
+-- Loops that copy: what is still to be written over `xs` gives the same at each step.
+
+pub overlay_first : (place b : ℕ) (rest xs : List ℕ)
+    → overlay place (b ∷ rest) xs ≡ overlay (place + 1) rest (set xs place b)
+overlay_first place b rest [] = refl
+overlay_first zero b rest (x ∷ xs) = refl
+overlay_first (suc place) b rest (x ∷ xs) =
+    let next : suc place + 1 ≡ suc (place + 1) = omega in
+    rw next (ap (λ l. x ∷ l) (overlay_first place b rest xs))
+
+pub copy_next : (place i b : ℕ) (from xs : List ℕ)
+    → get_elem? from i ≡ some b
+    → overlay (place + i) (drop i from) xs ≡ overlay (place + (i + 1)) (drop (i + 1) from) (set xs (place + i) b)
+copy_next place i b from xs at =
+    let next : place + i + 1 ≡ place + (i + 1) = omega in
+    rw (drop_here from i b at)
+      (overlay_first (place + i) b (drop (i + 1) from) xs
+        ∙ ap (λ n. overlay n (drop (i + 1) from) (set xs (place + i) b)) next)
+
+-- The same from the start of a list
+pub fill_next : (i b : ℕ) (from xs : List ℕ)
+    → get_elem? from i ≡ some b
+    → overlay i (drop i from) xs ≡ overlay (i + 1) (drop (i + 1) from) (set xs i b)
+fill_next i b from xs at = rw (drop_here from i b at) (overlay_first i b (drop (i + 1) from) xs)
+
+pub copy_done : (place i : ℕ) (from xs : List ℕ) → length from ≤ i → overlay place (drop i from) xs ≡ xs
+copy_done place i from xs h = rw (drop_all from i h) (overlay_none place xs)
+
+-- To write a whole list over another of its length gives the list.
+pub overlay_whole : (new xs : List ℕ) → length new ≡ length xs → overlay 0 new xs ≡ new
+overlay_whole [] [] h = refl
+overlay_whole [] (x ∷ xs) h = absurd (omega h)
+overlay_whole (b ∷ new) [] h = absurd (omega h)
+overlay_whole (b ∷ new) (x ∷ xs) h = ap (λ l. b ∷ l) (overlay_whole new xs (omega h))
+
+pub piece_at : (at n i : ℕ) (xs : List ℕ) → i < n → get_elem? (piece at n xs) i ≡ get_elem? xs (at + i)
+piece_at at zero i [] h = absurd (omega h)
+piece_at zero (suc n) i [] h = grind
+piece_at (suc at) (suc n) i [] h = grind
+piece_at at zero i (x ∷ xs) h = absurd (omega h)
+piece_at zero (suc n) zero (x ∷ xs) h = refl
+piece_at zero (suc n) (suc i) (x ∷ xs) h =
+    let next : 0 + suc i ≡ suc (0 + i) = omega in
+    rw next (piece_at zero n i xs (omega h))
+piece_at (suc at) (suc n) i (x ∷ xs) h =
+    let next : suc at + i ≡ suc (at + i) = omega in
+    rw next (piece_at at (suc n) i xs h)
+
+pub piece_length : (at n : ℕ) (xs : List ℕ) → at + n ≤ length xs → length (piece at n xs) ≡ n
+piece_length at n xs h = omega (length-take n (drop at xs), length-drop at xs, h)
+
+-- To write one byte
+pub overlay_one : (place b : ℕ) (xs : List ℕ) → set xs place b ≡ overlay place [ b ] xs
+overlay_one place b xs = sym (overlay_first place b [] xs ∙ overlay_none (place + 1) (set xs place b))
+
+-- The next byte of those at `at`
+pub piece_next : (at next n b : ℕ) (xs : List ℕ)
+    → get_elem? xs at ≡ some b
+    → next ≡ at + 1
+    → piece at (suc n) xs ≡ b ∷ piece next n xs
+piece_next at next n b xs h is = rw (drop_here xs at b h, is) refl
+
+pub piece_two : (at b0 b1 : ℕ) (xs : List ℕ)
+    → get_elem? xs at ≡ some b0
+    → get_elem? xs (at + 1) ≡ some b1
+    → piece at 2 xs ≡ [ b0, b1 ]
+piece_two at b0 b1 xs h0 h1 =
+    piece_next at (at + 1) 1 b0 xs h0 omega
+      ∙ ap (λ l. b0 ∷ l) (piece_next (at + 1) (at + 2) 0 b1 xs h1 omega)
+
+pub piece_four : (at b0 b1 b2 b3 : ℕ) (xs : List ℕ)
+    → get_elem? xs at ≡ some b0
+    → get_elem? xs (at + 1) ≡ some b1
+    → get_elem? xs (at + 2) ≡ some b2
+    → get_elem? xs (at + 3) ≡ some b3
+    → piece at 4 xs ≡ [ b0, b1, b2, b3 ]
+piece_four at b0 b1 b2 b3 xs h0 h1 h2 h3 =
+    piece_next at (at + 1) 3 b0 xs h0 omega
+      ∙ ap (λ l. b0 ∷ l) (piece_next (at + 1) (at + 2) 2 b1 xs h1 omega
+      ∙ ap (λ l. b1 ∷ l) (piece_next (at + 2) (at + 3) 1 b2 xs h2 omega
+      ∙ ap (λ l. b2 ∷ l) (piece_next (at + 3) (at + 4) 0 b3 xs h3 omega)))
+
+pub piece_eight : (at b0 b1 b2 b3 b4 b5 b6 b7 : ℕ) (xs : List ℕ)
+    → get_elem? xs at ≡ some b0
+    → get_elem? xs (at + 1) ≡ some b1
+    → get_elem? xs (at + 2) ≡ some b2
+    → get_elem? xs (at + 3) ≡ some b3
+    → get_elem? xs (at + 4) ≡ some b4
+    → get_elem? xs (at + 5) ≡ some b5
+    → get_elem? xs (at + 6) ≡ some b6
+    → get_elem? xs (at + 7) ≡ some b7
+    → piece at 8 xs ≡ [ b0, b1, b2, b3, b4, b5, b6, b7 ]
+piece_eight at b0 b1 b2 b3 b4 b5 b6 b7 xs h0 h1 h2 h3 h4 h5 h6 h7 =
+    piece_next at (at + 1) 7 b0 xs h0 omega
+      ∙ ap (λ l. b0 ∷ l) (piece_next (at + 1) (at + 2) 6 b1 xs h1 omega
+      ∙ ap (λ l. b1 ∷ l) (piece_next (at + 2) (at + 3) 5 b2 xs h2 omega
+      ∙ ap (λ l. b2 ∷ l) (piece_next (at + 3) (at + 4) 4 b3 xs h3 omega
+      ∙ ap (λ l. b3 ∷ l) (piece_next (at + 4) (at + 5) 3 b4 xs h4 omega
+      ∙ ap (λ l. b4 ∷ l) (piece_next (at + 5) (at + 6) 2 b5 xs h5 omega
+      ∙ ap (λ l. b5 ∷ l) (piece_next (at + 6) (at + 7) 1 b6 xs h6 omega
+      ∙ ap (λ l. b6 ∷ l) (piece_next (at + 7) (at + 8) 0 b7 xs h7 omega)))))))
+
+pub zeros_four : (at b0 b1 b2 b3 : ℕ) (xs : List ℕ)
+    → get_elem? xs at ≡ some b0
+    → get_elem? xs (at + 1) ≡ some b1
+    → get_elem? xs (at + 2) ≡ some b2
+    → get_elem? xs (at + 3) ≡ some b3
+    → (b0 ≡ 0) × (b1 ≡ 0) × (b2 ≡ 0) × (b3 ≡ 0)
+    → field 4 at xs ≡ 0
+zeros_four at b0 b1 b2 b3 xs h0 h1 h2 h3 (z0, z1, z2, z3) =
+    ap number
+      (piece_next at (at + 1) 3 b0 xs h0 omega
+        ∙ ap (λ l. b0 ∷ l) (piece_next (at + 1) (at + 2) 2 b1 xs h1 omega
+        ∙ ap (λ l. b1 ∷ l) (piece_next (at + 2) (at + 3) 1 b2 xs h2 omega
+        ∙ ap (λ l. b2 ∷ l) (piece_next (at + 3) (at + 4) 0 b3 xs h3 omega))))
+      ∙ omega (z0, z1, z2, z3)
+
+-- Loops that compare: all before `i` was the same.
+pub same_next : (xs ys : List ℕ) (i b : ℕ)
+    → get_elem? xs i ≡ some b
+    → get_elem? ys i ≡ some b
+    → take i xs ≡ take i ys
+    → take (i + 1) xs ≡ take (i + 1) ys
+same_next [] ys i b h k same = absurd grind
+same_next (x ∷ xs) [] i b h k same = absurd grind
+same_next (x ∷ xs) (y ∷ ys) zero b h k same = rw (some_injective h, some_injective k) refl
+same_next (x ∷ xs) (y ∷ ys) (suc i) b h k same = grind (same_next xs ys i b h k)
+
+pub same_done : (xs ys : List ℕ) (i : ℕ) → length xs ≤ i → length ys ≤ i → take i xs ≡ take i ys → xs ≡ ys
+same_done xs ys i h k same = sym (take_all xs i h) ∙ same ∙ take_all ys i k
+  where
+    take_all : (xs : List ℕ) (i : ℕ) → length xs ≤ i → take i xs ≡ xs
+    take_all [] zero h = refl
+    take_all [] (suc i) h = refl
+    take_all (x ∷ xs) zero h = absurd (omega h)
+    take_all (x ∷ xs) (suc i) h = ap (λ l. x ∷ l) (take_all xs i (omega h))
+
+-- Loops that look for a pair with the same key: each step of the outer one adds a last element.
+pub distinct_next : (vs : List View) (i : ℕ)
+    → ((j k : ℕ) (a b : View)
+      → j < i
+      → k < i
+      → get_elem? vs j ≡ some a
+      → get_elem? vs k ≡ some b
+      → a.key ≡ b.key
+      → j ≡ k)
+    → ((k : ℕ) (a b : View) → k < i → get_elem? vs i ≡ some a → get_elem? vs k ≡ some b → a.key ≡ b.key → ⊥)
+    → (j k : ℕ) (a b : View)
+    → j < i + 1
+    → k < i + 1
+    → get_elem? vs j ≡ some a
+    → get_elem? vs k ≡ some b
+    → a.key ≡ b.key
+    → j ≡ k
+distinct_next vs i before apart j k a b hj hk at-j at-k same =
+    let cj : (j < i) ⊎ (j ≡ i) = omega hj in
+    let ck : (k < i) ⊎ (k ≡ i) = omega hk in
+    elim cj [
+      | inl lj ↦
+        elim ck [
+          | inl lk ↦ before j k a b lj lk at-j at-k same
+          | inr ek ↦ absurd (apart j b a lj (subst (λ n. get_elem? vs n ≡ some b) ek at-k) at-j (sym same))
+        ]
+      | inr ej ↦
+        elim ck [
+          | inl lk ↦ absurd (apart k a b lk (subst (λ n. get_elem? vs n ≡ some a) ej at-j) at-k same)
+          | inr ek ↦ ej ∙ sym ek
+        ]
+    ]
+
+pub distinct_done : (vs : List View) (i : ℕ)
+    → length vs ≤ i
+    → ((j k : ℕ) (a b : View)
+      → j < i
+      → k < i
+      → get_elem? vs j ≡ some a
+      → get_elem? vs k ≡ some b
+      → a.key ≡ b.key
+      → j ≡ k)
+    → Distinct vs
+distinct_done vs i h all j k a b at-j at-k same =
+    all j k a b (omega (get_inside vs j a at-j, h)) (omega (get_inside vs k b at-k, h)) at-j at-k same
+
+-- Keys compared eight bytes at a time
+
+-- As Rattle says that these are bytes
+abbrev pub Bytewise : List ℕ → Type 0
+Bytewise xs = (i b : ℕ) → get_elem? xs i ≡ some b → b < 256
+
+number_same : (xs ys : List ℕ) → length xs ≡ length ys → Bytewise xs → Bytewise ys → number xs ≡ number ys → xs ≡ ys
+number_same [] [] long a b h = refl
+number_same [] (y ∷ ys) long a b h = absurd (omega long)
+number_same (x ∷ xs) [] long a b h = absurd (omega long)
+number_same (x ∷ xs) (y ∷ ys) long a b h =
+    let small : x < 256 = a 0 x refl in
+    let small' : y < 256 = b 0 y refl in
+    let first : x ≡ y = omega (small, small', h) in
+    let rest : number xs ≡ number ys = omega (small, small', h) in
+    rw (first, number_same xs ys (omega long) (λ i c. a (suc i) c) (λ i c. b (suc i) c) rest) refl
+
+-- Cutting at the end first and then at the start gives the same piece.
+pub cut_out : (m n : ℕ) (xs : List ℕ) → drop m (take (m + n) xs) ≡ piece m n xs
+cut_out zero n xs = ap (λ k. take k xs) omega
+cut_out (suc m) n [] = grind
+cut_out (suc m) n (x ∷ xs) = ap (λ k. drop (suc m) (take k (x ∷ xs))) (suc-add m n) ∙ cut_out m n xs
+
+take_within : (n k m : ℕ) (xs : List ℕ) → k + n ≤ m → take n (drop k (take m xs)) ≡ take n (drop k xs)
+take_within zero k m xs h = grind
+take_within (suc n) zero zero xs h = absurd (omega h)
+take_within (suc n) (suc k) zero xs h = absurd (omega h)
+take_within n k (suc m) [] h = refl
+take_within (suc n) zero (suc m) (x ∷ xs) h = ap (λ l. x ∷ l) (take_within n zero m xs (omega h))
+take_within (suc n) (suc k) (suc m) (x ∷ xs) h = take_within (suc n) k m xs (omega h)
+
+pub piece_inside : (at m k n : ℕ) (xs : List ℕ) → k + n ≤ m → piece k n (piece at m xs) ≡ piece (at + k) n xs
+piece_inside at m k n xs h = take_within n k m (drop at xs) h ∙ ap (take n) (drop-drop k at xs)
+
+piece_split : (at a b : ℕ) (xs : List ℕ) → piece at (a + b) xs ≡ piece at a xs ++ piece (at + a) b xs
+piece_split at a b xs = take-add a b (drop at xs) ∙ ap (λ l. piece at a xs ++ take b l) (drop-drop a at xs)
+
+number_joined : (xs ys : List ℕ) → number (xs ++ ys) ≡ number xs + 256 ^ length xs * number ys
+number_joined [] ys = omega
+number_joined (x ∷ xs) ys =
+    let power : 256 ^ suc (length xs) * number ys ≡ 256 * (256 ^ length xs * number ys) =
+      ap (λ p. p * number ys) (pow-suc 256 (length xs)) ∙ regroup (256 ^ length xs) (number ys) in
+    omega (number_joined xs ys, power)
+  where
+    regroup : (p n : ℕ) → p * 256 * n ≡ 256 * (p * n)
+    regroup p n = ap (λ m. m * n) (mul_comm p 256) ∙ mul_assoc 256 p n
+
+-- 16 bytes are two numbers of 8.
+pub field_twice : (at : ℕ) (xs : List ℕ)
+    → at + 16 ≤ length xs
+    → field 16 at xs ≡ field 8 at xs + 18446744073709551616 * field 8 (at + 8) xs
+field_twice at xs room =
+    ap number (piece_split at 8 8 xs) ∙ number_joined (piece at 8 xs) (piece (at + 8) 8 xs)
+      ∙ ap (λ n. field 8 at xs + 256 ^ n * field 8 (at + 8) xs) (piece_length at 8 xs (omega room))
+
+pub piece_bytes : (at n : ℕ) (xs : List ℕ) → at + n ≤ length xs → Bytewise xs → Bytewise (piece at n xs)
+piece_bytes at n xs h all i b is =
+    let inside : i < n = omega (get_inside (piece at n xs) i b is, piece_length at n xs h) in
+    all (at + i) b (sym (piece_at at n i xs inside) ∙ is)
+
+pub key_same : (at : ℕ) (xs key : List ℕ)
+    → at + 32 ≤ length xs
+    → length key ≡ 32
+    → Bytewise xs
+    → Bytewise key
+    → field 8 at xs ≡ field 8 0 key
+    → field 8 (at + 8) xs ≡ field 8 8 key
+    → field 8 (at + 16) xs ≡ field 8 16 key
+    → field 8 (at + 24) xs ≡ field 8 24 key
+    → piece at 32 xs ≡ key
+key_same at xs key room long all all' a b c d =
+    piece_split at 8 24 xs
+      ∙ both (same at 0 (omega room) (omega long) a) (piece_split (at + 8) 8 16 xs
+      ∙ both (same (at + 8) 8 (omega room) (omega long) b) (move {n = 16} (at + 8 + 8) (at + 16) omega ∙ piece_split (at + 16) 8 8 xs
+      ∙ both (same (at + 16) 16 (omega room) (omega long) c) (move {n = 8} (at + 16 + 8) (at + 24) omega
+      ∙ same (at + 24) 24 (omega room) (omega long) d)))
+      ∙ sym (piece_split 0 8 24 key ∙ both refl (piece_split 8 8 16 key ∙ both refl (piece_split 16 8 8 key)))
+      ∙ whole
+  where
+    both : {a b c d : List ℕ} → a ≡ b → c ≡ d → a ++ c ≡ b ++ d
+    both h k = rw (h, k) refl
+
+    move : {n : ℕ} (i j : ℕ) → i ≡ j → piece i n xs ≡ piece j n xs
+    move {n} i j h = ap (λ k. piece k n xs) h
+
+    same : (i k : ℕ) → i + 8 ≤ length xs → k + 8 ≤ length key → field 8 i xs ≡ field 8 k key → piece i 8 xs ≡ piece k 8 key
+    same i k h h' e =
+        number_same _ _ (piece_length i 8 xs h ∙ sym (piece_length k 8 key h')) (piece_bytes i 8 xs h all) (piece_bytes k 8 key h' all') e
+
+    whole : piece 0 32 key ≡ key
+    whole = rw (sym long) (take-length key)
+
+pub key_fields : (at k : ℕ) (xs key : List ℕ) → k + 8 ≤ 32 → piece at 32 xs ≡ key → field 8 (at + k) xs ≡ field 8 k key
+key_fields at k xs key h is = ap number (sym (piece_inside at 32 k 8 xs h) ∙ ap (piece k 8) is)
+
+pub key_first : (at : ℕ) (xs key : List ℕ) → piece at 32 xs ≡ key → field 8 at xs ≡ field 8 0 key
+key_first at xs key is =
+    let same : at ≡ at + 0 = omega in
+    ap (λ i. field 8 i xs) same ∙ key_fields at 0 xs key omega is
+
+-- A number of one byte
+pub byte_in : (at b : ℕ) (xs : List ℕ) → get_elem? xs at ≡ some b → field 1 at xs ≡ b
+byte_in at b xs h = ap number (piece_next at (at + 1) 0 b xs h refl) ∙ omega

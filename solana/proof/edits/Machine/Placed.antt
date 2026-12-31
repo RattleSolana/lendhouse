@@ -1,0 +1,29 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== 
+from Rattle.assembler.specs.Assembler use Is, Placement, RefersTo
+from Rattle.assembler.specs.Encoding use
+…
+    Locked, Mem, Mov, MovAbs, Reg, Relative, RelativeOp, Rorx, ShiftImm, Source, Store, StoreWide
+from Rattle.assembler.specs.Loaded use HasText, IsUserAddress, Text, displace, sign_extend
+---- becomes
+from Rattle.assembler.specs.Loaded use HasText, IsUserAddress, Text
+==== 
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLemmas.Widths use FitsSigned, w32
+---- becomes
+==== 
+from RattleMiniProof.Machine.Encoder use Encodes, emit_encodes, two_parts
+---- becomes
+from RattleMiniProof.Machine.Encoder use two_parts
+==== 
+-- The assembler's lemmas want a place for labels, which this code doesn't have.
+…
+  has_label = λ _. omega;
+}
+---- becomes
+==== 
+i32_fits : (n : ℤ) → is_i32 n ≡ true → FitsSigned w32 n
+…
+---- becomes

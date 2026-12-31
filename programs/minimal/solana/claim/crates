@@ -1,0 +1,3 @@
+minimal_solana programs/minimal/solana
+onchain solana/onchain
+std library/std

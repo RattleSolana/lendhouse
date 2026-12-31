@@ -1,0 +1,14 @@
+-- The routines that stand for Linux's system calls do what `SolanaMachine.Story` says.
+
+pub mod Names
+pub mod Following
+pub mod Buffers
+pub mod Bytes
+pub mod Operands
+pub mod Finishing
+pub mod Requests
+pub mod Calling
+pub mod Aiming
+pub mod Reading
+pub mod Writing
+pub mod Asking

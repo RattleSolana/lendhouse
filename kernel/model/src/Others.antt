@@ -1,0 +1,331 @@
+-- The rest of property 5 of docs/kernel.md §12: an operation changes no listing and no pool
+-- that it has nothing to do with. And what happens to `lost`, on which the circuit breaker depends.
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌<◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Lists use some_injective
+from lendhouse.Spec use
+    Entry, Op, Payment, Pool, Portfolio, Stake, Terms, U64MAX, World, accrue, accruePool, addDebt, amountIn,
+    andThen, borrow, borrows, deposit, deposits, donate-listing, donate-pool, dropDebt, isEmpty, liquidate,
+    liquidates, mark, marks, only, open-portfolio, open-stake, owed-by, owedAt, owing, pay, put, quote-listing,
+    quote-pool, redeem, redeems, reflag, repay, repays, settle, step, supplies, supply, terms, tick, update,
+    wantsFlag, withdraw, withdraws, writeDown, writeOff
+from lendhouse.Inv use Inv, accrue_pres, sumOf_leave
+from lendhouse.Ops use amountIn_other, at_update, bind_spec, cleared_le, entry_le, guard_spec
+
+-- Whether an operation has to do with a listing or a pool
+
+abbrev pub hits : Option Entry → ℕ → Bool
+hits none j = false
+hits (some e) j = eqb j e.asset
+
+abbrev pub held-at : World → ℕ → ℕ → Option Entry
+held-at w i slot = andThen (get_elem? w.portfolios i) λ p. get_elem? p.held slot
+
+abbrev pub debt-at : World → ℕ → ℕ → Option Entry
+debt-at w i slot = andThen (get_elem? w.portfolios i) λ p. get_elem? p.debts slot
+
+abbrev pub owes : Option Portfolio → ℕ → Bool
+owes none j = false
+owes (some p) j = owed-by p j
+
+abbrev pub lends-to : Option Stake → ℕ → Bool
+lends-to none j = false
+lends-to (some s) j = eqb j s.pool
+
+abbrev pub names-listing : Op → World → ℕ → Bool
+names-listing (deposits i slot k a) w j = eqb j k
+names-listing (withdraws i slot a) w j = hits (held-at w i slot) j
+names-listing (liquidates i dslot cslot limit least) w j = hits (held-at w i cslot) j
+names-listing (quote-listing k q) w j = eqb j k
+names-listing (donate-listing k a) w j = eqb j k
+names-listing _ w j = false
+
+abbrev pub names-pool : Op → World → ℕ → Bool
+names-pool (supplies i a least) w j = lends-to (get_elem? w.stakes i) j
+names-pool (redeems i n least) w j = lends-to (get_elem? w.stakes i) j
+names-pool (borrows i slot k a) w j = owes (get_elem? w.portfolios i) j || eqb j k
+names-pool (withdraws i slot a) w j = owes (get_elem? w.portfolios i) j
+names-pool (repays i slot limit) w j = hits (debt-at w i slot) j
+names-pool (liquidates i dslot cslot limit least) w j = owes (get_elem? w.portfolios i) j
+names-pool (marks i fl) w j = owes (get_elem? w.portfolios i) j
+names-pool (quote-pool k q) w j = eqb j k
+names-pool (donate-pool k a) w j = eqb j k
+names-pool _ w j = false
+
+settle_listings : (w : World) (i : ℕ) (p : Portfolio) → (settle w i p).listings ≡ w.listings
+unfolding settle writeOff reflag
+settle_listings w i p = go (isEmpty p.held)
+  where
+    go : (c : Bool)
+        → (cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).listings ≡ w.listings
+    go true = refl
+    go false = refl
+
+pub other_listings : (op : Op) {w w' : World} (j : ℕ)
+    → step op w ≡ some w'
+    → names-listing op w j ≡ false
+    → w'.listings j ≡ w.listings j
+unfolding step supply redeem deposit withdraw borrow repay liquidate mark reflag
+other_listings open-portfolio j h other = rw (sym (some_injective h)) refl
+other_listings (open-stake k) j h other = rw (sym (some_injective h)) refl
+other_listings (supplies i a least) {w} j h other =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    rw (sym (some_injective (guard_spec _ s.2).1)) refl
+other_listings (redeems i n least) {w} j h other =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    rw (sym (some_injective (guard_spec _ s.2).1)) refl
+other_listings (deposits i slot k a) {w} j h other =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot k a) _ p.2 in
+    rw (sym (some_injective (guard_spec _ held.2).1), other) refl
+other_listings (borrows i slot k a) {w} j h other =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let debts = bind_spec (put p.0.debts slot k _) _ p.2 in
+    rw (sym (some_injective (guard_spec _ debts.2).1)) refl
+other_listings (withdraws i slot a) {w} j h other =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    let o : eqb j e.0.asset ≡ false = grind_qf (p.1, e.1, other) in
+    rw (sym (some_injective (guard_spec _ e.2).1), o) refl
+other_listings (repays i slot limit) {w} j h other =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1)) refl
+other_listings (liquidates i dslot cslot limit least) {w} j h other =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let d = bind_spec (get_elem? p.0.debts dslot) _ p.2 in
+    let c = bind_spec (get_elem? p.0.held cslot) _ d.2 in
+    let o : eqb j c.0.asset ≡ false = grind_qf (p.1, c.1, other) in
+    rw (sym (some_injective (guard_spec _ c.2).1)) (ap (λ ls. ls j) (settle_listings _ i _) ∙ rw o refl)
+other_listings (marks i fl) {w} j h other =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    rw (sym (some_injective (guard_spec _ p.2).1)) refl
+other_listings (quote-listing k q) j h other = rw (sym (some_injective h), other) refl
+other_listings (quote-pool k q) j h other = rw (sym (some_injective h)) refl
+other_listings (donate-listing k a) j h other = rw (sym (some_injective h), other) refl
+other_listings (donate-pool k a) j h other = rw (sym (some_injective h)) refl
+other_listings (tick t) j h other = rw (sym (some_injective (guard_spec _ h).1)) refl
+
+-- Pools
+
+spared : (b : Pool) (old new : Bool) (n : ℕ) → n ≡ 0 → addDebt new n (dropDebt old n b) ≡ b
+spared b old new n z = rw z (go old new)
+  where
+    zero-off : (x : ℕ) → x - 0 ≡ x
+    zero-off x = omega
+
+    zero-on : (x : ℕ) → x + 0 ≡ x
+    zero-on x = omega
+
+    back : (x : ℕ) → x - 0 + 0 ≡ x
+    back x = omega
+
+    go : (old new : Bool) → addDebt new 0 (dropDebt old 0 b) ≡ b
+    go true true = ap (λ x. record b { flagged = x }) (back b.flagged)
+    go true false =
+        ap (λ x. record b { flagged = x; performing = b.performing + 0 }) (zero-off b.flagged)
+          ∙ ap (λ x. record b { performing = x }) (zero-on b.performing)
+    go false true =
+        ap (λ x. record b { performing = x; flagged = b.flagged + 0 }) (zero-off b.performing)
+          ∙ ap (λ x. record b { flagged = x }) (zero-on b.flagged)
+    go false false = ap (λ x. record b { performing = x }) (back b.performing)
+
+not_owed : (p : Portfolio) (j : ℕ) → owed-by p j ≡ false → owing j p ≡ 0
+not_owed p j h = grind_qf
+
+settle_spares : (w : World) (i : ℕ) (p : Portfolio) (j : ℕ)
+    → owing j p ≡ 0
+    → (settle w i p).pools j ≡ w.pools j
+unfolding settle writeOff reflag
+settle_spares w i p j z = go (isEmpty p.held)
+  where
+    go : (c : Bool)
+        → (cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).pools j ≡ w.pools j
+    go true = let n : ltb 0 (owing j p) ≡ false = rw z refl in rw n refl
+    go false = spared (w.pools j) p.flag (wantsFlag w p) (owing j p) z
+
+pub other_pools : (op : Op) {w w' : World} (j : ℕ)
+    → Inv w
+    → step op w ≡ some w'
+    → names-pool op w j ≡ false
+    → w'.pools j ≡ w.pools j
+unfolding step supply redeem deposit withdraw borrow repay liquidate mark reflag
+other_pools open-portfolio j I h other = rw (sym (some_injective h)) refl
+other_pools (open-stake k) j I h other = rw (sym (some_injective h)) refl
+other_pools (supplies i a least) {w} j I h other =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    let o : eqb j s.0.pool ≡ false = grind_qf (s.1, other) in
+    rw (sym (some_injective (guard_spec _ s.2).1), o) refl
+other_pools (redeems i n least) {w} j I h other =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    let o : eqb j s.0.pool ≡ false = grind_qf (s.1, other) in
+    rw (sym (some_injective (guard_spec _ s.2).1), o) refl
+other_pools (deposits i slot k a) {w} j I h other =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot k a) _ p.2 in
+    rw (sym (some_injective (guard_spec _ held.2).1)) refl
+other_pools (borrows i slot k a) {w} j I h other =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let debts = bind_spec (put p.0.debts slot k _) _ p.2 in
+    let o : eqb j k ≡ false = grind_qf (p.1, other) in
+    let n : owed-by p.0 j ≡ false = grind_qf (p.1, other) in
+    rw (sym (some_injective (guard_spec _ debts.2).1), o, n) refl
+other_pools (withdraws i slot a) {w} j I h other =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    let n : owed-by p.0 j ≡ false = grind_qf (p.1, other) in
+    rw (sym (some_injective (guard_spec _ e.2).1), n) refl
+other_pools (repays i slot limit) {w} j I h other =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    let o : eqb j e.0.asset ≡ false = grind_qf (p.1, e.1, other) in
+    rw (sym (some_injective (guard_spec _ e.2).1), o) refl
+other_pools (liquidates i dslot cslot limit least) {w = w0} j I h other =
+    let p = bind_spec (get_elem? w0.portfolios i) _ h in
+    let d = bind_spec (get_elem? p.0.debts dslot) _ p.2 in
+    let c = bind_spec (get_elem? p.0.held cslot) _ d.2 in
+    let g = guard_spec _ c.2 in
+    let n : owed-by p.0 j ≡ false = grind_qf (p.1, other) in
+    let w : World = accrue (owed-by p.0) w0 in
+    let t : Terms = terms w p.0 d.0 c.0 limit in
+    let r : Payment = pay (w.pools d.0.asset).index d.0.amount t.most in
+    let I1 = accrue_pres (owed-by p.0) w0 I in
+    let le = cleared_le (w.pools d.0.asset).index d.0.amount t.most (I1.from-one d.0.asset) in
+    let pays : 0 < r.cleared = grind_qf in
+    let o : eqb j d.0.asset ≡ false = apart p.0 d.0 j n (omega (pays, le, entry_le p.0.debts dslot d.0 d.1)) in
+    let less = sumOf_leave (amountIn j) p.0.debts dslot d.0 (d.0.amount - r.cleared) d.1 in
+    let zero-left = left p.0 d.0 j n o less in
+    rw (sym (some_injective g.1)) (settle_spares _ i _ j zero-left ∙ rw (o, n) refl)
+  where
+    apart : (p : Portfolio) (d : Entry) (j : ℕ)
+        → owed-by p j ≡ false
+        → 0 < owing d.asset p
+        → eqb j d.asset ≡ false
+    apart p d j n pos = go (eqb j d.asset) refl
+      where
+        go : (c : Bool) → eqb j d.asset ≡ c → eqb j d.asset ≡ false
+        go true e =
+            let same : j ≡ d.asset = grind_qf in
+            absurd (omega (subst (λ k. owing k p ≡ 0) same (not_owed p j n), pos))
+        go false e = e
+
+    left : (p : Portfolio) (d : Entry) (j : ℕ) {x m : ℕ}
+        → owed-by p j ≡ false
+        → eqb j d.asset ≡ false
+        → x + amountIn j d ≡ owing j p + amountIn j (record { asset = d.asset; amount = m })
+        → x ≡ 0
+    left p d j {x} {m} n o s =
+        omega (s, not_owed p j n, amountIn_other j d o,
+          amountIn_other j (record { asset = d.asset; amount = m }) o)
+other_pools (marks i fl) {w = w0} j I h other =
+    let p = bind_spec (get_elem? w0.portfolios i) _ h in
+    let n : owed-by p.0 j ≡ false = grind_qf (p.1, other) in
+    rw (sym (some_injective (guard_spec _ p.2).1))
+      (spared _ p.0.flag fl (owing j p.0) (not_owed p.0 j n) ∙ rw n refl)
+other_pools (quote-listing k q) j I h other = rw (sym (some_injective h)) refl
+other_pools (quote-pool k q) j I h other = rw (sym (some_injective h), other) refl
+other_pools (donate-listing k a) j I h other = rw (sym (some_injective h)) refl
+other_pools (donate-pool k a) j I h other = rw (sym (some_injective h), other) refl
+other_pools (tick t) j I h other = rw (sym (some_injective (guard_spec _ h).1)) refl
+
+-- What was lost
+
+pub accrued_lost : (c : Bool) (now : ℕ) (b : Pool) → (cond c (accruePool now b) b).lost ≡ b.lost
+accrued_lost true now b = refl
+accrued_lost false now b = refl
+
+pub dropped_lost : (old : Bool) (n : ℕ) (b : Pool) → (dropDebt old n b).lost ≡ b.lost
+dropped_lost true n b = refl
+dropped_lost false n b = refl
+
+reflagged_lost : (old new : Bool) (n : ℕ) (b : Pool)
+    → (addDebt new n (dropDebt old n b)).lost ≡ b.lost
+reflagged_lost true true n b = refl
+reflagged_lost true false n b = refl
+reflagged_lost false true n b = refl
+reflagged_lost false false n b = refl
+
+-- A write-off adds what the portfolio owed to `lost`, and a liquidation without one leaves it alone.
+pub settle_lost : (w : World) (i : ℕ) (p : Portfolio) (k : ℕ)
+    → ((settle w i p).pools k).lost
+      ≡ cond (isEmpty p.held && owed-by p k)
+        (min ((w.pools k).lost + owedAt (w.pools k).index (owing k p)) U64MAX) (w.pools k).lost
+unfolding settle writeOff reflag
+settle_lost w i p k = go (isEmpty p.held)
+  where
+    down : (o old : Bool) (n : ℕ) (b : Pool)
+        → (cond o (writeDown old n b) b).lost ≡ cond o (min (b.lost + owedAt b.index n) U64MAX) b.lost
+    down true true n b = refl
+    down true false n b = refl
+    down false old n b = refl
+
+    go : (c : Bool)
+        → ((cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).pools k).lost
+          ≡ cond (c && owed-by p k)
+            (min ((w.pools k).lost + owedAt (w.pools k).index (owing k p)) U64MAX) (w.pools k).lost
+    go true = down (owed-by p k) p.flag (owing k p) (w.pools k)
+    go false = reflagged_lost p.flag (wantsFlag w p) (owing k p) (w.pools k)
+
+pub updated_lost : (which : ℕ → Bool) (w : World) (n : ℕ) (b' : Pool) (k : ℕ)
+    → b'.lost ≡ ((accrue which w).pools n).lost
+    → (update (accrue which w).pools n b' k).lost ≡ (w.pools k).lost
+updated_lost which w n b' k h =
+    at_update {A = Pool} (λ j b. b.lost ≡ (w.pools j).lost) (accrue which w).pools n b' k
+      (h ∙ accrued_lost (which n) w.now (w.pools n))
+      λ e. accrued_lost (which k) w.now (w.pools k)
+
+-- Nothing but a liquidation changes `lost`.
+abbrev pub liquidation : Op → Bool
+liquidation (liquidates i dslot cslot limit least) = true
+liquidation _ = false
+
+pub step_lost : (op : Op) {w w' : World} (k : ℕ)
+    → step op w ≡ some w'
+    → liquidation op ≡ false
+    → (w'.pools k).lost ≡ (w.pools k).lost
+unfolding step supply redeem deposit withdraw borrow repay liquidate mark reflag
+step_lost open-portfolio k h quiet = rw (sym (some_injective h)) refl
+step_lost (open-stake n) k h quiet = rw (sym (some_injective h)) refl
+step_lost (supplies i a least) {w} k h quiet =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    rw (sym (some_injective (guard_spec _ s.2).1))
+      (updated_lost (only s.0.pool) w s.0.pool _ k refl)
+step_lost (redeems i n least) {w} k h quiet =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    rw (sym (some_injective (guard_spec _ s.2).1))
+      (updated_lost (only s.0.pool) w s.0.pool _ k refl)
+step_lost (deposits i slot n a) {w} k h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot n a) _ p.2 in
+    rw (sym (some_injective (guard_spec _ held.2).1)) refl
+step_lost (borrows i slot n a) {w} k h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let debts = bind_spec (put p.0.debts slot n _) _ p.2 in
+    rw (sym (some_injective (guard_spec _ debts.2).1))
+      (updated_lost (λ j. owed-by p.0 j || only n j) w n _ k refl)
+step_lost (withdraws i slot a) {w} k h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1)) (accrued_lost (owed-by p.0 k) w.now (w.pools k))
+step_lost (repays i slot limit) {w} k h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1))
+      (updated_lost (only e.0.asset) w e.0.asset _ k (dropped_lost p.0.flag _ _))
+step_lost (liquidates i dslot cslot limit least) k h quiet = absurd grind
+step_lost (marks i fl) {w} k h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    rw (sym (some_injective (guard_spec _ p.2).1))
+      (reflagged_lost p.0.flag fl (owing k p.0) _ ∙ accrued_lost (owed-by p.0 k) w.now (w.pools k))
+step_lost (quote-listing n q) k h quiet = rw (sym (some_injective h)) refl
+step_lost (quote-pool n q) {w} k h quiet =
+    rw (sym (some_injective h)) (at_update {A = Pool} (λ j b. b.lost ≡ (w.pools j).lost) w.pools n _ k refl λ _. refl)
+step_lost (donate-listing n a) k h quiet = rw (sym (some_injective h)) refl
+step_lost (donate-pool n a) {w} k h quiet =
+    rw (sym (some_injective h)) (at_update {A = Pool} (λ j b. b.lost ≡ (w.pools j).lost) w.pools n _ k refl λ _. refl)
+step_lost (tick t) k h quiet = rw (sym (some_injective (guard_spec _ h).1)) refl

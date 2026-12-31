@@ -1,0 +1,90 @@
+-- A member pays another's debt and gets collateral for it.
+from RattleGenerated.Prelude use ThisTarget
+mod Liquidating ⦃this_target : ThisTarget⦄ where
+
+use Rattle.minimal.specs as specs
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.kernel.specs.Facts use ok_same
+from Rattle.kernel.types use ledger-Trade
+from Rattle.minimal.crate.needs use program-liquidate-returns-goal
+from Rattle.minimal.crate.proofs.Steps use
+    deposited, finish, first_is, first_kept, kept_seat, opened, same_shown, stored_listing, stored_pool, two_seats
+from lendhouse.Settings use keeps_liquidate
+from lendhouse.Spec use Listing, Pool, accruePool, update
+from lendhouse.Standing use local-deposit, local-liquidate
+from minimal.Book use Seat, head-in, portfolio-of, quote-in, seat-in, shown
+from minimal.Shapes use deposit_seated, liquidate_slim
+from minimal.Turns use amount, asker, least, liquidates, other, seat
+from minimal.Writing use Rewrites
+from native.Bool use eqb
+from std.Bool use false, not, true
+from std.List use List
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+both_ways : (i j : ℕ) → not (eqb i j) ≡ true → (eqb i j ≡ false) × (eqb j i ≡ false)
+both_ways i j is = (grind_qf, grind_qf)
+
+pub program-liquidate-returns {𝓁} : program-liquidate-returns-goal {𝓁}
+program-liquidate-returns known flow is =
+    let now = known.args.now in
+    let ix = known.args.data.now in
+    let old = known.args.raw.old in
+    let place = known.byte.result in
+    let from = known.byte-2.result in
+    let O = opened known.byte.ensures.value (known.own_seat-mine.ensures.value _ known.in_ok-mine.is) (known.read_book-listing.ensures.value _ known.in_ok-listing.is) in
+    let (_, there, theirs) = known.seat-theirs.ensures.value _ known.in_ok-theirs.is in
+    let ql = quote-in 304 old in
+    let q = quote-in 328 old in
+    let l = known.in_ok-listing.field-0.0 in
+    let me = asker ix (seat-in old) in
+    let them = seat-in old from in
+    let last = known.element-standing-loans.value in
+    let after = known.in_ok-after.field-0 in
+    let t : ledger-Trade = known.in_ok-trade.field-0 in
+    let apart = both_ways place from (known.check.ensures.ok known.in_ok-check.is) in
+    let is-place : place ≡ seat ix = known.byte.ensures.value in
+    let is-from : from ≡ other ix = known.byte-2.ensures.value in
+    let grown : specs.pool q known.in_ok-until_now.field-0 ≡ accruePool now (head-in old).pool =
+      (known.until_now.ensures.value _ known.in_ok-until_now.is).1 q ∙ ap (accruePool now) O.pool in
+    let (asked, moved, enough) = known.liquidate-trade.ensures.value t (specs.lone q) known.in_ok-trade.is in
+    let a = specs.standing (specs.lone q) known.borrow-liquidate.new in
+    let limit = known.read_u64.result in
+    let min = known.read_u64-2.result in
+    let runs : local-liquidate (shown now (head-in old).listing (accruePool now (head-in old).pool) them) 0 0 limit min ≡ some (a, specs.trade t) =
+      subst (λ x. local-liquidate x 0 0 limit min ≡ some (a, specs.trade t))
+        (known.standing-standing.ensures.value.1 them.who ∙ same_shown O.listing grown theirs) asked in
+    let (left, same) = kept_seat {s' = known.changed.result} theirs (liquidate_slim {s = them} limit min runs).0.seated known.changed.ensures.value in
+    let less : Listing = record (head-in old).listing { total = (head-in old).listing.total - t.seized; vault = (head-in old).listing.vault - t.seized } in
+    let is-less : specs.listing ql t.listing ≡ less =
+      ap (specs.listing ql) moved ∙ ap (λ (h : Listing). record h { total = h.total - t.seized; vault = h.vault - t.seized }) O.listing in
+    let p' = specs.portfolio known.borrow-deposit.new in
+    let puts : local-deposit (portfolio-of me) less 0 0 t.seized ≡ some (p', specs.listing ql after) =
+      deposited ql t.listing after (known.portfolio-portfolio.ensures.value known.args.who.now ∙ ap portfolio-of O.asks) is-less
+        (known.deposit-after.ensures.value after (specs.outside ql) known.in_ok-after.is) in
+    let (got, same') = kept_seat {s' = known.changed-2.result} O.asks (deposit_seated {s = me} _ puts) known.changed-2.ensures.value in
+    let left-seat = specs.seat (seat-in old (other ix)).who known.changed.result in
+    let got-seat = specs.seat me.who known.changed-2.result in
+    let wrote : Rewrites known.args.raw.new (specs.saved after.total last.pool (head-in old))
+        (update (update (seat-in old) (other ix) left-seat) (seat ix) got-seat) =
+      subst (λ i. Rewrites known.args.raw.new (specs.saved after.total last.pool (head-in old))
+            (update (update (seat-in old) (other ix) left-seat) i (specs.seat (seat-in old i).who known.changed-2.result))) is-place
+        (subst (λ j. Rewrites known.args.raw.new (specs.saved after.total last.pool (head-in old))
+              (update (update (seat-in old) j (specs.seat (seat-in old j).who known.changed.result)) place (specs.seat (seat-in old place).who known.changed-2.result))) is-from
+          (two_seats place from known.changed.result known.changed-2.result O.few apart.0 known.save.ensures.value
+            (rw known.end-raw known.write_seat.ensures.value))) in
+    subst (specs.Did now ix known.args.who.now old known.args.raw.new) (ok_same is)
+      (finish O after.total last.pool (specs.listing ql after) (specs.pool q last.pool) _
+        (stored_listing ql after puts)
+        (stored_pool q (head-in old).pool last.pool (first_kept q known.borrow-liquidate.new last known.element-standing-loans.is (keeps_liquidate _ _ _ _ _ _ _ runs)))
+        wrote
+        (liquidates a (specs.trade t) (specs.pool q last.pool) (specs.listing ql after) left-seat got-seat known.requires.2 O.there
+          (subst (λ j. j < (head-in old).count) is-from there)
+          (subst (λ j. eqb j (seat ix) ≡ false) is-from (subst (λ i. eqb from i ≡ false) is-place apart.1))
+          (subst (λ j. local-liquidate (shown now (head-in old).listing (accruePool now (head-in old).pool) (seat-in old j)) 0 0 (amount ix) (least ix) ≡ some (a, specs.trade t)) is-from
+            (rw (sym known.read_u64.ensures.value, sym known.read_u64-2.ensures.value) runs))
+          (subst (λ (h : Listing). t.seized ≤ h.total) O.listing enough)
+          (subst (λ j. a.portfolio ≡ portfolio-of (specs.seat (seat-in old j).who known.changed.result)) is-from left)
+          (first_is q known.borrow-liquidate.new last _ known.element-standing-loans.is)
+          (subst (λ j. minimal.Turns.Same (seat-in old j) (specs.seat (seat-in old j).who known.changed.result)) is-from same)
+          (puts ∙ ap (λ p. some (p, specs.listing ql after)) got) same'))

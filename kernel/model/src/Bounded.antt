@@ -1,0 +1,1125 @@
+-- What the bad assets can cost a pool, §10 of docs/kernel.md.
+--
+-- Fix some bad listings and pools, and a pool `k` that isn't one of them. The bad ones' prices may say
+-- anything at any time. Then no operation of the kernel makes more hidden, and none adds to what the
+-- pool has lost and may lose, but for two atoms of rounding in a liquidation, or it leaves the pool
+-- open, and then `open_loss` bounds that. `loss_bounded` sums
+-- that since the last time that the pool was open, with what prices, time, interest and new settings did between operations.
+from Prim.Native.Nat use min, suc, zero-le, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from lendhouse.Arith use ceilDiv_bounds, ceilDiv_mono, div_mono
+from lendhouse.Resets use Reset
+from lendhouse.Bounds use Live, live_inv, live_valid, next, resets, start
+from lendhouse.Health use HealthyAt, Valid, borrow_healthy, fresh_lenient, healthy_covered, withdraw_healthy
+from lendhouse.Holes use
+    all_at_stake, debt_side, held_side, hides_less, less_debt, more_held, nothing_at_stake, paid-down, stake_grows
+from lendhouse.Inv use Inv, accrue_pres, owingAs, sumOf_leave, sumOf_put
+from lendhouse.Isolation use OpenAt, accrue_same, borrow_open, step_settings, valid_same, withdraw_open
+from lendhouse.Liquidation use strict_le_sale, ceil_le, last_seizure, owed_pos, pay_cost, seizure_worth
+from lendhouse.Losses use
+    Bad, SCALE, View, among, at-stake, costOf, doubt, exposed, good-debt, good-held, hidden, hole, junk, look,
+    loss, open_loss
+from lendhouse.Ops use
+    Liquidated, after-liquidation, at_update, bind_spec, bought, cleared_le, empty_clear, entry_le, guard_spec,
+    liquidate_is, modest_terms, nothing_costs, owed_none, put_spec, seizure_le, sumOf_empty, traded
+from lendhouse.Others use accrued_lost, dropped_lost, liquidation, names-pool, settle_lost, step_lost
+from lendhouse.Reach use Start, step_preserves
+from lendhouse.Seen use
+    Reads, covered_clean, index_now, look_same, named_now, ours, price_capped, solvent_clean, step_edits,
+    worth_capped
+from lendhouse.Spec use
+    wholeBurden, wholeTotal, salePrice, BPS, Entry, Listing, ONE, Op, PRICE-BOUND, PRICE-ONE, Payment, Pool,
+    Portfolio, U64MAX, World, accrue, accruePool, allOf, amountIn, borrow, borrows, ceilDiv, clearAll, closed,
+    covered, debtPrice, deposit, deposits, donate-listing, donate-pool, dropDebt, emptyPortfolio, healthy,
+    insolvent, short, isEmpty, leave, lenientPrice, liquidate, liquidates, mark, marks, nextIndex, only, open-portfolio,
+    open-stake, owed-by, owedAt, owing, pay, payIn, proceeds, put, quote-listing, quote-pool, redeem, redeems,
+    reflag, repay, repays, seizure, settle, step, sumOf, supplies, supply, sureCredit, takeOut, tick, wantsFlag,
+    withdraw, withdraws, writeOff
+from lendhouse.Sums use get_set_same, sumOf_append, sumOf_set
+from lendhouse.Lists use some_injective
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, set
+from native.Nat use add-mul, le_refl, le_trans, mul-add, mul-le-mul_left, mul-le-mul_right, mul_assoc
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- An operation that changes one portfolio
+record Swap (w w' : World) (p p' : Portfolio) : Type 0 where
+  at-place : ℕ
+  before : get_elem? w.portfolios at-place ≡ some p
+  after : w'.portfolios ≡ set w.portfolios at-place p'
+
+-- What an operation does to the measures. `extra` is for the rounding.
+record Effect (v : View) (bad : Bad) (k extra : ℕ) (w w' : World) : Type 0 where
+  clean : sumOf (hidden v bad) w'.portfolios ≤ sumOf (hidden v bad) w.portfolios
+  bounded :
+      (loss v bad k (w'.pools k).lost w'.portfolios
+        ≤ loss v bad k (w.pools k).lost w.portfolios + extra * SCALE)
+      ⊎ ((closed (w'.pools k) ≡ false) × ((w'.pools k).index ≡ v.index k))
+
+effect_none : (v : View) (bad : Bad) (k : ℕ) {w w' : World}
+    → w'.portfolios ≡ w.portfolios
+    → (w'.pools k).lost ≡ (w.pools k).lost
+    → Effect v bad k 0 w w'
+effect_none v bad k same lost =
+    rw' (record { clean = rw same (le_refl _); bounded = inl (rw (same, lost) omega) })
+  where
+    rw' : {A : Type 0} → A → A
+    rw' a = a
+
+effect_swap : (v : View) (bad : Bad) (k extra : ℕ) {w w' : World} {p p' : Portfolio}
+    → Swap w w' p p'
+    → hidden v bad p' ≤ hidden v bad p
+    → ((w'.pools k).lost * ONE * v.price k + at-stake v bad k p'
+        ≤ (w.pools k).lost * ONE * v.price k + at-stake v bad k p + extra * SCALE)
+      ⊎ ((closed (w'.pools k) ≡ false) × ((w'.pools k).index ≡ v.index k))
+    → Effect v bad k extra w w'
+unfolding loss
+effect_swap v bad k extra {w} {w'} {p} {p'} s h l = record {
+  clean = rw s.after (omega (h, sumOf_set (hidden v bad) w.portfolios s.at-place p p' s.before));
+  bounded = elim l [
+    | inl le ↦ inl (
+        rw s.after (omega (le, sumOf_set (at-stake v bad k) w.portfolios s.at-place p p' s.before)))
+    | inr o ↦ inr o
+  ];
+}
+
+owes_nothing : (k : ℕ) (p : Portfolio) → isEmpty p.debts ≡ true → owing k p ≡ 0
+owes_nothing k p clear = sumOf_empty (amountIn k) p.debts (λ e z. grind_qf z) clear
+
+-- Without debts nothing is at stake or hidden.
+free_stake :
+    (v : View) (bad : Bad) (k : ℕ) (p : Portfolio) → isEmpty p.debts ≡ true → at-stake v bad k p ≡ 0
+free_stake v bad k p clear = nothing_at_stake v bad k p (owes_nothing k p clear)
+
+free_hidden : (v : View) (bad : Bad) (p : Portfolio) → isEmpty p.debts ≡ true → hidden v bad p ≡ 0
+unfolding hidden good-debt
+free_hidden v bad p clear =
+    let zero-debt =
+      sumOf_empty (λ e. cond (among e.asset bad.pools) 0 (costOf v e)) p.debts
+        (λ e z. drop (among e.asset bad.pools) (nothing_costs _ _ (owed_none _ e.amount z)))
+        clear in
+    either p.flag (omega zero-debt)
+  where
+    either : {n : ℕ} (c : Bool) → n ≡ 0 → cond c 0 n ≡ 0
+    either true e = refl
+    either false e = e
+
+    drop : {n : ℕ} (c : Bool) → n ≡ 0 → cond c 0 n ≡ 0
+    drop true e = refl
+    drop false e = e
+
+-- Taking out: a withdrawal or a loan
+
+-- The test of every debt says it of a pool that is owed anything.
+each_open : (w : World) (k : ℕ) (es : List Entry)
+    → (allOf (λ e. eqb e.amount 0 || not (closed (w.pools e.asset))) es ≡ true)
+    → 0 < sumOf (amountIn k) es
+    → closed (w.pools k) ≡ false
+each_open w k [] h pos = absurd omega
+each_open w k (e ∷ es) h pos = go (eqb e.asset k) refl (each_open w k es) h pos
+  where
+    here : (c : Bool)
+        → closed (w.pools k) ≡ c
+        → e.asset ≡ k
+        → (eqb e.amount 0 || not (closed (w.pools e.asset))) ≡ true
+        → 0 < e.amount
+        → c ≡ false
+    here c t is ok some-owed =
+        let mine = subst (λ j. (eqb e.amount 0 || not (closed (w.pools j))) ≡ true) is ok in
+        grind_qf (mine, t, some-owed)
+
+    go : (c : Bool)
+        → eqb e.asset k ≡ c
+        → (allOf (λ e. eqb e.amount 0 || not (closed (w.pools e.asset))) es ≡ true
+            → 0 < sumOf (amountIn k) es
+            → closed (w.pools k) ≡ false)
+        → (eqb e.amount 0 || not (closed (w.pools e.asset)))
+            && allOf (λ e. eqb e.amount 0 || not (closed (w.pools e.asset))) es
+          ≡ true
+        → 0 < cond c e.amount 0 + sumOf (amountIn k) es
+        → closed (w.pools k) ≡ false
+    go false t later h pos = later (grind h) (omega pos)
+    go true t later h pos = split (eqb e.amount 0) refl
+      where
+        split : (z : Bool) → eqb e.amount 0 ≡ z → closed (w.pools k) ≡ false
+        split true z = later (grind h) let n : e.amount ≡ 0 = grind_qf in omega (n, pos)
+        split false z = here (closed (w.pools k)) refl grind_qf (grind h) grind_qf
+
+ltb_true : {n : ℕ} → ltb 0 n ≡ true → 0 < n
+ltb_true {n} t = grind_qf
+
+ltb_false : {n : ℕ} → ltb 0 n ≡ false → n ≡ 0
+ltb_false {n} t = grind_qf
+
+-- After an operation that accrued all that a portfolio owes, tests of it read what the measures see.
+reads_after : (op : Op) {w w' : World} (p : Portfolio)
+    → ours op ≡ true
+    → Inv w
+    → step op w ≡ some w'
+    → ((j : ℕ) → owed-by p j ≡ true → names-pool op w j ≡ true)
+    → Reads (look w) w' p
+reads_after op {w} {w'} p o I h named =
+    let same = look_same op o I h in
+    let E = step_edits op o h in
+    subst (λ v. Reads v w' p) same
+      (record {
+        index = λ j owes. sym (
+            index_now (w'.pools j) w'.now ((step_preserves op I h).to-max j)
+              (named_now op j E.1 (E.1.named j (named j owes))).0);
+        price = λ j. refl;
+        worth = λ j. refl;
+        bonus = λ j. refl;
+      })
+
+leaving : (op : Op) (bad : Bad) (k : ℕ) {w w' : World} {p p' : Portfolio}
+    → ours op ≡ true
+    → Valid w
+    → Inv w
+    → step op w ≡ some w'
+    → liquidation op ≡ false
+    → (s : Swap w w' p p') → HealthyAt w' s.at-place
+    → OpenAt w' s.at-place
+    → ((j : ℕ) → owed-by p' j ≡ true → names-pool op w j ≡ true)
+    → Effect (look w) bad k 0 w w'
+leaving op bad k {w} {w'} {p} {p'} o V I h quiet s well open-at named =
+    effect_swap (look w) bad k 0 s (omega (hides well)) (stakes (ltb 0 (owing k p')) refl open-at)
+  where
+    placed : get_elem? w'.portfolios s.at-place ≡ some p'
+    placed = rw s.after (get_set_same w.portfolios s.at-place p p' s.before)
+
+    R : Reads (look w) w' p'
+    R = reads_after op p' o I h named
+
+    hides : HealthyAt w' s.at-place → hidden (look w) bad p' ≡ 0
+    hides (q, at, ok) =
+        let same : q ≡ p' = some_injective (sym at ∙ placed) in
+        subst (λ q. hidden (look w) bad q ≡ 0) same (one q (sym same) ok)
+      where
+        one : (q : Portfolio)
+            → p' ≡ q
+            → (isEmpty q.debts ≡ true) ⊎ (healthy w' q ≡ true)
+            → hidden (look w) bad q ≡ 0
+        one q same (inl clear) = free_hidden (look w) bad q clear
+        one q same (inr ok) =
+            let V' = valid_same V (step_settings op h) in
+            covered_clean bad V' (worth_capped w) (subst (Reads (look w) w') same R)
+              (healthy_covered V' q ok)
+
+    stakes : (c : Bool)
+        → ltb 0 (owing k p') ≡ c
+        → OpenAt w' s.at-place
+        → ((w'.pools k).lost * ONE * (look w).price k + at-stake (look w) bad k p'
+            ≤ (w.pools k).lost * ONE * (look w).price k + at-stake (look w) bad k p + 0 * SCALE)
+          ⊎ ((closed (w'.pools k) ≡ false) × ((w'.pools k).index ≡ (look w).index k))
+    stakes false t _ =
+        let none-owed : owing k p' ≡ 0 = ltb_false t in
+        inl (rw (step_lost op k h quiet) (omega (nothing_at_stake (look w) bad k p' none-owed)))
+    stakes true t (q, at, ok) =
+        let same : q ≡ p' = some_injective (sym at ∙ placed) in
+        let owes : 0 < owing k q = rw same (ltb_true t) in
+        elim ok [
+          | inl clear ↦ absurd (omega (owes, owes_nothing k q clear))
+          | inr u ↦ inr (each_open w' k q.debts u.all-open owes, R.index k t)
+        ]
+
+-- A liquidation
+
+traded_lost : (w : World) (fl : Bool) (d : Entry) (r : Payment) (c : Entry) (got k : ℕ)
+    → ((takeOut (payIn w fl d r) c got).pools k).lost ≡ (w.pools k).lost
+traded_lost w fl d r c got k =
+    at_update (λ j b. b.lost ≡ (w.pools j).lost) w.pools d.asset _ k (dropped_lost fl r.cleared _)
+      λ _. refl
+
+accrued_index : (which : ℕ → Bool) (w : World) (j : ℕ)
+    → which j ≡ true
+    → ((accrue which w).pools j).index ≡ nextIndex (w.pools j) w.now
+accrued_index which w j t = rw t refl
+
+accrued_price : (which : ℕ → Bool) (w : World) (j : ℕ)
+    → debtPrice ((accrue which w).pools j) w.now ≡ debtPrice (w.pools j) w.now
+accrued_price which w j = go (which j)
+  where
+    go : (c : Bool)
+        → debtPrice (cond c (accruePool w.now (w.pools j)) (w.pools j)) w.now
+          ≡ debtPrice (w.pools j) w.now
+    go true = refl
+    go false = refl
+
+-- Between the payment and `settle` the tests still read what the measures see.
+reads_traded :
+    (w : World) (fl : Bool) (p p1 : Portfolio) (d : Entry) (r : Payment) (c : Entry) (got : ℕ)
+    → ((j : ℕ) → owed-by p1 j ≡ true → owed-by p j ≡ true)
+    → Reads (look w) (takeOut (payIn (accrue (owed-by p) w) fl d r) c got) p1
+reads_traded w fl p p1 d r c got owes = record {
+  index = λ j t. index-kept j ∙ accrued_index (owed-by p) w j (owes j t);
+  price = λ j. price-kept j ∙ accrued_price (owed-by p) w j;
+  worth = λ j.
+      at_update (λ j l. lenientPrice l w.now ≡ lenientPrice (w.listings j) w.now) w.listings c.asset
+        _ j refl λ _. refl;
+  bonus =
+      λ j. at_update (λ j l. l.bonus ≡ (w.listings j).bonus) w.listings c.asset _ j refl λ _. refl;
+}
+  where
+    w1 : World
+    w1 = accrue (owed-by p) w
+
+    index-kept : (j : ℕ) → ((payIn w1 fl d r).pools j).index ≡ (w1.pools j).index
+    index-kept j =
+        at_update (λ j b. b.index ≡ (w1.pools j).index) w1.pools d.asset _ j (kept fl) λ _. refl
+      where
+        kept : (fl : Bool)
+            → (dropDebt fl r.cleared (w1.pools d.asset)).index ≡ (w1.pools d.asset).index
+        kept true = refl
+        kept false = refl
+
+    price-kept :
+        (j : ℕ) → debtPrice ((payIn w1 fl d r).pools j) w.now ≡ debtPrice (w1.pools j) w.now
+    price-kept j =
+        at_update (λ j b. debtPrice b w.now ≡ debtPrice (w1.pools j) w.now) w1.pools d.asset _ j
+          (kept fl) λ _. refl
+      where
+        kept : (fl : Bool)
+            → debtPrice
+                (record (dropDebt fl r.cleared (w1.pools d.asset)) {
+                  cash = (w1.pools d.asset).cash + r.cost;
+                  vault = (w1.pools d.asset).vault + r.cost;
+                })
+                w.now
+              ≡ debtPrice (w1.pools d.asset) w.now
+        kept true = refl
+        kept false = refl
+
+same_stake : (v : View) (bad : Bad) (k : ℕ) (p : Portfolio) (fl : Bool)
+    → at-stake v bad k (record p { flag = fl }) ≡ at-stake v bad k p
+unfolding at-stake hole good-debt doubt good-held
+same_stake v bad k p fl = refl
+
+-- The two sides of a trade together
+both_sides :
+    (v : View) (bad : Bad) (p : Portfolio) (dslot cslot : ℕ) (d c : Entry) (n got : ℕ) {w atom : ℕ}
+    → good-debt v bad (paid-down p dslot d n) + doubt v bad (paid-down p dslot d n) + w
+      ≤ good-debt v bad p + doubt v bad p + atom
+    → good-held v bad p
+      ≤ good-held v bad (record p { held = leave p.held cslot c (c.amount - got) }) + w
+    → let p1 : Portfolio = record p {
+      held = leave p.held cslot c (c.amount - got);
+      debts = leave p.debts dslot d (d.amount - n);
+    } in
+      good-debt v bad p1 + doubt v bad p1 + good-held v bad p
+      ≤ good-debt v bad p + doubt v bad p + good-held v bad p1 + atom
+unfolding good-debt doubt good-held
+both_sides v bad p dslot cslot d c n got a b = omega (a, b)
+
+-- The payment and what it buys
+trade_stake : {w w' : World} {i dslot cslot limit least : ℕ} (bad : Bad) (k atom : ℕ)
+    → Valid w
+    → Inv w
+    → (L : Liquidated w w' i dslot cslot limit least)
+    → ((j : ℕ) → ceilDiv (w.pools j).maxPrice PRICE-ONE ≤ atom)
+    → let p1 : Portfolio =
+        after-liquidation (accrue (owed-by L.p) w) L.p dslot L.d cslot L.c L.t in
+      (at-stake (look w) bad k p1 ≤ at-stake (look w) bad k L.p + atom * SCALE)
+      × ((j : ℕ) → owing j p1 ≤ owing j L.p)
+trade_stake {w} {dslot = dslot} {cslot = cslot} {limit = limit} bad k atom V I L fits =
+    (elim (last_seizure last r.cost q L.t.bonus (salePrice l w.now) L.c.amount) [
+      | inl same ↦ stake_grows v bad k atom L.p p1 (less k) (sides same)
+      | inr (was-last, _) ↦ omega (free_stake v bad k p1 (cleared-all was-last))
+    ],
+      less)
+  where
+    v : View
+    v = look w
+
+    w1 : World
+    w1 = accrue (owed-by L.p) w
+
+    b : Pool
+    b = w1.pools L.d.asset
+
+    l : Listing
+    l = w.listings L.c.asset
+
+    q : ℕ
+    q = debtPrice b w.now
+
+    r : Payment
+    r = pay b.index L.d.amount L.t.most
+
+    p1 : Portfolio
+    p1 = after-liquidation w1 L.p dslot L.d cslot L.c L.t
+
+    last : Bool
+    last = L.p.flag && isEmpty (leave L.p.debts dslot L.d (L.d.amount - r.cleared))
+
+    got : ℕ
+    got = bought w1 L.p dslot L.d L.c L.t
+
+    from : ONE ≤ b.index
+    from = (accrue_pres (owed-by L.p) w I).from-one L.d.asset
+
+    part : r.cleared ≤ L.d.amount
+    part = cleared_le b.index L.d.amount L.t.most from
+
+    less : (j : ℕ) → owing j p1 ≤ owing j L.p
+    less j = omega (sumOf_leave (amountIn j) L.p.debts dslot L.d (L.d.amount - r.cleared) L.at-d,
+        smaller (eqb L.d.asset j))
+      where
+        smaller : (c : Bool) → cond c (L.d.amount - r.cleared) 0 ≤ cond c L.d.amount 0
+        smaller true = omega
+        smaller false = zero-le
+
+    cleared-all : last ≡ true → isEmpty p1.debts ≡ true
+    cleared-all h = grind h
+
+    owes : owed-by L.p L.d.asset ≡ true
+    owes = grind_qf (entry_le L.p.debts dslot L.d L.at-d, part, L.pays)
+
+    index-is : b.index ≡ v.index L.d.asset
+    index-is = accrued_index (owed-by L.p) w L.d.asset owes
+
+    price-is : q ≡ v.price L.d.asset
+    price-is = accrued_price (owed-by L.p) w L.d.asset
+
+    sides :
+        got ≡ seizure false r.cost q L.t.bonus (salePrice l w.now) L.c.amount
+        → good-debt v bad p1 + doubt v bad p1 + good-held v bad L.p
+          ≤ good-debt v bad L.p + doubt v bad L.p + good-held v bad p1 + atom
+    sides same =
+        let paid : ℕ = r.cost * q / PRICE-ONE in
+        let cost-is : r.cost ≡ owedAt (v.index L.d.asset) r.cleared =
+          pay_cost b.index L.d.amount L.t.most ∙ ap (λ i. owedAt i r.cleared) index-is in
+        let worth-is : owedAt (v.index L.d.asset) r.cleared * v.price L.d.asset / PRICE-ONE ≡ paid =
+          rw (cost-is, price-is) refl in
+        let some-owed : 0 < owedAt (v.index L.d.asset) r.cleared =
+          omega
+            (cost-is, pay_cost b.index L.d.amount L.t.most, owed_pos b.index r.cleared from L.pays) in
+        let debts =
+          debt_side v bad L.p dslot L.d r.cleared atom L.at-d part some-owed
+            (price_capped w L.d.asset) (fits L.d.asset) in
+        let priced : got * v.worth L.c.asset ≤ paid * (BPS + v.bonus L.c.asset) / BPS * PRICE-ONE =
+          rw (fresh_lenient (V.listing L.c.asset) w.now L.fresh-held)
+            (le_trans (mul-le-mul_left got (strict_le_sale l w.now))
+              (rw same (le_trans (seizure_worth r.cost q L.t.bonus (salePrice l w.now) L.c.amount)
+              (mul-le-mul_right PRICE-ONE (div_mono BPS (mul-le-mul_left paid (omega (modest_terms L)))))))) in
+        let held = held_side v bad L.p cslot L.c got paid L.at-c (seizure_le _ _ _ _ _ _) priced in
+        both_sides v bad L.p dslot cslot L.d L.c r.cleared got debts (omega (held, worth-is))
+
+-- What `settle` leaves: whoever keeps debts without a flag isn't insolvent, and a write-off moves what was at
+-- stake to what is lost, and rounds it up to an atom.
+
+flagged_shape : (i : ℕ) (w : World) (p : Portfolio)
+    → isEmpty p.held ≡ false
+    → (settle w i p).portfolios ≡ set w.portfolios i (record p { flag = wantsFlag w p })
+unfolding settle reflag
+flagged_shape i w p has = rw has refl
+
+written : (i : ℕ) (w : World) (p : Portfolio)
+    → isEmpty p.held ≡ true
+    → (settle w i p).portfolios
+      ≡ set w.portfolios i (record p { debts = clearAll p.debts; flag = false })
+unfolding settle writeOff
+written i w p has = rw has refl
+
+wants : (w : World) (p : Portfolio)
+    → isEmpty p.debts ≡ false
+    → insolvent w p ≡ true
+    → wantsFlag w p ≡ true
+unfolding wantsFlag
+wants w p e s = rw (e, s) refl
+
+flag_insolvent :
+    (w : World) (p : Portfolio) (fl : Bool) → insolvent w (record p { flag = fl }) ≡ insolvent w p
+unfolding insolvent proceeds wholeTotal
+flag_insolvent w p fl = refl
+
+flag_reads : {v : View} {w : World} {p : Portfolio} (fl : Bool)
+    → Reads v w p
+    → Reads v w (record p { flag = fl })
+flag_reads fl R = record { index = R.index; price = R.price; worth = R.worth; bonus = R.bonus }
+
+flagged_hidden : (v : View) (bad : Bad) (p : Portfolio) → p.flag ≡ true → hidden v bad p ≡ 0
+unfolding hidden good-debt good-held junk
+flagged_hidden v bad p t = rw t refl
+
+owed_rounds : (index n : ℕ) → owedAt index n * ONE ≤ n * index + ONE
+unfolding owedAt
+owed_rounds index n = omega (ceilDiv_bounds (n * index) ONE omega).1
+
+abbrev Settles : View → Bad → ℕ → ℕ → World → World → ℕ → Portfolio → Type 0
+Settles v bad k atom w w' i p1 =
+    (p2 : Portfolio) × (w'.portfolios ≡ set w.portfolios i p2)
+    × (hidden v bad p2 ≡ 0)
+    × ((w'.pools k).lost * ONE * v.price k + at-stake v bad k p2
+        ≤ (w.pools k).lost * ONE * v.price k + at-stake v bad k p1 + atom * SCALE)
+
+keeps : {v : View} (bad : Bad) (k atom i : ℕ) (w : World) (p1 : Portfolio)
+    → isEmpty p1.held ≡ false
+    → ((j : ℕ) → v.worth j ≤ v.most j)
+    → Reads v w p1
+    → Settles v bad k atom w (settle w i p1) i p1
+keeps {v} bad k atom i w p1 has capped R = (record p1 { flag = wantsFlag w p1 },
+    flagged_shape i w p1 has, clean (isEmpty p1.debts) (insolvent w p1) refl refl,
+    rw (settle_lost w i p1 k, has) (omega (same_stake v bad k p1 (wantsFlag w p1))))
+  where
+    clean : (a b : Bool)
+        → isEmpty p1.debts ≡ a
+        → insolvent w p1 ≡ b
+        → hidden v bad (record p1 { flag = wantsFlag w p1 }) ≡ 0
+    clean true b e s = free_hidden v bad (record p1 { flag = wantsFlag w p1 }) e
+    clean false true e s =
+        flagged_hidden v bad (record p1 { flag = wantsFlag w p1 }) (wants w p1 e s)
+    clean false false e s =
+        solvent_clean bad capped (flag_reads (wantsFlag w p1) R)
+          (flag_insolvent w p1 (wantsFlag w p1) ∙ s)
+
+writes_off : {v : View} (bad : Bad) (k atom i : ℕ) (w : World) (p1 : Portfolio)
+    → isEmpty p1.held ≡ true
+    → among k bad.pools ≡ false
+    → ceilDiv (v.price k) PRICE-ONE ≤ atom
+    → Reads v w p1
+    → Settles v bad k atom w (settle w i p1) i p1
+writes_off {v} bad k atom i w p1 nothing-left good fits R = (p2, written i w p1 nothing-left,
+    free_hidden v bad p2 (empty_clear p1.debts),
+    rw (settle_lost w i p1 k, nothing-left)
+      (part (owed-by p1 k) refl (free_stake v bad k p2 (empty_clear p1.debts))))
+  where
+    p2 : Portfolio
+    p2 = record p1 { debts = clearAll p1.debts; flag = false }
+
+    n : ℕ
+    n = owing k p1
+
+    part : (c : Bool)
+        → owed-by p1 k ≡ c
+        → at-stake v bad k p2 ≡ 0
+        → cond c (min ((w.pools k).lost + owedAt (w.pools k).index n) U64MAX) (w.pools k).lost
+              * ONE
+              * v.price k
+            + at-stake v bad k p2
+          ≤ (w.pools k).lost * ONE * v.price k + at-stake v bad k p1 + atom * SCALE
+    part false t z = omega z
+    part true t z = omega (z, added (w.pools k).lost, all_at_stake v bad k p1 nothing-left good)
+      where
+        idx : ℕ
+        idx = v.index k
+
+        rounded : owedAt (w.pools k).index n * ONE ≤ n * idx + ONE
+        rounded = rw (R.index k t) (owed_rounds idx n)
+
+        atom-worth : ONE * v.price k ≤ atom * SCALE
+        atom-worth = omega ((ceilDiv_bounds (v.price k) PRICE-ONE omega).0,
+            mul-le-mul_right SCALE fits,
+            mul-le-mul_right ONE (ceilDiv_bounds (v.price k) PRICE-ONE omega).0)
+
+        added : (x : ℕ)
+            → min (x + owedAt (w.pools k).index n) U64MAX * ONE * v.price k
+              ≤ x * ONE * v.price k + n * (idx * v.price k) + atom * SCALE
+        added x =
+            let o : ℕ = owedAt (w.pools k).index n in
+            let a : min (x + o) U64MAX * ONE ≤ x * ONE + (n * idx + ONE) =
+              le_trans (mul-le-mul_right ONE (min_le (x + o))) (omega (rounded, add-mul x o ONE)) in
+            omega (mul-le-mul_right (v.price k) a, add-mul (x * ONE) (n * idx + ONE) (v.price k),
+              add-mul (n * idx) ONE (v.price k), mul_assoc n idx (v.price k), atom-worth)
+          where
+            min_le : (m : ℕ) → min m U64MAX ≤ m
+            min_le m = omega
+
+liquidation_effect : (i dslot cslot limit least : ℕ) (bad : Bad) (k atom : ℕ) {w w' : World}
+    → Valid w
+    → Inv w
+    → among k bad.pools ≡ false
+    → ((j : ℕ) → ceilDiv (w.pools j).maxPrice PRICE-ONE ≤ atom)
+    → liquidate w i dslot cslot limit least ≡ some w'
+    → Effect (look w) bad k (2 * atom) w w'
+liquidation_effect i dslot cslot limit least bad k atom {w} {w'} V I good fits h =
+    effect_swap v bad k (2 * atom)
+      (record { at-place = i; before = L.at-p; after = ap (λ w. w.portfolios) L.result ∙ done.1 })
+      (omega done.2)
+      (inl (
+        total (ap (λ w. (w.pools k).lost) L.result)
+          (traded_lost w1 L.p.flag L.d r L.c got k ∙ accrued_lost (owed-by L.p k) w.now (w.pools k))
+          T.0 done.3))
+  where
+    L : Liquidated w w' i dslot cslot limit least
+    L = liquidate_is i dslot cslot limit least h
+
+    v : View
+    v = look w
+
+    w1 : World
+    w1 = accrue (owed-by L.p) w
+
+    r : Payment
+    r = pay (w1.pools L.d.asset).index L.d.amount L.t.most
+
+    got : ℕ
+    got = bought w1 L.p dslot L.d L.c L.t
+
+    w2 : World
+    w2 = traded w1 L.p dslot L.d L.c L.t
+
+    p1 : Portfolio
+    p1 = after-liquidation w1 L.p dslot L.d cslot L.c L.t
+
+    T :
+        (at-stake v bad k p1 ≤ at-stake v bad k L.p + atom * SCALE)
+        × ((j : ℕ) → owing j p1 ≤ owing j L.p)
+    T = trade_stake bad k atom V I L fits
+
+    more-owed : (j : ℕ) → owed-by p1 j ≡ true → owed-by L.p j ≡ true
+    more-owed j t = let a = ltb_true t in grind_qf (T.1 j, a)
+
+    R : Reads v w2 p1
+    R = reads_traded w L.p.flag L.p p1 L.d r L.c got more-owed
+
+    price-fits : ceilDiv (v.price k) PRICE-ONE ≤ atom
+    price-fits = le_trans (ceilDiv_mono PRICE-ONE (price_capped w k)) (fits k)
+
+    settles : (c : Bool) → isEmpty p1.held ≡ c → Settles v bad k atom w2 (settle w2 i p1) i p1
+    settles true e = writes_off bad k atom i w2 p1 e good price-fits R
+    settles false e = keeps bad k atom i w2 p1 e (worth_capped w) R
+
+    done : Settles v bad k atom w2 (settle w2 i p1) i p1
+    done = settles (isEmpty p1.held) refl
+
+    total : {l l2 l' a a1 a2 q x : ℕ}
+        → l' ≡ x
+        → l2 ≡ l
+        → a1 ≤ a + atom * SCALE
+        → x * ONE * q + a2 ≤ l2 * ONE * q + a1 + atom * SCALE
+        → l' * ONE * q + a2 ≤ l * ONE * q + a + 2 * atom * SCALE
+    total e f g h = rw (e, sym f) (omega (g, h))
+
+-- All operations
+
+opened_effect : (v : View) (bad : Bad) (k : ℕ) (w : World) {w' : World}
+    → w' ≡ record w { portfolios = w.portfolios ++ [ emptyPortfolio ] }
+    → Effect v bad k 0 w w'
+unfolding loss
+opened_effect v bad k w h = rw h (record {
+  clean = omega (sumOf_append (hidden v bad) w.portfolios emptyPortfolio,
+      free_hidden v bad emptyPortfolio refl);
+  bounded = inl (
+      omega (sumOf_append (at-stake v bad k) w.portfolios emptyPortfolio,
+        free_stake v bad k emptyPortfolio refl));
+})
+
+same_debts : (v : View) (bad : Bad) (k : ℕ) (p : Portfolio) (held : List Entry)
+    → (good-debt v bad (record p { held = held }) ≤ good-debt v bad p)
+      × (doubt v bad (record p { held = held }) ≤ doubt v bad p)
+unfolding good-debt doubt
+same_debts v bad k p held = (le_refl _, le_refl _)
+
+abbrev Leaves : Op → World → World → ℕ → Type 0
+Leaves op w w' i =
+    (p p' : Portfolio) × (s : Swap w w' p p') × (s.at-place ≡ i)
+    × ((j : ℕ) → owed-by p' j ≡ true → names-pool op w j ≡ true)
+
+at-same : {w : World} {i j : ℕ} → j ≡ i → HealthyAt w i → HealthyAt w j
+at-same {w} e h = subst (HealthyAt w) (sym e) h
+
+opens-same : {w : World} {i j : ℕ} → j ≡ i → OpenAt w i → OpenAt w j
+opens-same {w} e h = subst (OpenAt w) (sym e) h
+
+borrow_swap : (i slot k a : ℕ) {w w' : World}
+    → borrow w i slot k a ≡ some w'
+    → Leaves (borrows i slot k a) w w' i
+unfolding borrow
+borrow_swap i slot k a {w = w0} h =
+    let p = bind_spec (get_elem? w0.portfolios i) _ h in
+    let w : World = accrue (λ j. owed-by p.0 j || only k j) w0 in
+    let s : ℕ = ceilDiv (a * ONE) (w.pools k).index in
+    let debts = bind_spec (put p.0.debts slot k s) _ p.2 in
+    let g = guard_spec _ debts.2 in
+    (p.0, record p.0 { debts = debts.0 },
+      record { at-place = i; before = p.1; after = rw (sym (some_injective g.1)) refl }, refl,
+      λ j t.
+        rw p.1
+          (named j (eqb j k) refl (ltb_true t) (sumOf_put j (put_spec p.0.debts slot k s debts.1))))
+  where
+    named : {was now s : ℕ} (j : ℕ) (c : Bool)
+        → eqb j k ≡ c
+        → 0 < now
+        → now ≡ was + cond c s 0
+        → ltb 0 was || eqb j k ≡ true
+    named j true t pos e = grind_qf
+    named j false t pos e = grind_qf
+
+withdraw_swap : (i slot a : ℕ) {w w' : World}
+    → withdraw w i slot a ≡ some w'
+    → Leaves (withdraws i slot a) w w' i
+unfolding withdraw
+withdraw_swap i slot a {w = w0} h =
+    let p = bind_spec (get_elem? w0.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    let g = guard_spec _ e.2 in
+    (p.0, record p.0 { held = leave p.0.held slot e.0 (e.0.amount - a) },
+      record { at-place = i; before = p.1; after = rw (sym (some_injective g.1)) refl }, refl,
+      λ j t. rw p.1 t)
+
+same_held : (v : View) (bad : Bad) (p : Portfolio) (debts : List Entry)
+    → (good-held v bad (record p { debts = debts }) ≡ good-held v bad p)
+      × (junk v bad (record p { debts = debts }) ≡ junk v bad p)
+unfolding good-held junk
+same_held v bad p debts = (refl, refl)
+
+-- A payment by the owner
+repaid : (v : View) (bad : Bad) (k : ℕ) (p : Portfolio) (slot : ℕ) (e : Entry) (n : ℕ)
+    → get_elem? p.debts slot ≡ some e
+    → n ≤ e.amount
+    → let debts : List Entry = leave p.debts slot e (e.amount - n) in
+      let p' : Portfolio = record p { debts = debts; flag = p.flag && not (isEmpty debts) } in
+      (hidden v bad p' ≤ hidden v bad p) × (at-stake v bad k p' ≤ at-stake v bad k p)
+unfolding good-debt good-held junk
+repaid v bad k p slot e n at part =
+    (go (isEmpty debts) refl, omega (kept, same_stake v bad k mid (p.flag && not (isEmpty debts))))
+  where
+    debts : List Entry
+    debts = leave p.debts slot e (e.amount - n)
+
+    mid : Portfolio
+    mid = paid-down p slot e n
+
+    less : (good-debt v bad mid ≤ good-debt v bad p) × (doubt v bad mid ≤ doubt v bad p)
+    less = less_debt v bad p slot e n at part
+
+    owes-less : owing k mid ≤ owing k p
+    owes-less =
+        omega (sumOf_leave (amountIn k) p.debts slot e (e.amount - n) at, smaller (eqb e.asset k))
+      where
+        smaller : (c : Bool) → cond c (e.amount - n) 0 ≤ cond c e.amount 0
+        smaller true = omega
+        smaller false = zero-le
+
+    kept : at-stake v bad k mid ≤ at-stake v bad k p
+    kept =
+        omega
+          (stake_grows v bad k 0 p mid owes-less (omega (less.0, less.1, same_held v bad p debts)))
+
+    go : (c : Bool)
+        → isEmpty debts ≡ c
+        → hidden v bad (record mid { flag = p.flag && not (isEmpty debts) }) ≤ hidden v bad p
+    go true h = omega (free_hidden v bad (record mid { flag = p.flag && not (isEmpty debts) }) h)
+    go false h =
+        hides_less v bad p (record mid { flag = p.flag && not (isEmpty debts) }) (stays p.flag h)
+          less.0 (omega (same_held v bad p debts)) (omega (same_held v bad p debts))
+      where
+        stays : (f : Bool) {c : Bool} → c ≡ false → f && not c ≡ f
+        stays true h = rw h refl
+        stays false h = refl
+
+repay_swap : (i slot limit : ℕ) (bad : Bad) (k : ℕ) {w w' : World}
+    → Inv w
+    → repay w i slot limit ≡ some w'
+    → (p p' : Portfolio) × (s : Swap w w' p p') × (hidden (look w) bad p' ≤ hidden (look w) bad p)
+      × (at-stake (look w) bad k p' ≤ at-stake (look w) bad k p)
+unfolding repay
+repay_swap i slot limit bad k {w} I h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    let g = guard_spec _ e.2 in
+    let b : Pool = (accrue (only e.0.asset) w).pools e.0.asset in
+    let R = repaid (look w) bad k p.0 slot e.0 (pay b.index e.0.amount limit).cleared e.1 (
+      cleared_le b.index e.0.amount limit
+        ((accrue_pres (only e.0.asset) w I).from-one e.0.asset)) in
+    (_, _,
+      record {
+        at-place = i;
+        before = p.1;
+        after = ap (λ w. w.portfolios) (sym (some_injective g.1));
+      },
+      R.0, R.1)
+
+accrued_reads : (w : World) (p : Portfolio) → Reads (look w) (accrue (owed-by p) w) p
+accrued_reads w p = record {
+  index = λ j t. accrued_index (owed-by p) w j t;
+  price = λ j. accrued_price (owed-by p) w j;
+  worth = λ j. refl;
+  bonus = λ j. refl;
+}
+
+flag_covered :
+    (w : World) (p : Portfolio) (fl : Bool) → covered w (record p { flag = fl }) ≡ covered w p
+unfolding covered wholeBurden sureCredit
+flag_covered w p fl = refl
+
+abbrev rounding : Op → ℕ → ℕ
+rounding op atom = cond (liquidation op) (2 * atom) 0
+
+step_effect : (op : Op) (bad : Bad) (k atom : ℕ) {w w' : World}
+    → ours op ≡ true
+    → Valid w
+    → Inv w
+    → among k bad.pools ≡ false
+    → ((j : ℕ) → ceilDiv (w.pools j).maxPrice PRICE-ONE ≤ atom)
+    → step op w ≡ some w'
+    → Effect (look w) bad k (rounding op atom) w w'
+unfolding step supply redeem deposit mark reflag
+step_effect open-portfolio bad k atom {w} o V I good fits h =
+    opened_effect (look w) bad k w (sym (some_injective h))
+step_effect (open-stake n) bad k atom {w} o V I good fits h =
+    effect_none (look w) bad k (rw (sym (some_injective h)) refl)
+      (step_lost (open-stake n) k h refl)
+step_effect (supplies i a least) bad k atom {w} o V I good fits h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    effect_none (look w) bad k (rw (sym (some_injective (guard_spec _ s.2).1)) refl)
+      (step_lost (supplies i a least) k h refl)
+step_effect (redeems i n least) bad k atom {w} o V I good fits h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    effect_none (look w) bad k (rw (sym (some_injective (guard_spec _ s.2).1)) refl)
+      (step_lost (redeems i n least) k h refl)
+step_effect (deposits i slot n a) bad k atom {w} {w'} o V I good fits h =
+    let v : View = look w in
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot n a) _ p.2 in
+    let p' : Portfolio = record p.0 { held = held.0 } in
+    let more = more_held v bad p.0 (put_spec p.0.held slot n a held.1) in
+    let s : Swap w w' p.0 p' = record {
+      at-place = i;
+      before = p.1;
+      after = rw (sym (some_injective (guard_spec _ held.2).1)) refl;
+    } in
+    let same : (w'.pools k).lost ≡ (w.pools k).lost =
+      step_lost (deposits i slot n a) {w = w} {w' = w'} k h refl in
+    effect_swap v bad k 0 s
+      (hides_less v bad p.0 p' refl (same_debts v bad k p.0 held.0).0 more.0 more.1)
+      (inl (
+        rw same (
+          omega (
+            stake_grows v bad k 0 p.0 p' (le_refl _) (
+              omega
+                ((same_debts v bad k p.0 held.0).0, (same_debts v bad k p.0 held.0).1, more.0))))))
+step_effect (borrows i slot n a) bad k atom {w} {w'} o V I good fits h =
+    let B = borrow_swap i slot n a h in
+    leaving (borrows i slot n a) bad k o V I h refl B.2 (at-same B.3 (borrow_healthy i slot n a h))
+      (opens-same B.3 (borrow_open i slot n a h)) B.4
+step_effect (withdraws i slot a) bad k atom {w} {w'} o V I good fits h =
+    let B = withdraw_swap i slot a h in
+    leaving (withdraws i slot a) bad k o V I h refl B.2 (at-same B.3 (withdraw_healthy i slot a h))
+      (opens-same B.3 (withdraw_open i slot a h)) B.4
+step_effect (repays i slot limit) bad k atom {w} {w'} o V I good fits h =
+    let B = repay_swap i slot limit bad k I h in
+    let same : (w'.pools k).lost ≡ (w.pools k).lost =
+      step_lost (repays i slot limit) {w = w} {w' = w'} k h refl in
+    effect_swap (look w) bad k 0 B.2 B.3 (inl (rw same (omega B.4)))
+step_effect (liquidates i dslot cslot limit least) bad k atom o V I good fits h =
+    liquidation_effect i dslot cslot limit least bad k atom V I good fits h
+step_effect (marks i fl) bad k atom {w} {w'} o V I good fits h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let g = guard_spec _ p.2 in
+    let w1 : World = accrue (owed-by p.0) w in
+    let s : Swap w w' p.0 (record p.0 { flag = fl }) = record {
+      at-place = i;
+      before = p.1;
+      after = rw (sym (some_injective g.1)) refl;
+    } in
+    let same : (w'.pools k).lost ≡ (w.pools k).lost =
+      step_lost (marks i fl) {w = w} {w' = w'} k h refl in
+    effect_swap (look w) bad k 0 s (omega (marked w p.0 fl V g.0))
+      (inl (rw same (omega (same_stake (look w) bad k p.0 fl))))
+  where
+    marked : (w : World) (p : Portfolio) (fl : Bool)
+        → Valid w
+        → cond fl
+            (not p.flag && short (accrue (owed-by p) w) p)
+            (p.flag && covered (accrue (owed-by p) w) p)
+          ≡ true
+        → hidden (look w) bad (record p { flag = fl }) ≡ 0
+    marked w p true V ok = flagged_hidden (look w) bad (record p { flag = true }) refl
+    marked w p false V ok =
+        let w1 : World = accrue (owed-by p) w in
+        covered_clean bad (valid_same V (accrue_same (owed-by p) w)) (worth_capped w)
+          (flag_reads false (accrued_reads w p)) (flag_covered w1 p false ∙ grind ok)
+step_effect (quote-listing n q) bad k atom o V I good fits h = absurd grind
+step_effect (quote-pool n q) bad k atom o V I good fits h = absurd grind
+step_effect (donate-listing n a) bad k atom o V I good fits h = absurd grind
+step_effect (donate-pool n a) bad k atom o V I good fits h = absurd grind
+step_effect (tick t) bad k atom o V I good fits h = absurd grind
+
+-- Over a history
+
+-- That the pool `k` takes supply and loans, with interest up to now
+pub is-open : ℕ → World → Bool
+is-open k w =
+    leb ((w.pools k).lost + owedAt (nextIndex (w.pools k) w.now) (w.pools k).flagged)
+      (w.pools k).lossLimit
+
+-- What the pool `k` has lost and may lose beyond its limit, at its price, times `SCALE`
+unfoldable pub beyond : Bad → ℕ → World → ℕ
+beyond bad k w =
+    loss (look w) bad k (w.pools k).lost w.portfolios
+    - (w.pools k).lossLimit * ONE * debtPrice (w.pools k) w.now
+
+unfoldable pub all-hidden : Bad → World → ℕ
+all-hidden bad w = sumOf (hidden (look w) bad) w.portfolios
+
+-- That `atom` quote units are worth an atom of any debt
+abbrev pub Coarse : ℕ → World → Type 0
+Coarse atom w = (j : ℕ) → ceilDiv (w.pools j).maxPrice PRICE-ONE ≤ atom
+
+fits_step :
+    (op : Op) {w w' : World} (atom : ℕ) → step op w ≡ some w' → Coarse atom w → Coarse atom w'
+fits_step op atom h fits j = rw ((step_settings op h).pool j).maxPrice (fits j)
+
+open_not_shut :
+    (b : Pool) → closed b ≡ false → leb (b.lost + owedAt b.index b.flagged) b.lossLimit ≡ false → ⊥
+unfolding closed
+open_not_shut b is shut = grind_qf
+
+pub starts_open : (k : ℕ) {w : World} → Start w → is-open k w ≡ false → ⊥
+unfolding is-open owedAt ceilDiv nextIndex
+starts_open k {w} s c =
+    grind_qf (nothing (nextIndex (w.pools k) w.now), c, (s.debts k).1, (s.debts k).2)
+  where
+    nothing : (i : ℕ) → ceilDiv (0 * i) ONE ≡ 0
+    nothing i = grind
+
+-- What happened since the world `w0` while the pool `k` was closed after every step: `n` liquidations, and what
+-- prices, time, interest and new settings did between the kernel's operations. That added `up` to `beyond`, and took `down` away.
+pub data Shut (bad : Bad) (k : ℕ) (w0 : World) : World → ℕ → ℕ → ℕ → Type 0 where
+  since : Shut bad k w0 w0 0 0 0
+  acts : {w w' : World} {n up down : ℕ} (op : Op)
+      → Shut bad k w0 w n up down
+      → ours op ≡ true
+      → step op w ≡ some w'
+      → is-open k w' ≡ false
+      → Shut bad k w0 w' (n + cond (liquidation op) 1 0) up down
+  moves : {w w' : World} {n up down : ℕ} (op : Op)
+      → Shut bad k w0 w n up down
+      → ours op ≡ false
+      → step op w ≡ some w'
+      → is-open k w' ≡ false
+      → Shut bad k w0 w' n
+          (up + (beyond bad k w' - beyond bad k w))
+          (down + (beyond bad k w - beyond bad k w'))
+  changes : {w w' : World} {n up down : ℕ}
+      → Shut bad k w0 w n up down
+      → Reset w w'
+      → is-open k w' ≡ false
+      → Shut bad k w0 w' n
+          (up + (beyond bad k w' - beyond bad k w))
+          (down + (beyond bad k w - beyond bad k w'))
+
+-- That `atom` quote units are worth an atom of any debt, at the start and under every setting since
+pub Coarse-since : {bad : Bad} {k : ℕ} {w0 w : World} {n up down : ℕ} → ℕ → Shut bad k w0 w n up down → Type 0
+Coarse-since {w0 = w0} atom since = Coarse atom w0
+Coarse-since atom (acts op S o h c) = Coarse-since atom S
+Coarse-since atom (moves op S o h c) = Coarse-since atom S
+Coarse-since atom (changes {w' = w'} S r c) = Coarse-since atom S × Coarse atom w'
+
+-- An open pool has no more beyond its limit than what is hidden and what the bad assets count for.
+pub open_beyond : (bad : Bad) (k : ℕ) {w : World}
+    → Inv w
+    → is-open k w ≡ true
+    → beyond bad k w ≤ (all-hidden bad w + exposed (look w) bad w.portfolios) * SCALE
+unfolding beyond all-hidden is-open
+open_beyond bad k {w} I o =
+    let within : (w.pools k).lost
+          + owedAt (nextIndex (w.pools k) w.now) (sumOf (owingAs true k) w.portfolios)
+        ≤ (w.pools k).lossLimit =
+      subst (λ n. (w.pools k).lost + owedAt (nextIndex (w.pools k) w.now) n ≤ (w.pools k).lossLimit)
+        (I.flagged k) grind_qf in
+    omega (open_loss (look w) bad k (w.pools k).lost w.portfolios within)
+
+-- An operation adds nothing to it but rounding, or leaves the pool open.
+pub step_beyond : (op : Op) (bad : Bad) (k atom : ℕ) {w w' : World}
+    → ours op ≡ true
+    → Live w
+    → among k bad.pools ≡ false
+    → Coarse atom w
+    → step op w ≡ some w'
+    → is-open k w' ≡ false
+    → beyond bad k w' ≤ beyond bad k w + cond (liquidation op) (2 * atom) 0 * SCALE
+unfolding beyond is-open
+step_beyond op bad k atom {w} {w'} o L good fits h shut =
+    elim (step_effect op bad k atom o (live_valid L) (live_inv L) good fits h).bounded [
+      | inl le ↦ rw ((step_settings op h).pool k).lossLimit (
+          subst
+            (λ v.
+              loss v bad k (w'.pools k).lost w'.portfolios - (w.pools k).lossLimit * ONE * v.price k
+              ≤ beyond bad k w + cond (liquidation op) (2 * atom) 0 * SCALE)
+            (sym same) (omega le))
+      | inr (is, now) ↦
+          let index : (w'.pools k).index ≡ nextIndex (w'.pools k) w'.now =
+            now ∙ ap (λ v. v.index k) (sym same) in
+          absurd (clash (w'.pools k) index is shut)
+    ]
+  where
+    same : look w' ≡ look w
+    same = look_same op o (live_inv L) h
+
+    clash : (b : Pool) {i : ℕ}
+        → b.index ≡ i
+        → closed b ≡ false
+        → leb (b.lost + owedAt i b.flagged) b.lossLimit ≡ false
+        → ⊥
+    clash b now is shut =
+        let shut' =
+          subst (λ i. leb (b.lost + owedAt i b.flagged) b.lossLimit ≡ false) (sym now) shut in
+        open_not_shut b is shut'
+
+shut_live : {bad : Bad} {k : ℕ} {w0 w : World} {n up down : ℕ}
+    → Live w0
+    → Shut bad k w0 w n up down
+    → Live w
+shut_live L since = L
+shut_live L (acts op S o h c) = next op (shut_live L S) h
+shut_live L (moves op S o h c) = next op (shut_live L S) h
+shut_live L (changes S r c) = resets (shut_live L S) r
+
+-- §10. Take the last time that the pool was open. What it lost since, and may lose, goes beyond its limit by no
+-- more than what was hidden then, what the bad assets counted for then, two atoms for each liquidation since, and
+-- what prices, time, interest and new settings added on balance.
+pub loss_bounded : {bad : Bad} {k atom : ℕ} {w0 w : World} {n up down : ℕ}
+    → among k bad.pools ≡ false
+    → Live w0
+    → is-open k w0 ≡ true
+    → (S : Shut bad k w0 w n up down)
+    → Coarse-since atom S
+    → beyond bad k w + down
+      ≤ (all-hidden bad w0 + exposed (look w0) bad w0.portfolios + 2 * atom * n) * SCALE + up
+unfolding Coarse-since
+loss_bounded good L o S fits = (go good L o S fits).0
+  where
+    more : (c : Bool) (base two n up down b b' : ℕ)
+        → b + down ≤ (base + two * n) * SCALE + up
+        → b' ≤ b + cond c two 0 * SCALE
+        → b' + down ≤ (base + two * (n + cond c 1 0)) * SCALE + up
+    more true base two n up down b b' h le = omega (h, le, mul-add two n 1)
+    more false base two n up down b b' h le = omega (h, le)
+
+    go : {bad : Bad} {k atom : ℕ} {w0 w : World} {n up down : ℕ}
+        → among k bad.pools ≡ false
+        → Live w0
+        → is-open k w0 ≡ true
+        → (S : Shut bad k w0 w n up down)
+        → Coarse-since atom S
+        → (beyond bad k w + down
+            ≤ (all-hidden bad w0 + exposed (look w0) bad w0.portfolios + 2 * atom * n) * SCALE + up)
+          × Coarse atom w
+    go {bad} {k} good L o since fits = (omega (open_beyond bad k (live_inv L) o), fits)
+    go {bad} {k} {atom} {w0} good L o
+          (acts {w = w} {w' = w'} {n = n} {up = up} {down = down} op S ok h c) fits =
+        let before = go good L o S fits in
+        (more (liquidation op) (all-hidden bad w0 + exposed (look w0) bad w0.portfolios) (2 * atom)
+            n up down (beyond bad k w) (beyond bad k w') before.0
+            (step_beyond op bad k atom ok (shut_live L S) good before.1 h c),
+          fits_step op atom h before.1)
+    go {bad} {k} {atom} good L o (moves op S ok h c) fits =
+        let before = go good L o S fits in (omega before.0, fits_step op atom h before.1)
+    go good L o (changes S r c) fits = let before = go good L o S fits.0 in (omega before.0, fits.1)
+
+-- Every world that a group gets to has such a last time: a pool is open at the start.
+pub last_open : (bad : Bad) (k : ℕ) {w : World}
+    → Live w
+    → (w0 : World) × (n up down : ℕ) × Live w0 × (is-open k w0 ≡ true) × Shut bad k w0 w n up down
+last_open bad k {w} L = split (is-open k w) refl L
+  where
+    split : (c : Bool) {w : World}
+        → is-open k w ≡ c
+        → Live w
+        → (w0 : World) × (n up down : ℕ) × Live w0
+          × (is-open k w0 ≡ true)
+          × Shut bad k w0 w n up down
+    split true {w} o L = (w, 0, 0, 0, L, o, since)
+    split false c (start s V) = absurd (starts_open k s c)
+    split false c (next {w = w} op L h) = extend (ours op) refl c h (split (is-open k w) refl L)
+      where
+        extend : {w w' : World} {op : Op} (mine : Bool)
+            → ours op ≡ mine
+            → is-open k w' ≡ false
+            → step op w ≡ some w'
+            → (w0 : World) × (n up down : ℕ) × Live w0
+              × (is-open k w0 ≡ true)
+              × Shut bad k w0 w n up down
+            → (w0 : World) × (n up down : ℕ) × Live w0
+              × (is-open k w0 ≡ true)
+              × Shut bad k w0 w' n up down
+        extend {op = op} true o c h (w0, n, up, down, L, i, S) =
+            (w0, _, _, _, L, i, acts op S o h c)
+        extend {op = op} false o c h (w0, n, up, down, L, i, S) =
+            (w0, _, _, _, L, i, moves op S o h c)
+    split false c (resets {w = w} L r) =
+        let (w0, n, up, down, L0, i, S) = split (is-open k w) refl L in
+        (w0, _, _, _, L0, i, changes S r c)
+
+-- What is hidden comes from prices, time, interest and new settings alone: no operation adds to it.
+unnamed : (ks : List ℕ) → (k : ℕ) × (among k ks ≡ false)
+unnamed ks = (suc (total ks), beyond_all ks (suc (total ks)) omega)
+  where
+    total : List ℕ → ℕ
+    total [] = 0
+    total (k ∷ ks) = k + total ks
+
+    beyond_all : (ks : List ℕ) (n : ℕ) → total ks < n → among n ks ≡ false
+    beyond_all [] n h = refl
+    beyond_all (k ∷ ks) n h =
+        let other : eqb n k ≡ false = grind_qf in rw other (beyond_all ks n omega)
+
+pub step_hidden : (op : Op) (bad : Bad) {w w' : World}
+    → ours op ≡ true
+    → Live w
+    → step op w ≡ some w'
+    → all-hidden bad w' ≤ all-hidden bad w
+unfolding all-hidden
+step_hidden op bad {w} {w'} o L h =
+    let k = unnamed bad.pools in
+    let few : (j : ℕ) → ceilDiv (w.pools j).maxPrice PRICE-ONE ≤ PRICE-BOUND = λ j.
+      ceil_le (w.pools j).maxPrice PRICE-ONE PRICE-BOUND omega
+        (omega ((live_valid L).pool j).price) in
+    subst (λ v. sumOf (hidden v bad) w'.portfolios ≤ sumOf (hidden (look w) bad) w.portfolios)
+      (sym (look_same op o (live_inv L) h))
+      (step_effect op bad k.0 PRICE-BOUND o (live_valid L) (live_inv L) k.1 few h).clean
+
+-- What prices, time, interest and new settings did to what is hidden, from the start of a market
+pub data Past (bad : Bad) : World → ℕ → ℕ → Type 0 where
+  begins : {w : World} → Start w → Valid w → Past bad w 0 0
+  acted : {w w' : World} {up down : ℕ} (op : Op)
+      → Past bad w up down
+      → ours op ≡ true
+      → step op w ≡ some w'
+      → Past bad w' up down
+  moved : {w w' : World} {up down : ℕ} (op : Op)
+      → Past bad w up down
+      → ours op ≡ false
+      → step op w ≡ some w'
+      → Past bad w'
+          (up + (all-hidden bad w' - all-hidden bad w))
+          (down + (all-hidden bad w - all-hidden bad w'))
+  changed : {w w' : World} {up down : ℕ}
+      → Past bad w up down
+      → Reset w w'
+      → Past bad w'
+          (up + (all-hidden bad w' - all-hidden bad w))
+          (down + (all-hidden bad w - all-hidden bad w'))
+
+pub past_live : {bad : Bad} {w : World} {up down : ℕ} → Past bad w up down → Live w
+past_live (begins s V) = start s V
+past_live (acted op P o h) = next op (past_live P) h
+past_live (moved op P o h) = next op (past_live P) h
+past_live (changed P r) = resets (past_live P) r
+
+pub hidden_bounded :
+    {bad : Bad} {w : World} {up down : ℕ} → Past bad w up down → all-hidden bad w + down ≤ up
+unfolding all-hidden
+hidden_bounded (begins s V) = rw s.portfolios omega
+hidden_bounded {bad} (acted op P o h) =
+    omega (hidden_bounded P, step_hidden op bad o (past_live P) h)
+hidden_bounded (moved op P o h) = omega (hidden_bounded P)
+hidden_bounded (changed P r) = omega (hidden_bounded P)
+
+pub every_past : (bad : Bad) {w : World} → Live w → (up down : ℕ) × Past bad w up down
+every_past bad (start s V) = (0, 0, begins s V)
+every_past bad (resets L r) = let (up, down, P) = every_past bad L in (_, _, changed P r)
+every_past bad (next op L h) = go (ours op) refl h (every_past bad L)
+  where
+    go : {w w' : World} {op : Op} (mine : Bool)
+        → ours op ≡ mine
+        → step op w ≡ some w'
+        → (up down : ℕ) × Past bad w up down
+        → (up down : ℕ) × Past bad w' up down
+    go {op = op} true o h (up, down, P) = (up, down, acted op P o h)
+    go {op = op} false o h (up, down, P) = (_, _, moved op P o h)

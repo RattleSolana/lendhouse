@@ -1,0 +1,20 @@
+-- What the lending circle's Solana program does whenever it ends with 0, in terms of Solana's machine alone. ./Chain.antt has the
+-- statement about the file, and what follows from this for a chain.
+
+from Keeps.Whenever use Whenever
+use Keeps.Whenever as whenever
+from Prim.Native.Nat use ℕ
+from Rattle.minimal_solana.specs use Did, finish
+from SolanaMachine.Loading use Program
+from SolanaMachine.Machine use Core
+from SolanaMachine.Runs use Asked
+from solana.Transfer use Effects
+from std.List use List
+
+-- `Did` says that the circle's model accepts what the instruction did, from what Solana gave at the start, and
+-- that the token program did what it was asked to.
+abbrev pub Happened : (first last : Core) (calls : List Asked) → Type 0
+Happened = whenever.Happened Effects finish Did
+
+abbrev pub Happens : Program → Type 0
+Happens = Whenever Effects finish Did

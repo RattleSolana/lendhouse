@@ -1,0 +1,561 @@
+-- Facts about the way in which kernel/src/ledger.rt computes: rounding by a remainder, loops over
+-- entries, and products that are checked against 128 bits. The proofs of its code use them.
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, set, take
+from native.Nat use add-mul, div-add-mod, div-eq_of_lt-le, le-div_iff_mul-le, mod-lt, mul_comm
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Lists use get_inside, some_injective
+from lendhouse.Lists use replaced, replaced_back, replaced_next, replaced_skip
+from lendhouse.Spec use
+    lastLow,
+    LOSS, lastPrice, BPS, DEAD, Entry, Listing, MAX-BOOK, MAX-INDEX, MAX-RESERVE, MAX-SHARES, ONE, PRICE-BOUND, Payment, Pool,
+    Portfolio, Quote, RATE-ONE, Terms, accruePool, amountIn, ceilDiv, clearAll, cleared, closed, debtShares,
+    enoughLeft, entryBook, exitBook, expired, grossBook, guard, isEmpty, leave, malformed, nextIndex, owedAt, pay,
+    put, rate, roomAt, roomier, savedAt, seizure, sumOf
+from lendhouse.Sums use get_set_same
+from lendhouse.Arith use ceilDiv_bounds
+from lendhouse.Inv use amountIn_same, staked
+from lendhouse.Ops use bind_spec, guard_spec
+from lendhouse.Others use owes
+from lendhouse.Local use Collateral, Loan, all-both, local-covered, local-short, no-price, price-of, sum-both
+from lendhouse.Standing use
+    Standing, advance, change-each, collect, local-borrow, local-deposit, local-liquidate, local-mark,
+    local-may-leave, local-may-liquidate, local-redeem, local-reflag, local-repay, local-settle, local-supply,
+    local-terms, local-wants, local-withdraw, local-write-off, with-pool
+
+-- What `ceil_div` does
+pub ceil_split : (a b : ℕ) → 0 < b → cond (eqb (a % b) 0) (a / b) (a / b + 1) ≡ ceilDiv a b
+unfolding ceilDiv
+ceil_split a b pos = go (eqb (a % b) 0) refl
+  where
+    split : b * (a / b) + a % b ≡ a
+    split = div-add-mod a b
+
+    small : a % b < b
+    small = mod-lt a pos
+
+    turn : (a / b) * b ≡ b * (a / b)
+    turn = mul_comm (a / b) b
+
+    go : (c : Bool) → eqb (a % b) 0 ≡ c → cond c (a / b) (a / b + 1) ≡ (a + b - 1) / b
+    go true h =
+        let z : a % b ≡ 0 = grind_qf in
+        sym (div-eq_of_lt-le b (omega (split, turn, z, pos)) (omega (split, turn, z, pos, add-mul (a / b) 1 b)))
+    go false h =
+        let some-left : 0 < a % b = grind_qf in
+        sym
+          (div-eq_of_lt-le b (omega (split, turn, some-left, add-mul (a / b) 1 b))
+            (omega (split, turn, small, add-mul (a / b) 1 b, add-mul (a / b + 1) 1 b)))
+
+nothing_here : (k : ℕ) (e : Entry) → (e.amount ≡ 0) ⊎ (eqb e.asset k ≡ false) → amountIn k e ≡ 0
+nothing_here k e h = grind_qf
+
+-- What `put` finds in its loop
+pub none_elsewhere : (es : List Entry) (place k : ℕ)
+    → ((i : ℕ) (e : Entry)
+      → get_elem? es i ≡ some e
+      → (some place ≡ some i → ⊥)
+      → (e.amount ≡ 0) ⊎ (eqb e.asset k ≡ false))
+    → sumOf (amountIn k) (set es place (record { asset = k; amount = 0 })) ≡ 0
+none_elsewhere [] place k h = refl
+none_elsewhere (e ∷ es) zero k h =
+    omega (amountIn_same k 0, all es λ i x at. h (suc i) x at λ s. absurd (grind_qf (some_injective s)))
+  where
+    all : (es : List Entry)
+        → ((i : ℕ) (e : Entry) → get_elem? es i ≡ some e → (e.amount ≡ 0) ⊎ (eqb e.asset k ≡ false))
+        → sumOf (amountIn k) es ≡ 0
+    all [] h = refl
+    all (e ∷ es) h = omega (nothing_here k e (h zero e refl), all es λ i. h (suc i))
+none_elsewhere (e ∷ es) (suc place) k h =
+    omega (nothing_here k e (h zero e refl λ s. absurd (grind_qf (some_injective s))),
+      none_elsewhere es place k λ i x at other. h (suc i) x at λ s. other (ap some (omega (some_injective s))))
+
+-- An index that `accrue` finds too large to compute
+pub index_past : (index p : ℕ) → 340282366920938463463374607431768211456 ≤ p → min MAX-INDEX (index + p / RATE-ONE) ≡ MAX-INDEX
+index_past index p h =
+    let much : MAX-INDEX ≤ p / RATE-ONE = (le-div_iff_mul-le {k = RATE-ONE} omega).1 (omega h) in
+    omega much
+
+-- Sums over the first `i` entries
+pub sum_next : {C : Type 0} (g : ℕ → C → ℕ) (es : List Entry) (cs : List C) (i : ℕ) (e : Entry) (c : C)
+    → get_elem? es i ≡ some e
+    → get_elem? cs i ≡ some c
+    → sum-both g (take (suc i) es) (take (suc i) cs) ≡ sum-both g (take i es) (take i cs) + g e.amount c
+sum_next g [] cs i e c a b = absurd grind
+sum_next g (x ∷ xs) [] i e c a b = absurd grind
+sum_next g (x ∷ xs) (y ∷ ys) zero e c a b = grind
+sum_next g (x ∷ xs) (y ∷ ys) (suc i) e c a b = omega (sum_next g xs ys i e c a b)
+
+-- Loops that change the loans in place
+
+pub change_length : {C : Type 0} (h : ℕ → C → C) (es : List Entry) (cs : List C)
+    → length (change-each h es cs) ≡ length cs
+change_length h [] cs = refl
+change_length h (e ∷ es) [] = refl
+change_length h (e ∷ es) (c ∷ cs) = ap suc (change_length h es cs)
+
+pub change_at : {C : Type 0} (h : ℕ → C → C) (es : List Entry) (cs : List C) (i : ℕ) (e : Entry) (c : C)
+    → get_elem? es i ≡ some e
+    → get_elem? cs i ≡ some c
+    → get_elem? (change-each h es cs) i ≡ some (cond (eqb e.amount 0) c (h e.amount c))
+change_at h [] cs i e c a b = absurd grind
+change_at h (x ∷ xs) [] i e c a b = absurd grind
+change_at h (x ∷ xs) (y ∷ ys) zero e c a b = rw (some_injective a, some_injective b) refl
+change_at h (x ∷ xs) (y ∷ ys) (suc i) e c a b = change_at h xs ys i e c a b
+
+-- One turn of such a loop: it writes the element `i`, or leaves it as it is.
+pub change_step : {C : Type 0} (h : ℕ → C → C) (es : List Entry) (cs now : List C) (i : ℕ) (e : Entry) (c : C)
+    → now ≡ replaced (change-each h es cs) cs i
+    → get_elem? es i ≡ some e
+    → get_elem? now i ≡ some c
+    → 0 < e.amount
+    → set now i (h e.amount c) ≡ replaced (change-each h es cs) cs (suc i)
+change_step h es cs now i e c so-far at-e at-c more =
+    let here : get_elem? cs i ≡ some c =
+      replaced_back (change-each h es cs) cs i c (change_length h es cs) (rw (sym so-far) at-c) in
+    let owes : eqb e.amount 0 ≡ false = grind_qf in
+    let new : get_elem? (change-each h es cs) i ≡ some (h e.amount c) = change_at h es cs i e c at-e here ∙ rw owes refl in
+    ap (λ xs. set xs i (h e.amount c)) so-far
+      ∙ replaced_next (change-each h es cs) cs i (h e.amount c) (change_length h es cs) new
+
+pub change_skip : {C : Type 0} (h : ℕ → C → C) (es : List Entry) (cs now : List C) (i : ℕ) (e : Entry)
+    → now ≡ replaced (change-each h es cs) cs i
+    → get_elem? es i ≡ some e
+    → e.amount ≡ 0
+    → i < length cs
+    → now ≡ replaced (change-each h es cs) cs (suc i)
+change_skip h es cs now i e so-far at-e nothing inside =
+    let (c, here) = there cs i inside in
+    so-far ∙ replaced_skip (change-each h es cs) cs i (change_length h es cs) inside
+      (change_at h es cs i e c at-e here ∙ rw nothing (sym here))
+  where
+    there : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (x : A) × (get_elem? xs i ≡ some x)
+    there [] i h = absurd (omega h)
+    there (x ∷ xs) zero h = (x, refl)
+    there (x ∷ xs) (suc i) h = there xs i (omega h)
+
+-- The same for the entries that `write_off` clears
+
+pub clear_length : (es : List Entry) → length (clearAll es) ≡ length es
+clear_length [] = refl
+clear_length (e ∷ es) = ap suc (clear_length es)
+
+clear_at : (es : List Entry) (i : ℕ) (e : Entry) → get_elem? es i ≡ some e → get_elem? (clearAll es) i ≡ some (cleared e)
+clear_at [] i e h = absurd grind
+clear_at (x ∷ es) zero e h = rw (some_injective h) refl
+clear_at (x ∷ es) (suc i) e h = clear_at es i e h
+
+pub clear_step : (es now : List Entry) (i : ℕ) (e : Entry)
+    → now ≡ replaced (clearAll es) es i
+    → get_elem? now i ≡ some e
+    → (get_elem? es i ≡ some e) × (set now i (cleared e) ≡ replaced (clearAll es) es (suc i))
+clear_step es now i e so-far at =
+    let here : get_elem? es i ≡ some e = replaced_back (clearAll es) es i e (clear_length es) (rw (sym so-far) at) in
+    (here, ap (λ xs. set xs i (cleared e)) so-far
+      ∙ replaced_next (clearAll es) es i (cleared e) (clear_length es) (clear_at es i e here))
+
+pub clear_skip : (es now : List Entry) (i : ℕ) (e : Entry)
+    → now ≡ replaced (clearAll es) es i
+    → get_elem? now i ≡ some e
+    → e.amount ≡ 0
+    → (get_elem? es i ≡ some e) × (now ≡ replaced (clearAll es) es (suc i))
+clear_skip es now i e so-far at nothing =
+    let here : get_elem? es i ≡ some e = replaced_back (clearAll es) es i e (clear_length es) (rw (sym so-far) at) in
+    let same : cleared e ≡ e = rw (sym nothing) refl in
+    (here, so-far ∙ replaced_skip (clearAll es) es i (clear_length es) (get_inside es i e here)
+      (clear_at es i e here ∙ ap some same ∙ sym here))
+
+-- Each operation, from what its checks have found when it succeeds: the kernel's function of
+-- `Program.antt` does the same. Nothing here is about the code itself.
+
+passed : {A : Type 0} {c : Bool} {x : A} → c ≡ true → guard c (some x) ≡ some x
+passed h = rw h refl
+
+pub deposit_runs : (p : Portfolio) (l : Listing) (place k amount : ℕ) (held : List Entry)
+    → 0 < amount
+    → put p.held place k amount ≡ some held
+    → l.total + amount ≤ l.cap
+    → local-deposit p l place k amount
+      ≡ some (record p { held = held }, record l { total = l.total + amount; vault = l.vault + amount })
+unfolding local-deposit
+deposit_runs p l place k amount held a b c = rw b (passed grind_qf)
+
+-- `minted` is what the lender gets.
+pub supply_runs : (b : Pool) (amount least all minted : ℕ)
+    → 0 < amount
+    → closed b ≡ false
+    → (((b.shares ≡ 0) × (all ≡ amount) × (minted ≡ amount - DEAD))
+      ⊎ ((0 < b.shares)
+        × (0 < ceilDiv (entryBook b) ONE)
+        × (all ≡ amount * b.shares / ceilDiv (entryBook b) ONE)
+        × (minted ≡ all)))
+    → 0 < minted
+    → least ≤ minted
+    → let b' : Pool = record b {
+        cash = b.cash + amount;
+        shares = b.shares + all;
+        room = roomier b.room amount;
+        vault = b.vault + amount;
+      } in
+      ceilDiv (grossBook b') ONE ≤ MAX-BOOK
+    → b.shares + all ≤ MAX-SHARES
+    → local-supply b amount least ≡ some (b', minted)
+unfolding local-supply
+supply_runs b amount least all minted a unclosed way pos enough book shares = elim way [
+  | inl f ↦
+    let first : eqb b.shares 0 ≡ true = grind_qf in
+    let sum : b.shares + all ≡ amount = omega (f.0, f.1) in
+    let book' : ceilDiv (grossBook (with-shares amount)) ONE ≤ MAX-BOOK =
+      subst (λ n. ceilDiv (grossBook (with-shares n)) ONE ≤ MAX-BOOK) sum book in
+    rw first (rw sum (rw (sym f.2) (passed (six pos enough unclosed refl book' (omega (sum, shares))))))
+  | inr f ↦
+    let later : eqb b.shares 0 ≡ false = grind_qf in
+    let same : all ≡ minted = sym f.3 in
+    let book' : ceilDiv (grossBook (with-shares (b.shares + minted))) ONE ≤ MAX-BOOK =
+      subst (λ n. ceilDiv (grossBook (with-shares (b.shares + n))) ONE ≤ MAX-BOOK) same book in
+    rw later (rw (sym f.2) (rw (sym f.3) (passed (six pos enough unclosed (worth f.1) book' (omega (same, shares))))))
+]
+  where
+    with-shares : ℕ → Pool
+    with-shares n = record b { cash = b.cash + amount; shares = n; room = roomier b.room amount; vault = b.vault + amount }
+
+    worth : 0 < ceilDiv (entryBook b) ONE → ltb 0 (entryBook b) ≡ true
+    worth h = go (ltb 0 (entryBook b)) refl
+      where
+        go : (c : Bool) → ltb 0 (entryBook b) ≡ c → c ≡ true
+        go true e = refl
+        go false e = absurd (omega (h, ceilDiv_bounds (entryBook b) ONE omega, zero-of e))
+          where
+            zero-of : ltb 0 (entryBook b) ≡ false → entryBook b ≡ 0
+            zero-of e = grind_qf
+
+    six : {x y z n : ℕ} {c d : Bool}
+        → 0 < x
+        → y ≤ x
+        → c ≡ false
+        → d ≡ true
+        → z ≤ MAX-BOOK
+        → n ≤ MAX-SHARES
+        → ltb 0 x && leb y x && not c && d && leb z MAX-BOOK && leb n MAX-SHARES ≡ true
+    six a b c d e f = grind_qf
+
+pub redeem_runs : (b : Pool) (staked shares least out : ℕ)
+    → shares ≤ staked
+    → out ≡ shares * (exitBook b / ONE) / b.shares
+    → 0 < out
+    → least ≤ out
+    → out ≤ b.cash
+    → out ≤ b.room
+    → local-redeem b staked shares least
+      ≡ some (record b { cash = b.cash - out; shares = b.shares - shares; room = b.room - out; vault = b.vault - out }, out)
+unfolding local-redeem
+redeem_runs b staked shares least out a is c d e f = rw (sym is) (passed grind_qf)
+
+pub repay_runs : (p : Portfolio) (b : Pool) (place limit : ℕ) (e : Entry) (r : Payment)
+    → get_elem? p.debts place ≡ some e
+    → r ≡ pay b.index e.amount limit
+    → 0 < r.cleared
+    → enoughLeft b (e.amount - r.cleared) ≡ true
+    → let debts : List Entry = leave p.debts place e (e.amount - r.cleared) in
+      local-repay p b place limit
+      ≡ some ((record p { debts = debts; flag = p.flag && not (isEmpty debts) }, collect p.flag r b), r.cost)
+unfolding local-repay
+repay_runs p b place limit e r at is a c = rw at (rw (sym is) (passed grind_qf))
+
+pub withdraw_runs : (a : Standing) (place amount : ℕ) (e : Entry)
+    → get_elem? a.portfolio.held place ≡ some e
+    → 0 < amount
+    → amount ≤ e.amount
+    → let a' : Standing = record a {
+        portfolio = record a.portfolio { held = leave a.portfolio.held place e (e.amount - amount) };
+      } in
+      local-may-leave a' ≡ true
+    → local-withdraw a place amount ≡ some a'
+unfolding local-withdraw
+withdraw_runs a place amount e at b c d = rw at (passed (three b c d))
+  where
+    three : {x y : ℕ} {z : Bool} → 0 < x → x ≤ y → z ≡ true → ltb 0 x && leb x y && z ≡ true
+    three b c d = grind_qf
+
+-- Someone who owes may leave only without a flag.
+owes_one : (es : List Entry) (n : ℕ) (e : Entry) → get_elem? es n ≡ some e → 0 < e.amount → isEmpty es ≡ false
+owes_one [] n e h pos = absurd grind
+owes_one (x ∷ es) zero e h pos = grind_qf (some_injective h)
+owes_one (x ∷ es) (suc n) e h pos = grind_qf (owes_one es n e h pos)
+
+pub borrow_runs : (a : Standing) (place k amount s : ℕ) (l : Loan) (debts : List Entry) (e : Entry)
+    → get_elem? a.loans place ≡ some l
+    → 0 < amount
+    → s ≡ ceilDiv (amount * ONE) l.pool.index
+    → put a.portfolio.debts place k s ≡ some debts
+    → get_elem? debts place ≡ some e
+    → 0 < e.amount
+    → amount ≤ l.pool.cash
+    → amount ≤ l.pool.room
+    → enoughLeft l.pool e.amount ≡ true
+    → owedAt l.pool.index (debtShares l.pool + s) + l.pool.lost ≤ l.pool.debtCap
+    → let a' : Standing = record a {
+        portfolio = record a.portfolio { debts = debts };
+        loans = set a.loans place (with-pool (advance amount s) l);
+      } in
+      local-may-leave a' ≡ true
+    → local-borrow a place k amount ≡ some a'
+unfolding local-borrow
+borrow_runs a place k amount s l debts e at pos is new here owes cash room least cap leave =
+    rw at (rw (sym is) (rw new (rw here (passed all))))
+  where
+    seven : {x y z u v : ℕ} {c d g : Bool}
+        → 0 < x
+        → x ≤ y
+        → x ≤ z
+        → c ≡ true
+        → d ≡ true
+        → u ≤ v
+        → g ≡ true
+        → ltb 0 x && leb x y && leb x z && c && d && leb u v && g ≡ true
+    seven a b h c d e f = grind_qf
+
+    s-pos : isEmpty debts ≡ false
+    s-pos = owes_one debts place e here owes
+
+    big-enough : eqb e.amount 0 || leb l.pool.minDebt (owedAt l.pool.index e.amount) ≡ true
+        → leb l.pool.minDebt (owedAt l.pool.index e.amount) ≡ true
+    big-enough h = grind_qf (owes, h)
+
+    after : Standing
+    after = record a {
+      portfolio = record a.portfolio { debts = debts };
+      loans = set a.loans place (with-pool (advance amount s) l);
+    }
+
+    no-flag : {x f y z : Bool} → x ≡ false → x || (not f && y && z) ≡ true → not f ≡ true
+    no-flag h k = grind_qf
+
+    all : ltb 0 amount
+          && leb amount l.pool.cash
+          && leb amount l.pool.room
+          && not a.portfolio.flag
+          && leb l.pool.minDebt (owedAt l.pool.index e.amount)
+          && leb (owedAt l.pool.index (debtShares l.pool + s) + l.pool.lost) l.pool.debtCap
+          && local-may-leave after
+        ≡ true
+    all = seven pos cash room (no-flag s-pos leave) (big-enough least) cap leave
+
+pub mark_runs : (a : Standing)
+    → (a.portfolio.flag ≡ false
+      → local-short a.portfolio.held a.collateral a.portfolio.debts a.loans ≡ true
+      → local-mark a true ≡ some (local-reflag a true))
+      × (a.portfolio.flag ≡ true
+        → local-covered a.portfolio.held a.collateral a.portfolio.debts a.loans ≡ true
+        → local-mark a false ≡ some (local-reflag a false))
+unfolding local-mark
+mark_runs a = (λ f h. passed (rw (f, h) refl), λ f h. passed (rw (f, h) refl))
+
+pub settle_runs : (a : Standing)
+    → (isEmpty a.portfolio.held ≡ true → local-settle a ≡ local-write-off a)
+      × (isEmpty a.portfolio.held ≡ false → local-settle a ≡ local-reflag a (local-wants a))
+settle_runs a = (λ h. rw h refl, λ h. rw h refl)
+
+pub liquidate_runs : (a : Standing) (owed held limit least got : ℕ) (d c : Entry) (l : Loan) (x : Collateral) (t : Terms) (r : Payment)
+    → get_elem? a.portfolio.debts owed ≡ some d
+    → get_elem? a.portfolio.held held ≡ some c
+    → get_elem? a.loans owed ≡ some l
+    → get_elem? a.collateral held ≡ some x
+    → 0 < d.amount
+    → 0 < c.amount
+    → local-may-liquidate a ≡ true
+    → l.price.fresh ≡ true
+    → x.price.fresh ≡ true
+    → t ≡ local-terms a d c l x limit
+    → r ≡ pay l.pool.index d.amount t.most
+    → 0 < r.cleared
+    → got ≡ seizure (a.portfolio.flag && isEmpty (leave a.portfolio.debts owed d (d.amount - r.cleared))) r.cost l.price.high t.bonus x.price.sale c.amount
+    → 0 < got
+    → least * r.cost ≤ got * limit
+    → eqb got c.amount || enoughLeft l.pool (d.amount - r.cleared) ≡ true
+    → local-liquidate a owed held limit least
+      ≡ some (local-settle (record a {
+        portfolio = record a.portfolio {
+          held = leave a.portfolio.held held c (c.amount - got);
+          debts = leave a.portfolio.debts owed d (d.amount - r.cleared);
+        };
+        loans = set a.loans owed (with-pool (collect a.portfolio.flag r) l);
+      }), record { cost = r.cost; seized = got })
+unfolding local-liquidate
+liquidate_runs a owed held limit least got d c l x t r at-d at-c at-l at-x pos-d pos-c may fresh-l fresh-x terms-is is clears of some-got enough rest =
+    let both : ltb 0 d.amount && ltb 0 c.amount ≡ true = grind_qf (pos-d, pos-c) in
+    rw at-d (rw at-c (rw both (rw at-l (rw at-x (rw (sym terms-is) (rw fresh-x (rw (sym is) (rw (sym of)
+      (passed (seven may fresh-l clears some-got enough rest))))))))))
+  where
+    seven : {m f g : Bool} {u v y z : ℕ}
+        → m ≡ true
+        → f ≡ true
+        → 0 < u
+        → 0 < v
+        → y ≤ z
+        → g ≡ true
+        → m && f && true && ltb 0 u && ltb 0 v && leb y z && g ≡ true
+    seven a b c d e f = grind_qf
+
+-- Why a quote is malformed
+pub malformed_by : (q : Quote) (now : ℕ)
+    → (q.low ≤ 0) ⊎ (q.high < q.low) ⊎ (PRICE-BOUND ≤ q.high) ⊎ (now < q.time)
+    → malformed q now ≡ true
+unfolding malformed
+malformed_by q now h = elim h [ inl a ↦ grind_qf | inr (inl b) ↦ grind_qf | inr (inr (inl c)) ↦ grind_qf | inr (inr (inr d)) ↦ grind_qf ]
+
+-- The kernel returns early where the model has `no-price`, but for the last prices.
+pub price_none : (q : Quote) (limit age expiry now : ℕ)
+    → malformed q now ≡ true ⊎ (expiry < now - q.time)
+    → price-of q limit age expiry now ≡ record no-price { last = lastPrice q limit; last-low = lastLow q limit }
+unfolding price-of expired malformed
+price_none q limit age expiry now h = rw late refl
+  where
+    late : malformed q now || ltb expiry (now - q.time) ≡ true
+    late = elim h [ inl a ↦ rw a refl | inr b ↦ grind_qf ]
+
+-- The last price, for a quote that is well formed but for its time, and for one that isn't
+pub last_some : (q : Quote) (limit : ℕ)
+    → q.formed ≡ true
+    → 0 < q.low
+    → q.low ≤ q.high
+    → q.high < PRICE-BOUND
+    → lastPrice q limit ≡ min q.high (LOSS * limit)
+unfolding lastPrice
+last_some q limit a b c d = rw well refl
+  where
+    well : not q.formed || eqb q.low 0 || ltb q.high q.low || leb PRICE-BOUND q.high ≡ false
+    well = grind_qf
+
+pub last_low_some : (q : Quote) (limit : ℕ)
+    → q.formed ≡ true
+    → 0 < q.low
+    → q.low ≤ q.high
+    → q.high < PRICE-BOUND
+    → lastLow q limit ≡ min q.low (LOSS * limit)
+unfolding lastLow
+last_low_some q limit a b c d = rw well refl
+  where
+    well : not q.formed || eqb q.low 0 || ltb q.high q.low || leb PRICE-BOUND q.high ≡ false
+    well = grind_qf
+
+pub last_low_none : (q : Quote) (limit : ℕ) → (q.low ≤ 0) ⊎ (q.high < q.low) ⊎ (PRICE-BOUND ≤ q.high) → lastLow q limit ≡ 0
+unfolding lastLow
+last_low_none q limit h = rw bad refl
+  where
+    bad : not q.formed || eqb q.low 0 || ltb q.high q.low || leb PRICE-BOUND q.high ≡ true
+    bad = elim h [ inl a ↦ grind_qf | inr (inl b) ↦ grind_qf | inr (inr c) ↦ grind_qf ]
+
+pub last_none : (q : Quote) (limit : ℕ) → (q.low ≤ 0) ⊎ (q.high < q.low) ⊎ (PRICE-BOUND ≤ q.high) → lastPrice q limit ≡ 0
+unfolding lastPrice
+last_none q limit h = rw bad refl
+  where
+    bad : not q.formed || eqb q.low 0 || ltb q.high q.low || leb PRICE-BOUND q.high ≡ true
+    bad = elim h [ inl a ↦ grind_qf | inr (inl b) ↦ grind_qf | inr (inr c) ↦ grind_qf ]
+
+-- A price, for a quote that is well formed
+pub price_some : (q : Quote) (limit age expiry now : ℕ)
+    → q.formed ≡ true
+    → 0 < q.low
+    → q.low ≤ q.high
+    → q.high < PRICE-BOUND
+    → q.time ≤ now
+    → now - q.time ≤ expiry
+    → price-of q limit age expiry now
+      ≡ record {
+        fresh = leb (now - q.time) age && q.settled;
+        low = min q.low limit;
+        high = min q.high limit;
+        within-limit = leb q.high limit;
+        sale = q.low;
+        last = min q.high (LOSS * limit);
+        last-low = min q.low (LOSS * limit);
+      }
+unfolding price-of expired malformed
+price_some q limit age expiry now a b c d e g = rw (timely, last_some q limit a b c d, last_low_some q limit a b c d) refl
+  where
+    timely : malformed q now || ltb expiry (now - q.time) ≡ false
+    timely = grind_qf
+
+-- `accrue` does nothing twice in a second.
+pub index_idle : (b : Pool) (now : ℕ) → b.index ≤ MAX-INDEX → now - b.lastTime ≡ 0 → nextIndex b now ≡ b.index
+unfolding nextIndex
+index_idle b now most none-passed =
+    let zero-interest : b.index * rate b * (now - b.lastTime) / RATE-ONE ≡ 0 = rw none-passed grind in omega
+
+pub accrue_idle : (b : Pool) (now : ℕ) → b.index ≤ MAX-INDEX → b.reserve ≤ MAX-RESERVE → b.lastTime ≤ now → now - b.lastTime ≡ 0 → accruePool now b ≡ b
+unfolding savedAt roomAt
+accrue_idle b now most small le none-passed =
+    let last : now ≡ b.lastTime = omega in
+    let same : b.index - b.index ≡ 0 = omega in
+    let nothing : b.performing * 0 / BPS * b.cut ≡ 0 = rw (nil b.performing) omega in
+    let kept : min MAX-RESERVE (b.reserve + b.performing * 0 / BPS * b.cut) ≡ b.reserve = omega (nothing, small) in
+    rw (index_idle b now most none-passed, last, same, kept, eqb_same (b.lastTime / b.window)) refl
+  where
+    eqb_same : (n : ℕ) → eqb n n ≡ true
+    eqb_same n = grind_qf
+
+    nil : (n : ℕ) → n * 0 / BPS ≡ 0
+    nil n = omega
+
+-- Tests of all entries that owe something: over the first `i`, and of one that fails
+pub all_next : {C : Type 0} (g : C → Bool) (es : List Entry) (cs : List C) (i : ℕ) (e : Entry) (c : C)
+    → get_elem? es i ≡ some e
+    → get_elem? cs i ≡ some c
+    → all-both g (take (suc i) es) (take (suc i) cs)
+      ≡ (all-both g (take i es) (take i cs) && (eqb e.amount 0 || g c))
+all_next g [] cs i e c a b = absurd grind
+all_next g (x ∷ xs) [] i e c a b = absurd grind
+all_next g (x ∷ xs) (y ∷ ys) zero e c a b = grind
+all_next g (x ∷ xs) (y ∷ ys) (suc i) e c a b = grind_qf (all_next g xs ys i e c grind grind)
+
+pub all_stop : {C : Type 0} (g : C → Bool) (es : List Entry) (cs : List C) (i : ℕ) (e : Entry) (c : C)
+    → get_elem? es i ≡ some e
+    → get_elem? cs i ≡ some c
+    → 0 < e.amount
+    → g c ≡ false
+    → all-both g es cs ≡ false
+all_stop g [] cs i e c a b more fails = absurd grind
+all_stop g (x ∷ xs) [] i e c a b more fails = absurd grind
+all_stop g (x ∷ xs) (y ∷ ys) zero e c a b more fails = grind
+all_stop g (x ∷ xs) (y ∷ ys) (suc i) e c a b more fails = grind_qf (all_stop g xs ys i e c grind grind more fails)
+
+pub empty_next : (es : List Entry) (i : ℕ) (e : Entry)
+    → get_elem? es i ≡ some e
+    → isEmpty (take (suc i) es) ≡ (isEmpty (take i es) && eqb e.amount 0)
+empty_next [] i e a = absurd grind
+empty_next (x ∷ xs) zero e a = grind
+empty_next (x ∷ xs) (suc i) e a = grind_qf (empty_next xs i e grind)
+
+pub empty_stop : (es : List Entry) (i : ℕ) (e : Entry) → get_elem? es i ≡ some e → 0 < e.amount → isEmpty es ≡ false
+empty_stop [] i e a more = absurd grind
+empty_stop (x ∷ xs) zero e a more = grind
+empty_stop (x ∷ xs) (suc i) e a more = grind_qf (empty_stop xs i e grind more)
+
+-- The entry that `put` has put more in
+pub put_at_least : (es : List Entry) (place k a : ℕ) (es' : List Entry) (e : Entry)
+    → put es place k a ≡ some es'
+    → get_elem? es' place ≡ some e
+    → a ≤ e.amount
+unfolding put
+put_at_least es place k a es' e did at =
+    let d = bind_spec (get_elem? es place) _ did in
+    let g = guard_spec _ d.2 in
+    let there : get_elem? es' place ≡ some (record { asset = k; amount = d.0.amount + a }) =
+      subst (λ x. get_elem? x place ≡ some (record { asset = k; amount = d.0.amount + a })) (some_injective g.1)
+        (get_set_same es place d.0 _ d.1) in
+    let same : e.amount ≡ d.0.amount + a = ap (λ x. x.amount) (some_injective (sym at ∙ there)) in
+    omega same
+
+pub debt_shares_pos : (amount index : ℕ) → 0 < amount → 0 < index → 0 < ceilDiv (amount * ONE) index
+debt_shares_pos amount index a i = go (ceilDiv (amount * ONE) index) (ceilDiv_bounds (amount * ONE) index i).0
+  where
+    go : (n : ℕ) → amount * ONE ≤ n * index → 0 < n
+    go zero h = absurd (omega (h, a))
+    go (suc n) h = omega

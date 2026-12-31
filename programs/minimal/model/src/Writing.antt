@@ -1,0 +1,498 @@
+-- What the circle's account says after the program has written in it: each function of ../../src/layout.rt that writes has a
+-- lemma here.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use drop, drop-nil, length, length-drop, length-take, take, take-nil
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Settings use keeps_under, settings
+from lendhouse.Spec use Listing, Pool, Quote, update
+from solana.Bytes use
+    Patch, Writable, Write, clean, done, field, field_written, fits, in-place, no-patch, overlay, overlay_length,
+    patch, patch-all, patch-all_length, patches, piece, piece_after, piece_before, piece_inside, piece_new,
+    piece_patched, piece_untouched, store, untouched, write-all, write-all_length
+from solana.Chain use Key
+
+from minimal.Book use Count, Head, SIZE, Seat, TAG, head-in, listing-at, pool-at, said, seat-in, seat-of, u64
+
+-- What one or more writes make of an account
+pub record Rewrites (ys : List ℕ) (h : Head) (seats : ℕ → Seat) : Type 0 where
+  pub long : length ys ≡ SIZE
+  pub tag : u64 0 ys ≡ TAG
+  pub head : head-in ys ≡ h
+  pub seated : (i : ℕ) → i < 16 → seat-in ys i ≡ seats i
+
+abbrev pub Fits : ℕ → Type 0
+Fits n = n < 256 ^ 8
+
+abbrev pub seat-at : ℕ → ℕ
+seat-at i = 352 + 64 * i
+
+drop_drop : (a b : ℕ) (xs : List ℕ) → drop b (drop a xs) ≡ drop (a + b) xs
+drop_drop zero b xs = ap (λ n. drop n xs) (let same : b ≡ 0 + b = omega in same)
+drop_drop (suc a) b [] = drop-nil b ∙ sym (drop-nil (suc a + b))
+drop_drop (suc a) b (x ∷ xs) =
+    drop_drop a b xs ∙ ap (λ n. drop n (x ∷ xs)) (let same : suc (a + b) ≡ suc a + b = omega in same)
+
+all_kept : (ws : List Write) → untouched 352 1024 ws ≡ true → (xs : List ℕ) (i : ℕ) → i < 16 → seat-in (write-all ws xs) i ≡ seat-in xs i
+unfolding seat-in
+all_kept ws away xs i few =
+    ap seat-of
+      (sym (inner (write-all ws xs)) ∙ ap (piece (64 * i) 64) (piece_untouched 352 1024 ws xs away) ∙ inner xs)
+  where
+    inner : (ys : List ℕ) → piece (64 * i) 64 (piece 352 1024 ys) ≡ piece (seat-at i) 64 ys
+    inner ys = piece_inside (64 * i) 64 1024 (drop 352 ys) (omega few) ∙ ap (take 64) (drop_drop 352 (64 * i) ys)
+
+abbrev pub count-writes : ℕ → Count → List Write
+count-writes total c = [
+  store 224 8 total, store 232 8 c.cash, store 240 8 c.performing, store 248 8 c.flagged, store 256 8 c.lost,
+  store 264 8 c.index, store 272 8 c.shares, store 280 8 c.time, store 288 16 c.reserve, store 1376 8 c.room
+]
+
+pub record CountFits (c : Count) : Type 0 where
+  pub cash : Fits c.cash
+  pub performing : Fits c.performing
+  pub flagged : Fits c.flagged
+  pub lost : Fits c.lost
+  pub index : Fits c.index
+  pub shares : Fits c.shares
+  pub time : Fits c.time
+  pub reserve : c.reserve < 256 ^ 16
+  pub room : Fits c.room
+
+abbrev pub with-total : ℕ → Listing → Listing
+with-total n l = record l { total = n; vault = n }
+
+abbrev pub with-count : Count → Pool → Pool
+with-count c b = record b {
+  cash = c.cash;
+  performing = c.performing;
+  flagged = c.flagged;
+  lost = c.lost;
+  reserve = c.reserve;
+  index = c.index;
+  shares = c.shares;
+  lastTime = c.time;
+  room = c.room;
+  vault = c.cash;
+}
+
+mod _ (xs : List ℕ) (long : length xs ≡ SIZE) (tag : u64 0 xs ≡ TAG) where
+  pub counts_written : (total : ℕ) (c : Count)
+      → Fits total
+      → CountFits c
+      → Rewrites (write-all (count-writes total c) xs)
+        (record (head-in xs) { listing = with-total total (head-in xs).listing; pool = with-count c (head-in xs).pool }) (seat-in xs)
+  unfolding head-in
+  counts_written total c small F = record {
+    long = write-all_length ws xs ∙ long;
+    tag = same 0 8 refl ∙ tag;
+    head =
+        rw (piece_untouched 8 32 ws xs refl, piece_untouched 40 32 ws xs refl, piece_untouched 72 32 ws xs refl, same 104 1 refl, same 112 8 refl,
+          same 120 2 refl, same 122 2 refl, same 124 2 refl, same 126 2 refl, same 128 2 refl, same 130 2 refl, same 132 4 refl, same 136 4 refl,
+          same 140 4 refl, same 144 8 refl, same 152 8 refl, same 160 8 refl, same 168 8 refl, same 176 8 refl, same 184 8 refl,
+          same 192 8 refl, same 200 8 refl, same 208 8 refl, same 216 8 refl, same 304 8 refl, same 312 8 refl, same 320 8 refl, same 328 8 refl,
+          same 336 8 refl, same 344 8 refl, at 224 8 refl, at 232 8 refl, at 240 8 refl, at 248 8 refl, at 256 8 refl, at 264 8 refl,
+          at 272 8 refl, at 280 8 refl, at 288 16 refl, at 1376 8 refl)
+          refl;
+    seated = all_kept ws refl xs;
+  }
+    where
+      ws : List Write
+      ws = count-writes total c
+
+      can : Writable SIZE ws
+      can =
+          fits small omega (fits F.cash omega (fits F.performing omega (fits F.flagged omega (fits F.lost omega (fits F.index omega
+              (fits F.shares omega (fits F.time omega (fits F.reserve omega (fits F.room omega done)))))))))
+
+      at : (a n : ℕ) → in-place a n ws ≡ true → field n a (write-all ws xs) ≡ solana.Bytes.becomes a n ws (field n a xs)
+      at a n h = field_written a n ws xs long can h
+
+      same : (a n : ℕ) → untouched a n ws ≡ true → field n a (write-all ws xs) ≡ field n a xs
+      same a n h = ap solana.Bytes.number (piece_untouched a n ws xs h)
+
+abbrev pub quote-writes : (low high low' high' now : ℕ) → List Write
+quote-writes low high low' high' now = [
+  store 304 8 low, store 312 8 high, store 320 8 now, store 328 8 low', store 336 8 high', store 344 8 now
+]
+
+abbrev pub with-quotes : Quote → Quote → Head → Head
+with-quotes q q' h = record h { listing = record h.listing { quote = q }; pool = record h.pool { quote = q' } }
+
+-- The settings, as they stand in the instruction
+abbrev pub with-settings : List ℕ → Head → Head
+with-settings ix h = record h {
+  listing = listing-at 1 ix h.listing.quote h.listing.total;
+  pool = pool-at 1 ix h.pool.quote (record {
+    cash = h.pool.cash;
+    performing = h.pool.performing;
+    flagged = h.pool.flagged;
+    lost = h.pool.lost;
+    index = h.pool.index;
+    shares = h.pool.shares;
+    time = h.pool.lastTime;
+    reserve = h.pool.reserve;
+    room = h.pool.room;
+  });
+}
+
+abbrev pub count-write : ℕ → List Write
+count-write n = [ store 112 8 n ]
+
+mod _ (xs : List ℕ) (long : length xs ≡ SIZE) (tag : u64 0 xs ≡ TAG) where
+  pub quotes_written : (low high low' high' now : ℕ)
+      → Fits low × Fits high × Fits low' × Fits high' × Fits now
+      → Rewrites (write-all (quote-writes low high low' high' now) xs) (with-quotes (said low high now) (said low' high' now) (head-in xs))
+        (seat-in xs)
+  unfolding head-in
+  quotes_written low high low' high' now (f1, f2, f3, f4, f5) = record {
+    long = write-all_length ws xs ∙ long;
+    tag = same 0 8 refl ∙ tag;
+    head =
+        rw (piece_untouched 8 32 ws xs refl, piece_untouched 40 32 ws xs refl, piece_untouched 72 32 ws xs refl, same 104 1 refl, same 112 8 refl,
+          same 120 2 refl, same 122 2 refl, same 124 2 refl, same 126 2 refl, same 128 2 refl, same 130 2 refl, same 132 4 refl, same 136 4 refl,
+          same 140 4 refl, same 144 8 refl, same 152 8 refl, same 160 8 refl, same 168 8 refl, same 176 8 refl, same 184 8 refl,
+          same 192 8 refl, same 200 8 refl, same 208 8 refl, same 216 8 refl, at 304 8 refl, at 312 8 refl, at 320 8 refl, at 328 8 refl,
+          at 336 8 refl, at 344 8 refl, same 224 8 refl, same 232 8 refl, same 240 8 refl, same 248 8 refl, same 256 8 refl, same 264 8 refl,
+          same 272 8 refl, same 280 8 refl, same 288 16 refl, same 1376 8 refl)
+          refl;
+    seated = all_kept ws refl xs;
+  }
+    where
+      ws : List Write
+      ws = quote-writes low high low' high' now
+
+      at : (a n : ℕ) → in-place a n ws ≡ true → field n a (write-all ws xs) ≡ solana.Bytes.becomes a n ws (field n a xs)
+      at a n h =
+          field_written a n ws xs long (fits f1 omega (fits f2 omega (fits f5 omega (fits f3 omega (fits f4 omega (fits f5 omega done)))))) h
+
+      same : (a n : ℕ) → untouched a n ws ≡ true → field n a (write-all ws xs) ≡ field n a xs
+      same a n h = ap solana.Bytes.number (piece_untouched a n ws xs h)
+
+  pub count_written : (n : ℕ)
+      → Fits n
+      → Rewrites (write-all (count-write n) xs) (record (head-in xs) { count = n }) (seat-in xs)
+  unfolding head-in
+  count_written n small = record {
+    long = write-all_length ws xs ∙ long;
+    tag = same 0 8 refl ∙ tag;
+    head =
+        rw (piece_untouched 8 32 ws xs refl, piece_untouched 40 32 ws xs refl, piece_untouched 72 32 ws xs refl, same 104 1 refl,
+          field_written 112 8 ws xs long (fits small omega done) refl,
+          same 120 2 refl, same 122 2 refl, same 124 2 refl, same 126 2 refl, same 128 2 refl, same 130 2 refl, same 132 4 refl, same 136 4 refl,
+          same 140 4 refl, same 144 8 refl, same 152 8 refl, same 160 8 refl, same 168 8 refl, same 176 8 refl, same 184 8 refl,
+          same 192 8 refl, same 200 8 refl, same 208 8 refl, same 216 8 refl, same 304 8 refl, same 312 8 refl, same 320 8 refl, same 328 8 refl,
+          same 336 8 refl, same 344 8 refl, same 224 8 refl, same 232 8 refl, same 240 8 refl, same 248 8 refl, same 256 8 refl, same 264 8 refl,
+          same 272 8 refl, same 280 8 refl, same 288 16 refl, same 1376 8 refl)
+          refl;
+    seated = all_kept ws refl xs;
+  }
+    where
+      ws : List Write
+      ws = count-write n
+
+      same : (a k : ℕ) → untouched a k ws ≡ true → field k a (write-all ws xs) ≡ field k a xs
+      same a k h = ap solana.Bytes.number (piece_untouched a k ws xs h)
+
+  pub settings_written : (ix : List ℕ)
+      → 105 ≤ length ix
+      → Rewrites (overlay 120 (piece 1 104 ix) xs) (with-settings ix (head-in xs)) (seat-in xs)
+  unfolding head-in seat-in seat-of
+  settings_written ix enough = record {
+    long = overlay_length 120 new xs ∙ long;
+    tag = same 0 8 (inl omega) ∙ tag;
+    head =
+        rw (key 8 omega, key 40 omega, key 72 omega, same 104 1 (inl omega), same 112 8 (inl omega),
+          at 0 2 omega, at 2 2 omega, at 4 2 omega, at 6 2 omega, at 8 2 omega, at 10 2 omega, at 12 4 omega, at 16 4 omega,
+          at 20 4 omega, at 24 8 omega, at 32 8 omega, at 40 8 omega, at 48 8 omega, at 56 8 omega, at 64 8 omega,
+          at 72 8 omega, at 80 8 omega, at 88 8 omega, at 96 8 omega, same 304 8 (inr omega), same 312 8 (inr omega), same 320 8 (inr omega), same 328 8 (inr omega),
+          same 336 8 (inr omega), same 344 8 (inr omega), same 224 8 (inr omega), same 232 8 (inr omega), same 240 8 (inr omega), same 248 8 (inr omega),
+          same 256 8 (inr omega), same 264 8 (inr omega), same 272 8 (inr omega), same 280 8 (inr omega), same 288 16 (inr omega), same 1376 8 (inr omega))
+          refl;
+    seated = λ i few. ap seat-of (piece_after (seat-at i) 64 120 new xs (omega new-long));
+  }
+    where
+      new : List ℕ
+      new = piece 1 104 ix
+
+      new-long : length new ≡ 104
+      new-long = rw (length-take, length-drop) omega
+
+      same : (a n : ℕ) → (a + n ≤ 120) ⊎ (224 ≤ a) → field n a (overlay 120 new xs) ≡ field n a xs
+      same a n h = ap solana.Bytes.number (elim h [
+          | inl before ↦ piece_before a n 120 new xs before
+          | inr after ↦ piece_after a n 120 new xs (omega (after, new-long))
+        ])
+
+      key : (a : ℕ) → a + 32 ≤ 120 → piece a 32 (overlay 120 new xs) ≡ piece a 32 xs
+      key a h = piece_before a 32 120 new xs h
+
+      at : (k n : ℕ) → k + n ≤ 104 → field n (120 + k) (overlay 120 new xs) ≡ field n (1 + k) ix
+      at k n h =
+          ap solana.Bytes.number
+            (ap (take n) (sym (drop_drop 120 k (overlay 120 new xs))) ∙ sym (piece_inside k n 104 (drop 120 (overlay 120 new xs)) h)
+              ∙ ap (piece k n) whole ∙ piece_inside k n 104 (drop 1 ix) h ∙ ap (take n) (drop_drop 1 k ix))
+        where
+          whole : piece 0 104 (drop 120 (overlay 120 new xs)) ≡ piece 0 104 (drop 1 ix)
+          whole =
+              ap (λ n. piece 120 n (overlay 120 new xs)) (sym new-long)
+                ∙ piece_new 120 new xs (omega (new-long, long))
+
+-- A seat
+
+abbrev pub seat-writes : (at : ℕ) → Seat → List Write
+seat-writes at s = [
+  store (at + 32) 8 s.held, store (at + 40) 8 s.debt, store (at + 48) 8 s.shares, store (at + 56) 8 (cond s.flag 1 0)
+]
+
+pub record SeatFits (s : Seat) : Type 0 where
+  pub held : Fits s.held
+  pub debt : Fits s.debt
+  pub shares : Fits s.shares
+
+-- Written over within a part, or written over within the whole
+drop_over : (at k : ℕ) (new xs : List ℕ) → drop at (overlay (at + k) new xs) ≡ overlay k new (drop at xs)
+drop_over zero k new xs = ap (λ n. overlay n new xs) (let same : 0 + k ≡ k = omega in same)
+drop_over (suc at) k new [] = refl
+drop_over (suc at) k new (x ∷ xs) =
+    ap (λ n. drop (suc at) (overlay n new (x ∷ xs))) (let same : suc at + k ≡ suc (at + k) = omega in same) ∙ drop_over at k new xs
+
+take_over : (n k : ℕ) (new xs : List ℕ) → take n (overlay k new xs) ≡ overlay k new (take n xs)
+take_over n k new [] = take-nil n ∙ ap (overlay k new) (sym (take-nil n))
+take_over zero k new (x ∷ xs) = refl
+take_over (suc n) zero [] (x ∷ xs) = refl
+take_over (suc n) zero (b ∷ new) (x ∷ xs) = ap (λ l. b ∷ l) (take_over n zero new xs)
+take_over (suc n) (suc k) new (x ∷ xs) = ap (λ l. x ∷ l) (take_over n k new xs)
+
+piece_over : (at n k : ℕ) (new xs : List ℕ) → piece at n (overlay (at + k) new xs) ≡ overlay k new (piece at n xs)
+piece_over at n k new xs = ap (take n) (drop_over at k new xs) ∙ take_over n k new (drop at xs)
+
+piece_long : (xs : List ℕ) (i : ℕ) → length xs ≡ SIZE → i < 16 → length (piece (seat-at i) 64 xs) ≡ 64
+piece_long xs i long few = rw (length-take, length-drop) (omega (long, few))
+
+flag_back : (f : Bool) → eqb (cond f 1 0) 1 ≡ f
+flag_back true = refl
+flag_back false = refl
+
+flag_fits : (f : Bool) → Fits (cond f 1 0)
+flag_fits true = omega
+flag_fits false = omega
+
+-- One write to a seat leaves the head and the other seats.
+seat_alone : (xs : List ℕ) (at k : ℕ) (new : List ℕ)
+    → 352 ≤ at
+    → at + k + length new ≤ 1376
+    → head-in (overlay (at + k) new xs) ≡ head-in xs
+unfolding head-in
+seat_alone xs at k new far inside =
+    rw (key 8 omega, key 40 omega, key 72 omega, same 104 1 omega, same 112 8 omega,
+      same 120 2 omega, same 122 2 omega, same 124 2 omega, same 126 2 omega, same 128 2 omega, same 130 2 omega, same 132 4 omega, same 136 4 omega,
+      same 140 4 omega, same 144 8 omega, same 152 8 omega, same 160 8 omega, same 168 8 omega, same 176 8 omega, same 184 8 omega,
+      same 192 8 omega, same 200 8 omega, same 208 8 omega, same 216 8 omega, same 304 8 omega, same 312 8 omega, same 320 8 omega, same 328 8 omega,
+      same 336 8 omega, same 344 8 omega, same 224 8 omega, same 232 8 omega, same 240 8 omega, same 248 8 omega,
+      same 256 8 omega, same 264 8 omega, same 272 8 omega, same 280 8 omega, same 288 16 omega,
+      ap solana.Bytes.number (piece_after 1376 8 (at + k) new xs inside))
+      refl
+  where
+    key : (a : ℕ) → a + 32 ≤ 352 → piece a 32 (overlay (at + k) new xs) ≡ piece a 32 xs
+    key a h = piece_before a 32 (at + k) new xs (omega (h, far))
+
+    same : (a n : ℕ) → a + n ≤ 352 → field n a (overlay (at + k) new xs) ≡ field n a xs
+    same a n h = ap solana.Bytes.number (piece_before a n (at + k) new xs (omega (h, far)))
+
+others_alone : (xs : List ℕ) (i j k : ℕ) (new : List ℕ)
+    → k + length new ≤ 64
+    → eqb j i ≡ false
+    → seat-in (overlay (seat-at i + k) new xs) j ≡ seat-in xs j
+unfolding seat-in
+others_alone xs i j k new inside other = ap seat-of (elim (sides (ltb j i) refl) [
+    | inl before ↦ piece_before (seat-at j) 64 (seat-at i + k) new xs (omega before)
+    | inr after ↦ piece_after (seat-at j) 64 (seat-at i + k) new xs (omega (after, inside))
+  ])
+  where
+    sides : (c : Bool) → ltb j i ≡ c → (j < i) ⊎ (i < j)
+    sides true e = inl grind_qf
+    sides false e = inr (let not-less : i ≤ j = grind_qf in let not-same : j ≡ i → ⊥ = λ s. absurd (grind_qf (s, other)) in omega (not-less, not-same))
+
+mod _ (xs : List ℕ) (long : length xs ≡ SIZE) (tag : u64 0 xs ≡ TAG) where
+  tag_kept : (at : ℕ) (new : List ℕ) → 352 ≤ at → u64 0 (overlay at new xs) ≡ TAG
+  tag_kept at new far = ap solana.Bytes.number (piece_before 0 8 at new xs (omega far)) ∙ tag
+
+  -- Who it is of
+  pub who_written : (i : ℕ) (who : Key)
+      → i < 16
+      → length who ≡ 32
+      → Rewrites (overlay (seat-at i) who xs) (head-in xs) (update (seat-in xs) i (record (seat-in xs i) { who = who }))
+  unfolding seat-in seat-of
+  who_written i who few whole = record {
+    long = overlay_length (seat-at i) who xs ∙ long;
+    tag = tag_kept (seat-at i) who omega;
+    head = ap (λ n. head-in (overlay n who xs)) start ∙ seat_alone xs (seat-at i) 0 who omega (omega (few, whole));
+    seated = λ j _. by j (eqb j i) refl;
+  }
+    where
+      start : seat-at i ≡ seat-at i + 0
+      start = omega
+
+      mine : piece (seat-at i) 64 (overlay (seat-at i) who xs) ≡ overlay 0 who (piece (seat-at i) 64 xs)
+      mine = ap (λ n. piece (seat-at i) 64 (overlay n who xs)) start ∙ piece_over (seat-at i) 64 0 who xs
+
+      old : List ℕ
+      old = piece (seat-at i) 64 xs
+
+      there : piece 0 32 (overlay 0 who old) ≡ who
+      there = ap (λ n. piece 0 n (overlay 0 who old)) (sym whole) ∙ piece_new 0 who old (omega (whole, piece_long xs i long few))
+
+      rest : (a : ℕ) → 32 ≤ a → u64 a (overlay 0 who old) ≡ u64 a old
+      rest a h = ap solana.Bytes.number (piece_after a 8 0 who old (omega (h, whole)))
+
+      by : (j : ℕ) (c : Bool)
+          → eqb j i ≡ c
+          → seat-in (overlay (seat-at i) who xs) j ≡ cond c (record (seat-in xs i) { who = who }) (seat-in xs j)
+      by j true e =
+          let same : j ≡ i = grind_qf in
+          rw same (ap seat-of mine ∙ rw (there, rest 32 omega, rest 40 omega, rest 48 omega, rest 56 omega) refl)
+      by j false e =
+          ap (λ n. seat-in (overlay n who xs) j) start ∙ others_alone xs i j 0 who (omega whole) e
+
+  pub seat_written : (i : ℕ) (s : Seat)
+      → i < 16
+      → SeatFits s
+      → s.who ≡ (seat-in xs i).who
+      → Rewrites (write-all (seat-writes (seat-at i) s) xs) (head-in xs) (update (seat-in xs) i s)
+  unfolding seat-in seat-of
+  seat_written i s few F who = record {
+    long = write-all_length ws xs ∙ long;
+    tag = ap solana.Bytes.number (kept4 (λ ys. piece 0 8 ys) λ k new ys _. piece_before 0 8 (seat-at i + k) new ys omega) ∙ tag;
+    head = kept4 head-in λ k new ys inside. seat_alone ys (seat-at i) k new omega (omega (few, inside));
+    seated = λ j _. by j (eqb j i) refl;
+  }
+    where
+      ws : List Write
+      ws = seat-writes (seat-at i) s
+
+      f : Bool
+      f = s.flag
+
+      -- What each of the four writes keeps, they all keep.
+      kept4 : {A : Type 0} (see : List ℕ → A)
+          → ((k : ℕ) (new ys : List ℕ) → k + length new ≤ 64 → see (overlay (seat-at i + k) new ys) ≡ see ys)
+          → see (write-all ws xs) ≡ see xs
+      kept4 see keeps = keeps 56 _ _ omega ∙ keeps 48 _ _ omega ∙ keeps 40 _ _ omega ∙ keeps 32 _ _ omega
+
+      inside : List Write
+      inside = [ store 32 8 s.held, store 40 8 s.debt, store 48 8 s.shares, store 56 8 (cond f 1 0) ]
+
+      old : List ℕ
+      old = piece (seat-at i) 64 xs
+
+      one : (k n : ℕ) (ys zs : List ℕ)
+          → piece (seat-at i) 64 ys ≡ zs
+          → piece (seat-at i) 64 (overlay (seat-at i + k) (solana.Bytes.bytes-of 8 n) ys) ≡ overlay k (solana.Bytes.bytes-of 8 n) zs
+      one k n ys zs is = piece_over (seat-at i) 64 k _ ys ∙ ap (overlay k (solana.Bytes.bytes-of 8 n)) is
+
+      mine : piece (seat-at i) 64 (write-all ws xs) ≡ write-all inside old
+      mine = one 56 (cond f 1 0) _ _ (one 48 s.shares _ _ (one 40 s.debt _ _ (one 32 s.held _ _ refl)))
+
+      at : (a : ℕ) → in-place a 8 inside ≡ true → u64 a (write-all inside old) ≡ solana.Bytes.becomes a 8 inside (u64 a old)
+      at a h =
+          field_written a 8 inside old (piece_long xs i long few)
+            (fits F.held omega (fits F.debt omega (fits F.shares omega (fits (flag_fits f) omega done)))) h
+
+      by : (j : ℕ) (c : Bool) → eqb j i ≡ c → seat-in (write-all ws xs) j ≡ cond c s (seat-in xs j)
+      by j true e =
+          let same : j ≡ i = grind_qf in
+          rw same (ap seat-of mine ∙ rw (piece_untouched 0 32 inside old refl, at 32 refl, at 40 refl, at 48 refl, at 56 refl, flag_back f, sym who) refl)
+      by j false e = kept4 (λ ys. seat-in ys j) λ k new ys small. others_alone ys i j k new small e
+
+-- A new circle
+
+abbrev pub first-patches : (owner collateral cash : Key) (bump : ℕ) → List Patch
+first-patches owner collateral cash bump = [
+  patch 0 8 (solana.Bytes.bytes-of 8 TAG), patch 8 32 owner, patch 40 32 collateral, patch 72 32 cash, patch 104 1 [ bump ],
+  patch 112 8 (solana.Bytes.bytes-of 8 0)
+]
+
+pub first_written : (xs owner collateral cash : List ℕ) (bump : ℕ)
+    → length xs ≡ SIZE
+    → length owner ≡ 32
+    → length collateral ≡ 32
+    → length cash ≡ 32
+    → let ys : List ℕ = patch-all (first-patches owner collateral cash bump) xs in
+      Rewrites ys
+        (record (head-in ys) { owner = owner; collateral-vault = collateral; cash-vault = cash; bump = bump; count = 0 }) (seat-in ys)
+unfolding head-in
+first_written xs owner collateral cash bump long l1 l2 l3 = record {
+  long = patch-all_length ps xs ∙ long;
+  tag = ap solana.Bytes.number (at 0 8 refl);
+  head = rw (at 8 32 refl, at 40 32 refl, at 72 32 refl, at 104 1 refl, at 112 8 refl, let one : bump + 256 * 0 ≡ bump = omega in one) refl;
+  seated = λ i _. refl;
+}
+  where
+    ps : List Patch
+    ps = first-patches owner collateral cash bump
+
+    at : (a n : ℕ) → clean a n ps ≡ true → piece a n (patch-all ps xs) ≡ solana.Bytes.patched a n ps (piece a n xs)
+    at a n h =
+        piece_patched a n ps xs long
+          (patches refl omega (patches l1 omega (patches l2 omega (patches l3 omega (patches refl omega (patches refl omega no-patch)))))) h
+
+-- A seat's parts, by their places in the account
+pub seat_read : (xs : List ℕ) (i : ℕ)
+    → seat-in xs i ≡ record {
+      who = piece (seat-at i) 32 xs;
+      held = u64 (seat-at i + 32) xs;
+      debt = u64 (seat-at i + 40) xs;
+      shares = u64 (seat-at i + 48) xs;
+      flag = eqb (u64 (seat-at i + 56) xs) 1;
+    }
+unfolding seat-in seat-of
+seat_read xs i =
+    rw (at 0 32 omega, at 32 8 omega, at 40 8 omega, at 48 8 omega, at 56 8 omega, let start : seat-at i + 0 ≡ seat-at i = omega in start) refl
+  where
+    at : (k n : ℕ) → k + n ≤ 64 → piece k n (piece (seat-at i) 64 xs) ≡ piece (seat-at i + k) n xs
+    at k n h = piece_inside k n 64 (drop (seat-at i) xs) h ∙ ap (take n) (drop_drop (seat-at i) k xs)
+
+-- One write after another
+pub then_seat : {ys zs : List ℕ} {h : Head} {seats : ℕ → Seat} {i : ℕ} {s : Seat}
+    → Rewrites ys h seats
+    → Rewrites zs (head-in ys) (update (seat-in ys) i s)
+    → Rewrites zs h (update seats i s)
+then_seat {ys} {zs} {h} {seats} {i} {s} one two = record {
+  long = two.long;
+  tag = two.tag;
+  head = two.head ∙ one.head;
+  seated = λ j few. two.seated j few ∙ ap (λ old. cond (eqb j i) s old) (one.seated j few);
+}
+
+-- The same of any two
+pub then_write : {ys zs : List ℕ} {h h' : Head} {seats : ℕ → Seat} (f : Head → Head)
+    → Rewrites ys h seats
+    → Rewrites zs (f (head-in ys)) (seat-in ys)
+    → f h ≡ h'
+    → Rewrites zs h' seats
+then_write f one two is = record {
+  long = two.long;
+  tag = two.tag;
+  head = two.head ∙ ap f one.head ∙ is;
+  seated = λ j few. two.seated j few ∙ one.seated j few;
+}
+
+-- The kernel changes none of a pool's settings, so what it counts then is all that there is to store.
+pub counted_is : (old new : Pool)
+    → settings new ≡ settings old
+    → new.vault ≡ new.cash
+    → with-count (record {
+      cash = new.cash; performing = new.performing; flagged = new.flagged; lost = new.lost; index = new.index; shares = new.shares;
+      time = new.lastTime; reserve = new.reserve; room = new.room;
+    }) old ≡ new
+counted_is old new same whole =
+    let plus : new.cash + 0 ≡ new.cash = omega in
+    sym (keeps_under old new 0 same (whole ∙ sym plus) ∙ λ i. record (with-count (record {
+      cash = new.cash; performing = new.performing; flagged = new.flagged; lost = new.lost; index = new.index; shares = new.shares;
+      time = new.lastTime; reserve = new.reserve; room = new.room;
+    }) old) { vault = plus i })

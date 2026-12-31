@@ -1,0 +1,249 @@
+-- The operands of the three system calls, and what they ask for
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌%◌
+from Rattle.x64_refinement.specs.Convention use Holds, word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_int, represents_of_holds
+from RattleDenotation.Platform use Footprint
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleCallTable.Linux.External.Signature use Extent
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use u32, u64
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer, Provenance, Value, int, ptr
+from RattleLinux.Proofs use call_of, kinds_of
+from RattleLinux.Translation use Kind, add_operands, add_or_skip, input, narrow, output, wide
+from RattleMemory.Memory use Memory
+from RattleMiniProof.Platform.Names use asks_row, reads_row, writes_row
+from native.List use length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, ap₂, refl, ◌∙◌, ◌≡◌
+
+abbrev pub four : (file : ℕ) (start : Pointer) (size address : ℕ) → List Value
+four file start size address =
+    [ int u32 (pos file), ptr start, int u64 (pos size), int u64 (pos address) ]
+
+abbrev pub three : (hash : ℕ) (start : Pointer) (size : ℕ) → List Value
+three hash start size = [ int u32 (pos hash), ptr start, int u64 (pos size) ]
+
+pub record IsFour (operands : List Value) : Type 0 where
+  pub file : ℕ
+  pub start : Pointer
+  pub size : ℕ
+  pub address : ℕ
+  pub same : operands ≡ four file start size address
+
+pub record IsThree (operands : List Value) : Type 0 where
+  pub hash : ℕ
+  pub start : Pointer
+  pub size : ℕ
+  pub same : operands ≡ three hash start size
+
+abbrev items : Extent
+items = Extent.items 2 1
+
+mod _ (operands : List Value) (size_index : ℕ) (kinds : List Kind) where
+  -- What is left once the first operand is taken
+  record Took (Is : Value → Type 0) (values : List Value) (found : Footprint) : Type 0 where
+    first : Value
+    rest : List Value
+    is_it : Is first
+    same : values ≡ first ∷ rest
+    next : Footprint
+    goes_on : add_operands operands size_index kinds rest next ≡ some found
+
+  took : (Is : Value → Type 0) (first : Value) (rest : List Value) (step : Option Footprint) (found : Footprint)
+      → bind step (add_operands operands size_index kinds rest) ≡ some found
+      → ((next : Footprint) → step ≡ some next → Is first)
+      → Took Is (first ∷ rest) found
+  took Is first rest step found went is_it =
+      let (next, taken, more) = bind_found step _ went in
+      record { first = first; rest = rest; is_it = is_it next taken; same = refl; next = next; goes_on = more }
+
+  abbrev IsNarrow : Value → Type 0
+  IsNarrow value = (n : ℕ) × (value ≡ int u32 (pos n))
+
+  abbrev IsWide : Value → Type 0
+  IsWide value = (n : ℕ) × (value ≡ int u64 (pos n))
+
+  abbrev IsPointer : Value → Type 0
+  IsPointer value = (start : Pointer) × (value ≡ ptr start)
+
+  takes_narrow : (values : List Value) (it found : Footprint)
+      → add_operands operands size_index (narrow ∷ kinds) values it ≡ some found
+      → Took IsNarrow values found
+  takes_narrow [] _ _ never = absurd (cc only never)
+  takes_narrow (first ∷ rest) it found went =
+      took IsNarrow first rest (add_or_skip operands narrow first it) found went (is_narrow first)
+    where
+      is_narrow : (value : Value) (next : Footprint)
+          → add_or_skip operands narrow value it ≡ some next
+          → IsNarrow value
+      is_narrow (int u32 (pos n)) _ _ = (n, refl)
+      is_narrow _ _ never = absurd (cc only never)
+
+  takes_wide : (values : List Value) (it found : Footprint)
+      → add_operands operands size_index (wide ∷ kinds) values it ≡ some found
+      → Took IsWide values found
+  takes_wide [] _ _ never = absurd (cc only never)
+  takes_wide (first ∷ rest) it found went =
+      took IsWide first rest (add_or_skip operands wide first it) found went (is_wide first)
+    where
+      is_wide : (value : Value) (next : Footprint)
+          → add_or_skip operands wide value it ≡ some next
+          → IsWide value
+      is_wide (int u64 (pos n)) _ _ = (n, refl)
+      is_wide _ _ never = absurd (cc only never)
+
+  takes_input : (values : List Value) (it found : Footprint)
+      → add_operands operands size_index (input items true ∷ kinds) values it ≡ some found
+      → Took IsPointer values found
+  takes_input [] _ _ never = absurd (cc only never)
+  takes_input (first ∷ rest) it found went =
+      took IsPointer first rest (add_or_skip operands (input items true) first it) found went (is_input first)
+    where
+      is_input : (value : Value) (next : Footprint)
+          → add_or_skip operands (input items true) value it ≡ some next
+          → IsPointer value
+      is_input (ptr start) _ _ = (start, refl)
+      is_input _ _ never = absurd (cc only never)
+
+  takes_output : (values : List Value) (it found : Footprint)
+      → add_operands operands size_index (output items true ∷ kinds) values it ≡ some found
+      → Took IsPointer values found
+  takes_output [] _ _ never = absurd (cc only never)
+  takes_output (first ∷ rest) it found went =
+      took IsPointer first rest (add_or_skip operands (output items true) first it) found went (is_output first)
+    where
+      is_output : (value : Value) (next : Footprint)
+          → add_or_skip operands (output items true) value it ≡ some next
+          → IsPointer value
+      is_output (ptr start) _ _ = (start, refl)
+      is_output _ _ never = absurd (cc only never)
+
+no_more : (operands rest : List Value) (it found : Footprint) (count : ℕ)
+    → add_operands operands count [] rest it ≡ some found
+    → length operands ≡ count
+no_more _ _ _ _ _ went = grind_qf only (only_if_found _ _ went).0
+
+is_empty : (list : List Value) → length list ≡ 0 → list ≡ []
+is_empty [] _ = refl
+is_empty (_ ∷ _) never = absurd (omega only never)
+
+abbrev nothing_yet : Footprint
+nothing_yet = record { arguments = []; sent = []; filled = [] }
+
+-- The two calls with four operands differ only in the buffer's kind.
+abbrev kinds_after : List Kind
+kinds_after = [ wide, wide ]
+
+after_buffer : (operands values : List Value) (it found : Footprint)
+    → add_operands operands 4 kinds_after values it ≡ some found
+    → (size address : ℕ) × (rest : List Value)
+      × (values ≡ int u64 (pos size) ∷ int u64 (pos address) ∷ rest) × (length operands ≡ 4)
+after_buffer operands values it found went =
+    let third = takes_wide operands 4 [ wide ] values it found went in
+    let fourth = takes_wide operands 4 [] third.rest third.next found third.goes_on in
+    let (size, is_size) = third.is_it in
+    let (address, is_address) = fourth.is_it in
+    (size, address, fourth.rest,
+      third.same ∙ ap₂ ◌∷◌ is_size (fourth.same ∙ ap (λ it. it ∷ fourth.rest) is_address),
+      no_more operands fourth.rest fourth.next found 4 fourth.goes_on)
+
+four_are : (operands : List Value) (kind : Kind) (made : Footprint)
+    → Took operands 4 (kind ∷ kinds_after) (IsNarrow operands 4 kinds_after) operands made
+    → ((values : List Value) (it : Footprint)
+        → add_operands operands 4 (kind ∷ kinds_after) values it ≡ some made
+        → Took operands 4 kinds_after (IsPointer operands 4 kinds_after) values made)
+    → IsFour operands
+four_are operands kind made first takes =
+    let second = takes first.rest first.next first.goes_on in
+    let (size, address, rest, same, long) = after_buffer operands second.rest second.next made second.goes_on in
+    let (file, is_file) = first.is_it in
+    let (start, is_start) = second.is_it in
+    let whole : operands ≡ int u32 (pos file) ∷ ptr start ∷ int u64 (pos size) ∷ int u64 (pos address) ∷ rest =
+      first.same ∙ ap₂ ◌∷◌ is_file (second.same ∙ ap₂ ◌∷◌ is_start same) in
+    let ends : rest ≡ [] = is_empty rest (omega only (ap length whole, long)) in
+    record {
+      file = file;
+      start = start;
+      size = size;
+      address = address;
+      same = whole ∙ ap (λ rest. int u32 (pos file) ∷ ptr start ∷ int u64 (pos size) ∷ int u64 (pos address) ∷ rest) ends;
+    }
+
+pub reads_four : (operands : List Value) (found : Footprint) (header list : Bytes)
+    → (call_of reads_row).footprint header list operands ≡ some found
+    → IsFour operands
+reads_four operands found _ _ went =
+    let (made, is_made, _) = bind_found (add_operands operands 4 (kinds_of reads_row) operands nothing_yet) _ went in
+    four_are operands (output items true) made
+      (takes_narrow operands 4 (output items true ∷ kinds_after) operands nothing_yet made is_made)
+      λ values it. takes_output operands 4 kinds_after values it made
+
+pub writes_four : (operands : List Value) (found : Footprint) (header list : Bytes)
+    → (call_of writes_row).footprint header list operands ≡ some found
+    → IsFour operands
+writes_four operands found _ _ went =
+    let (made, is_made, _) = bind_found (add_operands operands 4 (kinds_of writes_row) operands nothing_yet) _ went in
+    four_are operands (input items true) made
+      (takes_narrow operands 4 (input items true ∷ kinds_after) operands nothing_yet made is_made)
+      λ values it. takes_input operands 4 kinds_after values it made
+
+pub asks_three : (operands : List Value) (found : Footprint) (header list : Bytes)
+    → (call_of asks_row).footprint header list operands ≡ some found
+    → IsThree operands
+asks_three operands found _ _ went =
+    let (made, is_made, _) = bind_found (add_operands operands 3 (kinds_of asks_row) operands nothing_yet) _ went in
+    let first = takes_narrow operands 3 [ input items true, wide ] operands nothing_yet made is_made in
+    let second = takes_input operands 3 [ wide ] first.rest first.next made first.goes_on in
+    let third = takes_wide operands 3 [] second.rest second.next made second.goes_on in
+    let (hash, is_hash) = first.is_it in
+    let (start, is_start) = second.is_it in
+    let (size, is_size) = third.is_it in
+    let whole : operands ≡ int u32 (pos hash) ∷ ptr start ∷ int u64 (pos size) ∷ third.rest =
+      first.same ∙ ap₂ ◌∷◌ is_hash
+        (second.same ∙ ap₂ ◌∷◌ is_start (third.same ∙ ap (λ it. it ∷ third.rest) is_size)) in
+    let long = no_more operands third.rest third.next made 3 third.goes_on in
+    let ends : third.rest ≡ [] = is_empty third.rest (omega only (ap length whole, long)) in
+    record {
+      hash = hash;
+      start = start;
+      size = size;
+      same = whole ∙ ap (λ rest. int u32 (pos hash) ∷ ptr start ∷ int u64 (pos size) ∷ rest) ends;
+    }
+
+-- ---- The words that they come in
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64)
+    (Describes : Provenance → Type 0) (memory : Memory) (word : ℕ) where
+  pub narrow_word : (n : ℕ)
+      → Holds declarations (Encodes Describes memory) (int u32 (pos n)) (word_bytes word)
+      → (n < 2 ^ 32) × (word % 2 ^ 32 ≡ n)
+  narrow_word n holds =
+      let (fits, same) = (holds_int declarations is_for_x86 Describes memory u32 (pos n) word).0 holds in
+      let small : n < 2 ^ 32 = grind_qf only fits in
+      (small, omega only (same, small))
+
+  pub wide_word : (n : ℕ)
+      → word < 2 ^ 64
+      → Holds declarations (Encodes Describes memory) (int u64 (pos n)) (word_bytes word)
+      → word ≡ n
+  wide_word n is_word holds =
+      let (fits, same) = (holds_int declarations is_for_x86 Describes memory u64 (pos n) word).0 holds in
+      let small : n < 2 ^ 64 = grind_qf only fits in
+      omega only (same, small, is_word)
+
+  pub pointer_word : (pointer : Pointer)
+      → word < 2 ^ 64
+      → Holds declarations (Encodes Describes memory) (ptr pointer) (word_bytes word)
+      → (word ≡ pointer.address) × IsPublic Describes memory pointer.provenance
+  pointer_word pointer is_word holds =
+      let it =
+        represents_of_holds declarations is_for_x86 Describes memory word (ptr pointer) _ refl is_word holds in
+      (it.1, it.2)

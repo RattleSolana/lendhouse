@@ -1,0 +1,23 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== What runs after a return starts with moving the frame's pointer back.
+from RattleMini.Code use Code, nothing
+---- becomes
+from Solana.Calls use after_return
+==== 
+from RattleMini.Statements.Calls use is_word
+from Solana.Calls use keep_result
+---- becomes
+==== 
+abbrev pub after_return : Home → Code
+after_return home = elim (is_word home.type) [ true ↦ keep_result home | false ↦ nothing ]
+---- becomes
+==== 
+        HasCalled this scope locals entry.memory values home back (core_of this.host.chip entry.cpu)
+    pub code : IsAt this (after_return home) back
+    pub ends : past (after_return home) back ≡ to
+---- becomes
+        HasCalled this scope locals entry.memory values home back (core_of entry.cpu)
+    pub code : IsAt this (after_return this.plan home) back
+    pub ends : past (after_return this.plan home) back ≡ to

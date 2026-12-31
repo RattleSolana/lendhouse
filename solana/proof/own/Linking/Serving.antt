@@ -1,0 +1,332 @@
+-- The linked program's routines do what MIR says of its system calls, and its aborts never exit.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Prim.Native.String use String
+from Rattle.object.types use symbol-Runtime as Runtime
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, system_call
+from RattleDenotation.Platform use SystemCall
+from RattleFunction.Operations use IsRoutine, at_builtin, calls_system, calls_system_with_six, resumed, routine_result
+from RattleFunction.Processor use Routine
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Value use Pointer, Value, uninit
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinux.Proofs use call_of
+from RattleMachine.Thread use Caller, Computation
+from RattleMachine.World use World, start_call
+from RattleMemory.Result use undefined
+from RattleMini.Code use Code, is_valid
+from RattleMini.Control use routine_named
+from RattleMini.Item use Item, routine_item
+from RattleMini.Source use Source
+from RattleMiniProof.Host use Host, item_for
+from RattleMiniProof.Linking.Beginning use is_low
+from RattleMiniProof.Linking.Hosted use host
+from RattleMiniProof.Linking.Pieces use IsLinked, Pieces
+from RattleMiniProof.Linking.Placed use has_code
+from RattleMiniProof.Linking.Starting use text, the_runner
+from RattleMiniProof.Machine.Placed use At
+from RattleMiniProof.Platform.Asking use serves_asks
+from RattleMiniProof.Platform.Finishing use the_outside
+from RattleMiniProof.Platform.Following use Ends, never_aborts
+from RattleMiniProof.Platform.Names use IsServed, asks_row, is_served, reads_row, writes_row
+use RattleMiniProof.Platform.Names as Names
+from RattleMiniProof.Platform.Operands use asks_three, four, reads_four, three, writes_four
+from RattleMiniProof.Platform.Reading use serves_reads
+from RattleMiniProof.Platform.Requests use never_starts
+from RattleMiniProof.Platform.Writing use serves_writes
+from RattleMiniProof.Sequential.Simulation use IsCall, IsReturn, State, after_step
+from RattleMiniProof.Solana.Running use Linked, Runner, the_processor
+from RattleMiniProof.Whole.Following use Arrived, ExitsFrom, Holds, IsClosed
+from RattleMiniProof.Whole.Worlds use Faults, alone
+from Solana.Calls use abort_routine
+from Solana.Linker use Layout, code_of, image_start, places
+from Solana.Platform use asks, reads, routine_code, writes
+from SolanaMachine.Machine use Core, outside
+from SolanaMachine.Runs use Asked, Exits
+from std.List use List, [], ◌++◌, take
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ---- What code each routine has
+
+has_abort : (routine_code Runtime.Overflow ≡ some abort_routine) × (routine_code Runtime.Panic ≡ some abort_routine)
+unfolding routine_code RattleMini.Linker.Directory.same_item RattleMini.Linker.Directory.compare_items Rattle.base.specs.Item.child_id
+has_abort = (refl, refl)
+
+has_calls :
+    (routine_code (routine_named "pread64") ≡ some reads)
+      × (routine_code (routine_named "pwrite64") ≡ some writes)
+      × (routine_code (routine_named "write") ≡ some asks)
+unfolding routine_code RattleMini.Linker.Directory.same_item RattleMini.Linker.Directory.compare_items Rattle.base.specs.Item.child_id
+has_calls = (refl, refl, refl)
+
+mod _ (source : Source) (ids : List StaticId) (layout : Layout) (pieces : Pieces)
+    (linked : IsLinked source ids layout pieces)
+    (is_for_x86 : source.declarations.target ≡ x86_64) where
+  abbrev the_text : Linked
+  the_text = text source ids layout pieces linked is_for_x86
+
+  abbrev pub the_host : Host the_text
+  the_host = host source ids layout pieces linked is_for_x86
+
+  abbrev runner : Runner the_text
+  runner = the_runner source ids layout pieces linked is_for_x86
+
+  record HasRoutine (wanted : Runtime) (address : ℕ) : Type 0 where
+    code : Code
+    is_code : routine_code wanted ≡ some code
+    is_there : At the_text.text code address
+
+  abbrev place_for : Option Item → Option ℕ
+  place_for item = bind item λ item. bind (places layout item) λ offset. some (image_start + offset)
+
+  is_entry : (routine : Routine) → the_host.setting.image.entry routine ≡ place_for (item_for routine)
+  unfolding host
+  is_entry _ = refl
+
+  routine_there : (wanted : Runtime) (address : ℕ)
+      → place_for (some (routine_item wanted)) ≡ some address
+      → HasRoutine wanted address
+  unfolding code_of
+  routine_there wanted address found =
+      let (offset, placed, same) = bind_found (places layout (routine_item wanted)) _ found in
+      let it = has_code source ids layout pieces linked (routine_item wanted) offset refl placed in
+      let (own, is_own, more) = bind_found (routine_code wanted) _ it.is_code in
+      let is_same = (only_if_found (is_valid own) own more).1 in
+      record {
+        code = it.code;
+        is_code = is_own ∙ ap some is_same;
+        is_there = subst (At the_text.text it.code) (some-injective _ _ same) it.is_there;
+      }
+
+  has_its_code : (wanted : Runtime) (code : Code) (address : ℕ)
+      → routine_code wanted ≡ some code
+      → HasRoutine wanted address
+      → At the_text.text code address
+  has_its_code wanted code address known it =
+      subst (λ code. At the_text.text code address) (some-injective _ _ (sym it.is_code ∙ known)) it.is_there
+
+  image_is_low : (address n : ℕ) → the_host.setting.image.bytes address ≡ some n → address < outside
+  unfolding host
+  image_is_low address n found =
+      omega only (is_low source ids layout pieces linked is_for_x86 address n found).1
+
+  has_calls_of_linux : (name : String) → the_host.setting.program.system_calls name ≡ linux_calls name
+  unfolding host
+  has_calls_of_linux _ = refl
+
+  mod _ (first : ℕ → ℕ) where
+    abbrev Now : Type 0
+    Now = State (the_processor runner)
+
+    abbrev Serves : (name : String) (operands arguments : List Value) → Type 0
+    Serves name operands arguments =
+        (next : ℤ → Computation) (callers : List Caller) (now : Now) (world : World)
+        (past future : List Asked) (steps result : ℕ) (last : Core)
+        → now.thread ≡ at_builtin (system_call name operands) next callers
+        → IsCall (the_processor runner) the_host.setting (Routine.system_call name) arguments now
+        → Holds the_host (the_outside first) now world past
+        → ExitsFrom the_host (the_outside first) steps now future result last
+        → Faults the_host.setting.program (alone now.thread world)
+          ⊎ Arrived the_host (the_outside first) the_host.setting.program
+              (λ after. (answer : ℤ) × (later : Now)
+                × IsReturn (the_processor runner) the_host.setting (Routine.system_call name) arguments now
+                    (routine_result (system_call name operands) answer) later
+                × (after
+                    ≡ record
+                        (after_step (the_processor runner) the_host.setting now (resumed (next answer) callers)
+                          later.memory)
+                        { cpu = later.cpu; tables = later.tables; touched = [] }))
+              now world steps (past ++ future) result last
+
+    code_at : {name : String} {arguments : List Value} {now : Now}
+        → IsCall (the_processor runner) the_host.setting (Routine.system_call name) arguments now
+        → HasRoutine (routine_named name) now.cpu.registers.counter
+    code_at {name = name} {now = now} is_call =
+        routine_there (routine_named name) now.cpu.registers.counter
+          (sym (is_entry (Routine.system_call name)) ∙ is_call.is_at)
+
+    reads_served : (file : ℕ) (start : Pointer) (size address : ℕ)
+        → the_host.setting.program.system_calls "pread64" ≡ some (call_of reads_row)
+        → Serves "pread64" (four file start size address) (four file start size address)
+    reads_served file start size address known next callers now world past future steps result last is_there is_call
+          holds exits =
+        serves_reads the_host first file start size address now is_call next callers world past future steps result
+          last is_there known holds
+          (has_its_code (routine_named "pread64") reads now.cpu.registers.counter has_calls.0 (code_at is_call))
+          exits
+
+    writes_served : (file : ℕ) (start : Pointer) (size address : ℕ)
+        → the_host.setting.program.system_calls "pwrite64" ≡ some (call_of writes_row)
+        → Serves "pwrite64" (four file start size address) (four file start size address)
+    writes_served file start size address known next callers now world past future steps result last is_there is_call
+          holds exits =
+        serves_writes the_host first file start size address now is_call next callers world past future steps result
+          last is_there known image_is_low holds
+          (has_its_code (routine_named "pwrite64") writes now.cpu.registers.counter has_calls.1 (code_at is_call))
+          exits
+
+    asks_served : (hash : ℕ) (start : Pointer) (size : ℕ)
+        → the_host.setting.program.system_calls "write" ≡ some (call_of asks_row)
+        → Serves "write" (three hash start size) (three hash start size)
+    asks_served hash start size known next callers now world past future steps result last is_there is_call holds
+          exits =
+        serves_asks the_host first hash start size now is_call next callers world past future steps result
+          last is_there known image_is_low holds
+          (has_its_code (routine_named "write") asks now.cpu.registers.counter has_calls.2 (code_at is_call))
+          exits
+
+    -- A call that MIR can't start
+    no_start : {name : String} {operands arguments : List Value} (found : Option SystemCall)
+        → the_host.setting.program.system_calls name ≡ found
+        → ((world : World) → start_call x86_64 0 found name operands (λ _. 0) world ≡ undefined)
+        → Serves name operands arguments
+    no_start {name = name} {operands = operands} found known never next callers now world _ _ _ _ _ is_there _ holds _ =
+        inl (
+          subst⁻¹ (λ thread. Faults the_host.setting.program (alone thread world)) is_there
+            (never_starts {program = the_host.setting.program} the_host.is_for_x86 world holds.is_awake next callers
+              name operands found known (never world)))
+
+    -- Linux takes six operands, and these calls have fewer.
+    abbrev AreOperands : (operands arguments : List Value) → Type 0
+    AreOperands operands arguments = (arguments ≡ operands) ⊎ (arguments ≡ take 6 operands)
+
+    with_operands : {name : String} {operands arguments own : List Value}
+        → operands ≡ own
+        → take 6 own ≡ own
+        → AreOperands operands arguments
+        → Serves name own own
+        → Serves name operands arguments
+    with_operands {name = name} {operands = operands} {arguments = arguments} {own = own} same few given it =
+        subst (λ operands. Serves name operands arguments) (sym same)
+          (subst (λ arguments. Serves name own arguments) (sym is_own) it)
+      where
+        is_own : arguments ≡ own
+        is_own = elim given [
+          | inl all ↦ all ∙ same
+          | inr six ↦ six ∙ ap (take 6) same ∙ few
+        ]
+
+    -- What a load of nothing gives
+    abbrev no_bytes : Bytes
+    no_bytes = λ _. uninit
+
+    call_served : (name : String) (call : SystemCall) (operands arguments : List Value)
+        → IsServed name call
+        → the_host.setting.program.system_calls name ≡ some call
+        → AreOperands operands arguments
+        → Serves name operands arguments
+    call_served _ _ operands arguments Names.reads known given =
+        elim ((call_of reads_row).footprint no_bytes no_bytes operands)
+            as (λ found. (call_of reads_row).footprint no_bytes no_bytes operands ≡ found → Serves "pread64" operands arguments) [
+          | none ↦ λ is_none. no_start (some (call_of reads_row)) known λ _. rw is_none refl
+          | some found ↦ λ is_some.
+              let it = reads_four operands found no_bytes no_bytes is_some in
+              with_operands it.same refl given (reads_served it.file it.start it.size it.address known)
+        ]
+          refl
+    call_served _ _ operands arguments Names.writes known given =
+        elim ((call_of writes_row).footprint no_bytes no_bytes operands)
+            as (λ found. (call_of writes_row).footprint no_bytes no_bytes operands ≡ found → Serves "pwrite64" operands arguments) [
+          | none ↦ λ is_none. no_start (some (call_of writes_row)) known λ _. rw is_none refl
+          | some found ↦ λ is_some.
+              let it = writes_four operands found no_bytes no_bytes is_some in
+              with_operands it.same refl given (writes_served it.file it.start it.size it.address known)
+        ]
+          refl
+    call_served _ _ operands arguments Names.asks known given =
+        elim ((call_of asks_row).footprint no_bytes no_bytes operands)
+            as (λ found. (call_of asks_row).footprint no_bytes no_bytes operands ≡ found → Serves "write" operands arguments) [
+          | none ↦ λ is_none. no_start (some (call_of asks_row)) known λ _. rw is_none refl
+          | some found ↦ λ is_some.
+              let it = asks_three operands found no_bytes no_bytes is_some in
+              with_operands it.same refl given (asks_served it.hash it.start it.size known)
+        ]
+          refl
+
+    any_served : (name : String) (operands arguments : List Value)
+        → AreOperands operands arguments
+        → Serves name operands arguments
+    any_served name operands arguments given next callers now world past future steps result last is_there is_call =
+        elim (the_host.setting.program.system_calls name)
+            as (λ found.
+              the_host.setting.program.system_calls name ≡ found
+                → Serves name operands arguments) [
+          | none ↦ λ is_none. no_start none is_none λ _. refl
+          | some call ↦ λ is_some.
+              let it = code_at is_call in
+              call_served name call operands arguments
+                (is_served name call it.code (sym (has_calls_of_linux name) ∙ is_some) it.is_code) is_some given
+        ]
+          refl next callers now world past future steps result last is_there is_call
+
+    -- ---- What `Whole.Following` asks of the linker
+
+    not_there : {arguments : List Value} (routine : Routine) (now : Now)
+        → place_for (item_for routine) ≡ none
+        → ¬ IsCall (the_processor runner) the_host.setting routine arguments now
+    not_there routine now is_none is_call = absurd (cc only (is_entry routine ∙ is_none, is_call.is_at))
+
+    never_exits : (wanted : Runtime) (routine : Routine)
+        → routine_code wanted ≡ some abort_routine
+        → item_for routine ≡ some (routine_item wanted)
+        → (pc steps : ℕ) (s : Core) (calls : List Asked) (result : ℕ) (last : Core)
+        → the_host.setting.image.entry routine ≡ some pc
+        → ¬ Exits the_text.text steps pc s calls result last
+    never_exits wanted routine is_abort is_item pc steps s calls result last found exits =
+        let there = routine_there wanted pc (sym (ap place_for is_item) ∙ sym (is_entry routine) ∙ found) in
+        let run : Ends {text = the_text.text} steps result last pc s calls =
+          record { steps = steps; is_bounded = omega; exits = exits } in
+        never_aborts run (has_its_code wanted abort_routine pc is_abort there)
+
+    serves : {o : Builtin} (next : BuiltinAnswer o → Computation) (callers : List Caller)
+        (routine : Routine) (arguments : List Value) (now : Now) (world : World)
+        (past future : List Asked) (steps result : ℕ) (last : Core)
+        → now.thread ≡ at_builtin o next callers
+        → IsRoutine o routine arguments
+        → IsCall (the_processor runner) the_host.setting routine arguments now
+        → Holds the_host (the_outside first) now world past
+        → ExitsFrom the_host (the_outside first) steps now future result last
+        → Faults the_host.setting.program (alone now.thread world)
+          ⊎ Arrived the_host (the_outside first) the_host.setting.program
+              (λ after. (answer : BuiltinAnswer o) × (later : Now)
+                × IsReturn (the_processor runner) the_host.setting routine arguments now
+                    (routine_result o answer) later
+                × (after
+                    ≡ record
+                        (after_step (the_processor runner) the_host.setting now (resumed (next answer) callers)
+                          later.memory)
+                        { cpu = later.cpu; tables = later.tables; touched = [] }))
+              now world steps (past ++ future) result last
+    serves next callers _ _ now world past future steps result last is_there (calls_system {name = name} {operands = operands}) is_call =
+        any_served name operands operands (inl refl) next callers now world past future steps result last is_there is_call
+    serves next callers _ _ now world past future steps result last is_there (calls_system_with_six {name = name} {operands = operands}) is_call =
+        any_served name operands (take 6 operands) (inr refl) next callers now world past future steps result last is_there
+          is_call
+    serves _ _ routine _ now _ _ _ _ _ _ _ IsRoutine.maps is_call = absurd (not_there routine now refl is_call)
+    serves _ _ routine _ now _ _ _ _ _ _ _ IsRoutine.unmaps is_call = absurd (not_there routine now refl is_call)
+    serves _ _ routine _ now _ _ _ _ _ _ _ IsRoutine.remaps is_call = absurd (not_there routine now refl is_call)
+    serves _ _ routine _ now _ _ _ _ _ _ _ IsRoutine.spawns is_call = absurd (not_there routine now refl is_call)
+    serves _ _ routine _ now _ _ _ _ _ _ _ IsRoutine.waits is_call = absurd (not_there routine now refl is_call)
+    serves _ _ routine _ now _ _ _ _ _ _ _ IsRoutine.wakes is_call = absurd (not_there routine now refl is_call)
+
+    pub is_closed : IsClosed the_host (the_outside first)
+    unfolding host
+    is_closed = record {
+      has_no_locals = λ _ _ _. refl;
+      has_no_cache = λ address. grind_qf only;
+      ends_in_failure = λ routine pc steps s calls result last which found.
+          elim which [
+            | inl is_overflow ↦
+                never_exits Runtime.Overflow routine has_abort.0 (ap item_for is_overflow) pc steps s calls result last found
+            | inr is_panic ↦
+                never_exits Runtime.Panic routine has_abort.1 (ap item_for is_panic) pc steps s calls result last found
+          ];
+      serves = serves;
+    }

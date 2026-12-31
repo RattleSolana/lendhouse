@@ -1,0 +1,186 @@
+-- What the program's writes leave in each account of the input
+
+from Keeps.Memory use
+    AllStand, Apart, Stands, Unmoved, apart, compare, put_else, put_there, read_is, there_is
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.onchain.specs.Paying use writes
+from Rattle.onchain.specs.Input use Head, accounts, there
+from Rattle.onchain.specs.World use World, number, put, read
+from lendhouse.Lists use some_injective
+from native.List use get_elem?, get_or, length
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The address `a` is among those that the place `i` is written at.
+abbrev Hit : List Head → (ℕ → Option (List ℕ)) → (i a : ℕ) → List ℕ → Type 0
+Hit hs f i a xs =
+    (f i ≡ some xs) × ((there hs i).place.start + 88 ≤ a) × (a < (there hs i).place.start + 88 + length xs)
+
+unhit : (hs : List Head) (f : ℕ → Option (List ℕ)) (n : ℕ) (w : World) (a : ℕ)
+    → ((i : ℕ) (xs : List ℕ) → i < n → Hit hs f i a xs → ⊥)
+    → writes hs f n w a ≡ w a
+unhit hs f zero w a never = refl
+unhit hs f (suc n) w a never =
+    go (unhit hs f n w a (λ i xs low. never i xs (omega low))) (f n) refl
+  where
+    s : ℕ
+    s = (there hs n).place.start + 88
+
+    go : writes hs f n w a ≡ w a
+        → (o : Option (List ℕ))
+        → f n ≡ o
+        → elim o as (λ _. World) [ none ↦ writes hs f n w | some xs ↦ put s xs (writes hs f n w) ] a ≡ w a
+    go before none _ = before
+    go before (some xs) is = elim (compare a s) [
+      | inl same ↦ elim (compare (length xs) 0) [
+        | inl empty ↦ put_else s xs (writes hs f n w) a (inr (omega only (same, empty))) ∙ before
+        | inr (inl less) ↦ absurd (omega less)
+        | inr (inr more) ↦ absurd (never n xs omega (is, omega only same, omega only (same, more)))
+      ]
+      | inr (inl less) ↦ put_else s xs (writes hs f n w) a (inl less) ∙ before
+      | inr (inr more) ↦ elim (compare a (s + length xs)) [
+        | inr (inl inside) ↦ absurd (never n xs omega (is, omega only more, inside))
+        | inl same ↦ put_else s xs (writes hs f n w) a (inr (omega only same)) ∙ before
+        | inr (inr past) ↦ put_else s xs (writes hs f n w) a (inr (omega only past)) ∙ before
+      ]
+    ]
+
+-- The place `i` is written at `a`, and whatever else is written there says the same.
+hit : (hs : List Head) (f : ℕ → Option (List ℕ)) (n i : ℕ) (w : World) (a : ℕ) (xs : List ℕ)
+    → i < n
+    → Hit hs f i a xs
+    → ((j : ℕ) (ys : List ℕ) → j < n → Hit hs f j a ys → ((there hs j).place.start ≡ (there hs i).place.start) × (ys ≡ xs))
+    → writes hs f n w a ≡ get_or xs (a - ((there hs i).place.start + 88)) 0
+hit hs f zero i w a xs low it agree = absurd (omega low)
+hit hs f (suc n) i w a xs low it agree =
+    go (λ low. hit hs f n i w a xs low it (λ j ys low. agree j ys (omega low))) (f n) refl
+  where
+    s : ℕ
+    s = (there hs n).place.start + 88
+
+    at : ℕ
+    at = (there hs i).place.start + 88
+
+    earlier : (f n ≡ none) ⊎ (a < s) ⊎ ((ys : List ℕ) → f n ≡ some ys → s + length ys ≤ a) → i < n
+    earlier out = elim (compare i n) [
+      | inr (inl less) ↦ less
+      | inr (inr more) ↦ absurd (omega only (low, more))
+      | inl same ↦
+        let (is, above, below) = subst (λ i. Hit hs f i a xs) same it in
+        absurd (elim out [
+          | inl nothing ↦ absurd (grind_qf (sym nothing ∙ is))
+          | inr (inl less) ↦ omega only (less, above)
+          | inr (inr past) ↦ omega only (past xs is, below)
+        ])
+    ]
+
+    go : (i < n → writes hs f n w a ≡ get_or xs (a - at) 0)
+        → (o : Option (List ℕ))
+        → f n ≡ o
+        → elim o as (λ _. World) [ none ↦ writes hs f n w | some ys ↦ put s ys (writes hs f n w) ] a
+          ≡ get_or xs (a - at) 0
+    go before none is = before (earlier (inl is))
+    go before (some ys) is = elim (compare a s) [
+      | inr (inl less) ↦ put_else s ys (writes hs f n w) a (inl less) ∙ before (earlier (inr (inl less)))
+      | inr (inr more) ↦ inside (omega only more)
+      | inl same ↦ inside (omega only same)
+    ]
+      where
+        past : s + length ys ≤ a → (zs : List ℕ) → f n ≡ some zs → s + length zs ≤ a
+        past over zs is' = subst (λ zs. s + length zs ≤ a) (some_injective (sym is ∙ is')) over
+
+        out : s + length ys ≤ a → put s ys (writes hs f n w) a ≡ get_or xs (a - at) 0
+        out over = put_else s ys (writes hs f n w) a (inr over) ∙ before (earlier (inr (inr (past over))))
+
+        inside : s ≤ a → put s ys (writes hs f n w) a ≡ get_or xs (a - at) 0
+        inside above = elim (compare a (s + length ys)) [
+          | inl same ↦ out (omega only same)
+          | inr (inr more) ↦ out (omega only more)
+          | inr (inl below) ↦
+            let (start, bytes) = agree n ys omega (is, above, below) in
+            put_there s ys (writes hs f n w) a above below
+              ∙ ap (λ zs. get_or zs (a - s) 0) bytes
+              ∙ ap (λ s. get_or xs (a - (s + 88)) 0) start
+        ]
+
+-- ---- For the accounts of an instruction
+
+mod _ {w : World} (all : AllStand w) (f : ℕ → Option (List ℕ)) (n : ℕ)
+    -- Each write is at an account, and not longer than that, and one account isn't written differently at two places.
+    (fits : (i : ℕ) (xs : List ℕ)
+      → i < n
+      → f i ≡ some xs
+      → (h : Head) × (get_elem? (accounts w) i ≡ some h) × (length xs ≤ number w (h.place.start + 80)))
+    (once : (i j : ℕ) (h h' : Head) (xs ys : List ℕ)
+      → get_elem? (accounts w) i ≡ some h
+      → get_elem? (accounts w) j ≡ some h'
+      → h.place.start ≡ h'.place.start
+      → i < n
+      → j < n
+      → f i ≡ some xs
+      → f j ≡ some ys
+      → xs ≡ ys) where
+  -- A write at an address of the account `h` is of a place with the same account.
+  its_place : (i j a : ℕ) (h : Head) (ys : List ℕ)
+      → get_elem? (accounts w) i ≡ some h
+      → h.place.start ≤ a
+      → a < h.place.start + 88 + number w (h.place.start + 80)
+      → j < n
+      → Hit (accounts w) f j a ys
+      → (h' : Head) × (get_elem? (accounts w) j ≡ some h') × (h'.place.start ≡ h.place.start) × (h.place.start + 88 ≤ a)
+  its_place i j a h ys at low high few (is, above, below) =
+      let (h', at', long) = fits j ys few is in
+      let start : (there (accounts w) j).place.start ≡ h'.place.start =
+        ap (λ (h : Head). h.place.start) (there_is (accounts w) j h' at') in
+      elim (apart (all i h at) (all j h' at')) [
+        | inl same ↦ (h', at', sym same, omega only (above, start, same))
+        | inr (inl left) ↦ absurd (omega only (left, high, above, start))
+        | inr (inr right) ↦ absurd (omega only (right, low, below, start, long))
+      ]
+
+  -- The account `h`, if none of its places is written
+  pub unwritten : (i : ℕ) (h : Head) (last : World)
+      → get_elem? (accounts w) i ≡ some h
+      → ((j : ℕ) (h' : Head) (ys : List ℕ)
+        → get_elem? (accounts w) j ≡ some h'
+        → f j ≡ some ys
+        → h'.place.start ≡ h.place.start
+        → ⊥)
+      → Unmoved last (writes (accounts w) f n last) h.place.start (number w (h.place.start + 80))
+  unwritten i h last at never a low high =
+      unhit (accounts w) f n last a (λ j ys few it.
+        let (h', at', same, _) = its_place i j a h ys at low high few it in never j h' ys at' it.0 same)
+
+  -- Nothing before the data is written.
+  pub head_unwritten : (i : ℕ) (h : Head) (last : World)
+      → get_elem? (accounts w) i ≡ some h
+      → (a : ℕ)
+      → h.place.start ≤ a
+      → a < h.place.start + 88
+      → writes (accounts w) f n last a ≡ last a
+  head_unwritten i h last at a low high =
+      unhit (accounts w) f n last a (λ j ys few it.
+        let (_, _, _, above) = its_place i j a h ys at low (omega only high) few it in omega only (above, high))
+
+  pub wrote : (i : ℕ) (h : Head) (last : World) (xs : List ℕ)
+      → get_elem? (accounts w) i ≡ some h
+      → i < n
+      → f i ≡ some xs
+      → read (writes (accounts w) f n last) (length xs) (h.place.start + 88) ≡ xs
+  wrote i h last xs at low is =
+      let (h', at', long) = fits i xs low is in
+      let same_head : h' ≡ h = some_injective (sym at' ∙ at) in
+      let long : length xs ≤ number w (h.place.start + 80) =
+        subst (λ (h : Head). length xs ≤ number w (h.place.start + 80)) same_head long in
+      let start : (there (accounts w) i).place.start ≡ h.place.start =
+        ap (λ (h : Head). h.place.start) (there_is (accounts w) i h at) in
+      read_is (writes (accounts w) f n last) xs (h.place.start + 88) λ k inside.
+        let a : ℕ = h.place.start + 88 + k in
+        hit (accounts w) f n i last a xs low (is, omega only start, omega only (start, inside))
+          (λ j ys few it.
+            let (h'', at'', same, _) = its_place i j a h ys at omega (omega only (inside, long)) few it in
+            (ap (λ (h : Head). h.place.start) (there_is (accounts w) j h'' at'') ∙ same ∙ sym start,
+              once j i h'' h ys xs at'' at same few low it.0 is))
+          ∙ ap (λ m. get_or xs m 0) (omega only start)

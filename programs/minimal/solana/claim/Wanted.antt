@@ -1,0 +1,25 @@
+-- What the lending circle for Solana claims: each call that it makes is one of the kinds in `Fine`, and if it exits
+-- with 0, then the circle's model accepts what it did. ../../prove.sh shows that the program on Solana meets
+-- this, whenever it exits.
+--
+-- A run that Solana stops, for a wrong address or for its cost, isn't covered, and is undone. So `may_panic = false` says
+-- nothing about Solana: the backend needs it, as a panic would make calls that aren't in the claim.
+
+from Rattle.minimal_solana.specs use Exits
+from Rattle.onchain.specs.Calls use AllFine
+from Rattle.std.specs.Lemmas.Claims use AlwaysOfCalls, EndsOfCalls
+from RattleGenerated.Logic.Special use Both
+from RattleGuarantees.Guarantee use Claim
+from RattleLinuxInputs.Inputs use Inputs
+from std.Bool use false, true
+from std.Option use none
+
+abbrev pub claim : Inputs → Claim {0, 0}
+claim _ = record {
+  always = AlwaysOfCalls AllFine;
+  ensures = EndsOfCalls AllFine λ status calls. Both {0, _, _} (Unit {0}) (Exits status calls);
+  may_panic = false;
+  total = none;
+  detaches = true;
+  limit = none;
+}

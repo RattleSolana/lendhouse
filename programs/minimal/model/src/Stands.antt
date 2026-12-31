@@ -1,0 +1,247 @@
+-- What holds of a circle at all times: its two vaults are its own, and hold what it counts.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from solana.Chain use
+    Chain, Derivation, Key, Sealed, Unshared, Unsigned, View, balance, same-view, stored
+from solana.Transfer use Effects, Executed, Move, at_key, brought, charged_all, key-at, key_at, taken
+
+from minimal.Accounts use Circle, Moves, Passes
+from minimal.Book use Head, Own, head-in
+from minimal.Tokens use Counted, Stable
+from minimal.Turns use Money, brings, gives, stays
+
+pub record Stands (program token : Key) (derive : Derivation) (C : Chain) (x : Key) (h : Head) : Type 0 where
+  pub own : Own program (C x)
+  pub funded : (C x).funded ≡ true
+  pub shown : head-in (C x).bytes ≡ h
+  pub few : h.count ≤ 16
+  pub authority : Key
+  pub derives : derive x h.bump ≡ some authority
+  pub collateral-mint : Key
+  pub collateral : Sealed token collateral-mint authority (C h.collateral-vault)
+  pub cash-mint : Key
+  pub cash : Sealed token cash-mint authority (C h.cash-vault)
+  pub apart : h.collateral-vault ≡ h.cash-vault → ⊥
+  pub collateral-there : h.listing.total ≤ balance (C h.collateral-vault)
+  pub cash-there : h.pool.cash ≤ balance (C h.cash-vault)
+
+-- What others do
+
+pub passed : {program token : Key} {derive : Derivation} {now now' : ℕ} {C C' : Chain} {x : Key} {h : Head}
+    → Passes program token derive now now' C C'
+    → Stands program token derive C x h
+    → Stands program token derive C' x h
+passed {C = C} {C'} {x} {h} P S =
+    let same = P.ours x S.own.owned S.funded in
+    let one = P.sealed h.collateral-vault S.collateral-mint S.authority x h.bump S.own S.derives S.collateral in
+    let two = P.sealed h.cash-vault S.cash-mint S.authority x h.bump S.own S.derives S.cash in
+    record {
+      own = rw same S.own;
+      funded = rw same S.funded;
+      shown = rw same S.shown;
+      few = S.few;
+      authority = S.authority;
+      derives = S.derives;
+      collateral-mint = S.collateral-mint;
+      collateral = one.0;
+      cash-mint = S.cash-mint;
+      cash = two.0;
+      apart = S.apart;
+      collateral-there = omega (S.collateral-there, one.1);
+      cash-there = omega (S.cash-there, two.1);
+    }
+
+-- What one instruction does to the circle that it names, and to any other
+
+abbrev Paid : ℕ → Move
+Paid n = record { from = 2; to = 3; amount = n; authority = 1; asset = none }
+
+abbrev Drawn : (bump n : ℕ) → Move
+Drawn bump n = record { from = 3; to = 2; amount = n; authority = 4; asset = some (0, bump) }
+
+no_key : {vs : List View} {place : ℕ} {v : View} (k : Key) → get_elem? vs place ≡ some v → (v.key ≡ k → ⊥) → key-at vs place k ≡ false
+no_key {vs} {place} {v} k at not = go (key-at vs place k) refl
+  where
+    go : (c : Bool) → key-at vs place k ≡ c → c ≡ false
+    go false e = refl
+    go true e = absurd (not (at_key {vs = vs} {place = place} at e))
+
+mod _ {program token : Key} {derive : Derivation} {C C' : Chain} {vs : List View} {out : Effects}
+    (one : Unshared derive (Circle program C)) (unsigned : Unsigned derive (Circle program C) vs)
+    (E : Executed program token derive (Circle program C) C C' vs out) (second : out.second ≡ none)
+  where
+  -- A vault's balance goes by the first transfer.
+  flow : (k m a : Key) (o : Option Move)
+      → out.first ≡ o
+      → Sealed token m a (C k)
+      → balance (C k) + brought vs o k ≡ balance (C' k) + taken vs o k
+  flow k m a o is S =
+      let all = E.moved k S.owner in
+      let b : brought vs out.second k ≡ 0 = rw second refl in
+      let t : taken vs out.second k ≡ 0 = rw second refl in
+      let b1 : brought vs out.first k ≡ brought vs o k = rw is refl in
+      let t1 : taken vs out.first k ≡ taken vs o k = rw is refl in
+      omega (all, b, t, b1, t1)
+
+  mod _ {x : Key} {h : Head} (S : Stands program token derive C x h) where
+    -- Whoever pays in, it isn't one of the vaults of this circle.
+    paid : (k m : Key) (n : ℕ)
+        → out.first ≡ some (Paid n)
+        → Sealed token m S.authority (C k)
+        → balance (C' k) ≡ balance (C k) + brought vs (some (Paid n)) k
+    paid k m n is V =
+        let none-taken : taken vs (some (Paid n)) k ≤ 0 =
+          charged_all {derive = derive} {token = token} {C = C} {vs = vs} {P = Circle program C} (some (Paid n)) one unsigned
+            (λ t a v is by at. absurd (grind_qf (ap (λ (o : Option Move). elim o as (λ _. Bool) [ none ↦ true | some t ↦ elim t.asset as (λ _. Bool) [ none ↦ true | some _ ↦ false ] ]) is, by)))
+            S.own (subst (λ o. solana.Transfer.Authorised derive token C vs o) is E.first) S.derives V in
+        omega (flow k m S.authority (some (Paid n)) is V, none-taken)
+
+    drawn_other : (book : View) (k m : Key) (bump n : ℕ)
+        → get_elem? vs 0 ≡ some book
+        → Own program (stored book)
+        → (book.key ≡ x → ⊥)
+        → out.first ≡ some (Drawn bump n)
+        → Sealed token m S.authority (C k)
+        → balance (C k) ≤ balance (C' k)
+    drawn_other book k m bump n at own else is V =
+        let away : key-at vs 0 x ≡ false = no_key {vs = vs} {place = 0} x at else in
+        let none-taken : taken vs (some (Drawn bump n)) k ≤ cond (key-at vs 0 x) n 0 =
+          charged_all {derive = derive} {token = token} {C = C} {vs = vs} {P = Circle program C} (some (Drawn bump n)) one unsigned
+            (λ t a v is by at'.
+              let place : a.0 ≡ 0 = grind in
+              let same : book ≡ v = same-view at (subst (λ i. get_elem? vs i ≡ some v) place at') in
+              subst (λ (v : View). Own program (C v.key)) same (subst (Own program) (sym (E.seen 0 book at)) own))
+            S.own (subst (λ o. solana.Transfer.Authorised derive token C vs o) is E.first) S.derives V in
+        omega (flow k m S.authority (some (Drawn bump n)) is V, subst (λ c. taken vs (some (Drawn bump n)) k ≤ cond c n 0) away none-taken)
+
+    drawn : (v : View) (k m : Key) (bump n : ℕ)
+        → get_elem? vs 3 ≡ some v
+        → out.first ≡ some (Drawn bump n)
+        → Sealed token m S.authority (C k)
+        → (balance (C k) - n ≤ balance (C' k)) × ((v.key ≡ k → ⊥) → balance (C k) ≤ balance (C' k))
+    drawn v k m bump n at is V =
+        let all = flow k m S.authority (some (Drawn bump n)) is V in
+        let most : (c : Bool) → cond c n 0 ≤ n = λ c. elim c as (λ c. cond c n 0 ≤ n) [ true ↦ omega | false ↦ omega ] in
+        (omega (all, most (key-at vs 3 k)), λ else. omega (all, subst (λ c. cond c n 0 ≤ 0) (sym (no_key {vs = vs} {place = 3} k at else)) omega))
+
+    -- The circle after an instruction, whichever it was for
+    carry : {h' : Head}
+        → Own program (C' x)
+        → (C' x).funded ≡ true
+        → head-in (C' x).bytes ≡ h'
+        → Stable h h'
+        → h'.listing.total ≤ balance (C' h.collateral-vault)
+        → h'.pool.cash ≤ balance (C' h.cash-vault)
+        → Stands program token derive C' x h'
+    carry {h'} own funded shown st one-there two-there = record {
+      own = own;
+      funded = funded;
+      shown = shown;
+      few = st.few S.few;
+      authority = S.authority;
+      derives = rw st.bump S.derives;
+      collateral-mint = S.collateral-mint;
+      collateral = rw st.collateral-vault (E.vaults h.collateral-vault S.collateral-mint S.authority x h.bump S.own S.derives S.collateral);
+      cash-mint = S.cash-mint;
+      cash = rw st.cash-vault (E.vaults h.cash-vault S.cash-mint S.authority x h.bump S.own S.derives S.cash);
+      apart = rw (st.collateral-vault, st.cash-vault) S.apart;
+      collateral-there = rw st.collateral-vault one-there;
+      cash-there = rw st.cash-vault two-there;
+    }
+
+    -- Another circle keeps all that it has.
+    pub elsewhere : {bump : ℕ} {money : Money} (book : View)
+        → get_elem? vs 0 ≡ some book
+        → (book.key ≡ x → ⊥)
+        → ((place : ℕ) → out.written (suc place) ≡ none)
+        → (out.first ≡ none) ⊎ (Own program (stored book) × Moves vs bump out money)
+        → (C' x ≡ C x) × Stands program token derive C' x h
+    elsewhere {bump} {money} book at else alone how =
+        (same, carry (rw same S.own) (rw same S.funded) (rw same S.shown)
+          (record { owner = refl; collateral-vault = refl; cash-vault = refl; bump = refl; count = omega; few = λ le. le })
+          (omega (S.collateral-there, grows h.collateral-vault S.collateral-mint S.collateral how))
+          (omega (S.cash-there, grows h.cash-vault S.cash-mint S.cash how)))
+      where
+        same : C' x ≡ C x
+        same = E.ours x (inl S.own.owned) λ place v xs there is e. at-place place v xs there is e
+          where
+            at-place : (place : ℕ) (v : View) (xs : List ℕ)
+                → get_elem? vs place ≡ some v
+                → out.written place ≡ some xs
+                → v.key ≡ x
+                → ⊥
+            at-place zero v xs there is e = else (ap (λ (v : View). v.key) (same-view at there) ∙ e)
+            at-place (suc place) v xs there is e = absurd (grind_qf (alone place, is))
+
+        idle : (k m : Key) → out.first ≡ none → Sealed token m S.authority (C k) → balance (C k) ≤ balance (C' k)
+        idle k m is V = omega (flow k m S.authority none is V)
+
+        grows : (k m : Key)
+            → Sealed token m S.authority (C k)
+            → (out.first ≡ none) ⊎ (Own program (stored book) × Moves vs bump out money)
+            → balance (C k) ≤ balance (C' k)
+        grows k m V (inl is) = idle k m is V
+        grows k m V (inr (own, moves)) = by money moves
+          where
+            by : (money : Money) → Moves vs bump out money → balance (C k) ≤ balance (C' k)
+            by stays is = idle k m is V
+            by (brings key n) (_, is) = omega (paid k m n is V)
+            by (gives key n) (_, is) = drawn_other book k m bump n at own else is V
+
+    -- And the one that the instruction is for has the tokens for what it counts then.
+    pub onward : {h' : Head} {money : Money}
+        → Own program (C' x)
+        → (C' x).funded ≡ true
+        → head-in (C' x).bytes ≡ h'
+        → Counted h h' money
+        → Stable h h'
+        → Moves vs h.bump out money
+        → Stands program token derive C' x h'
+    onward {h'} {money} own funded shown counted st moves =
+        let both = by money counted moves in carry own funded shown st both.0 both.1
+      where
+        cv : Key
+        cv = h.collateral-vault
+
+        uv : Key
+        uv = h.cash-vault
+
+        by : (money : Money)
+            → Counted h h' money
+            → Moves vs h.bump out money
+            → (h'.listing.total ≤ balance (C' cv)) × (h'.pool.cash ≤ balance (C' uv))
+        by stays (l, b) is =
+            (omega (l, S.collateral-there, flow cv S.collateral-mint S.authority none is S.collateral),
+              omega (b, S.cash-there, flow uv S.cash-mint S.authority none is S.cash))
+        by (brings key n) counted ((v, at, is-key), is) = elim counted [
+            | inl (k, l, b) ↦
+              let here : key-at vs 3 cv ≡ true = subst (λ k. key-at vs 3 k ≡ true) (is-key ∙ k) (key_at {vs = vs} {place = 3} at) in
+              (omega (l, S.collateral-there, first, subst (λ c. cond c n 0 ≡ n) (sym here) refl), omega (b, S.cash-there, then))
+            | inr (k, l, b) ↦
+              let here : key-at vs 3 uv ≡ true = subst (λ k. key-at vs 3 k ≡ true) (is-key ∙ k) (key_at {vs = vs} {place = 3} at) in
+              (omega (l, S.collateral-there, first), omega (b, S.cash-there, then, subst (λ c. cond c n 0 ≡ n) (sym here) refl))
+          ]
+          where
+            first : balance (C' cv) ≡ balance (C cv) + cond (key-at vs 3 cv) n 0
+            first = paid cv S.collateral-mint n is S.collateral
+
+            then : balance (C' uv) ≡ balance (C uv) + cond (key-at vs 3 uv) n 0
+            then = paid uv S.cash-mint n is S.cash
+        by (gives key n) counted ((v, at, is-key), is) = elim counted [
+            | inl (k, l, b) ↦
+              (omega (l, S.collateral-there, first.0), omega (b, S.cash-there, then.1 λ e. S.apart (sym k ∙ sym is-key ∙ e)))
+            | inr (k, l, b) ↦
+              (omega (l, S.collateral-there, first.1 λ e. S.apart (sym e ∙ is-key ∙ k)), omega (b, S.cash-there, then.0))
+          ]
+          where
+            first : (balance (C cv) - n ≤ balance (C' cv)) × ((v.key ≡ cv → ⊥) → balance (C cv) ≤ balance (C' cv))
+            first = drawn v cv S.collateral-mint h.bump n at is S.collateral
+
+            then : (balance (C uv) - n ≤ balance (C' uv)) × ((v.key ≡ uv → ⊥) → balance (C uv) ≤ balance (C' uv))
+            then = drawn v uv S.cash-mint h.bump n at is S.cash

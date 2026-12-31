@@ -1,0 +1,105 @@
+-- What a program does on Solana whenever it ends with 0, in terms of Solana's machine alone, for any program whose claim
+-- has this form: its calls are all in `Fine`, and if it exits with 0, they are what `finish e` says for some `e`, and
+-- `Did e` holds.
+--
+-- Rattle proves such a claim about the source and its system calls. This goes from that to the memory that the program
+-- shares with Solana, and the calls that it makes. So Rattle's meaning of a program needn't be trusted for the result, nor
+-- `KeepsClaim`.
+
+from Keeps.Allowed use allowed, completed, is_right
+from Keeps.Calls use AreCalls
+from Keeps.Told use same_calls, told
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.onchain.specs.Calls use AllFine
+from Rattle.onchain.specs.Steps use Answers, Leads
+from Rattle.onchain.specs.World use State, begin
+from Rattle.std.specs.Lemmas.Claims use AlwaysOfCalls, EndsOfCalls, always_of_calls, ends_of_calls
+from RattleDenotation.Platform use Event, Exchange, calls_in
+from RattleDenotation.Program use Program as MirProgram
+from RattleGenerated.Logic.Special use Both
+from RattleGuarantees.Calls use calls_of
+from RattleGuarantees.Guarantee use Claim
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use FunctionId
+from RattleMiniProof.Theorem use KeepsClaim
+from RattleMiniProof.Whole.Careful use is_careful
+from SolanaMachine.Loading use Program, Starts, code_start, text_of
+from SolanaMachine.Machine use Core, outside
+from SolanaMachine.Runs use Asked
+use SolanaMachine.Runs as runs
+from std.Bool use false, true
+from std.List use List, []
+from std.Logic use inl, inr, ∥∥₁_map
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `answers k` is the memory that the call number k left.
+pub record Happened (E : Type 0) (finish : E → Answers → State → State) (Did : E → Answers → State → Type 0)
+    (first last : Core) (calls : List Asked) : Type 0 where
+  pub effects : E
+  pub answers : Answers
+  pub did : Did effects answers (begin first.bytes)
+  -- It made the calls that this takes and no others, in this order, and found the memory as it should be.
+  pub are_calls : AreCalls answers 0 (finish effects answers (begin first.bytes)).asked calls
+  -- It left what it should have written, and nothing else is changed since the last call.
+  pub leaves : (address : ℕ) → outside ≤ address
+      → last.bytes address ≡ (finish effects answers (begin first.bytes)).world address
+
+abbrev pub Whenever : (E : Type 0) (finish : E → Answers → State → State) (Did : E → Answers → State → Type 0)
+    → Program → Type 0
+Whenever E finish Did program =
+    (first last : Core) (steps : ℕ) (calls : List Asked)
+    → Starts program first
+    → runs.Exits (text_of program) steps code_start first calls 0 last
+    → ∥ Happened E finish Did first last calls ∥₁
+
+-- ---- From the claim
+
+pub careful : (trace : List Event) → AlwaysOfCalls AllFine trace → is_careful trace ≡ true
+careful trace always = elim (always_of_calls AllFine trace always) [
+  | inl nothing ↦ completed trace ∙ ap (all is_right) (sym nothing)
+  | inr are_fine ↦ completed trace ∙ allowed (calls_of trace) are_fine
+]
+
+mod _ (E : Type 0) (finish : E → Answers → State → State) (Did : E → Answers → State → Type 0) where
+  abbrev Exits : ℕ → List Exchange → Type 0
+  Exits status calls = 0 ≡ status → (e : E) × Leads [] calls (finish e) (Did e)
+
+  abbrev pub claims : Claim {0, 0}
+  claims = record {
+    always = AlwaysOfCalls AllFine;
+    ensures = EndsOfCalls AllFine λ status calls. Both {0, _, _} (Unit {0}) (Exits status calls);
+    may_panic = false;
+    total = none;
+    detaches = true;
+    limit = none;
+  }
+
+  happened : {program : MirProgram} {main : FunctionId} {first last : Core} {calls : List Asked}
+      → KeepsClaim program main claims first last calls 0
+      → Happened E finish Did first last calls
+  happened {first} {last} {calls} it =
+      let (known, tells, agree) = it.tells in
+      let story = told tells in
+      let same = same_calls it.trace in
+      let ends = ends_of_calls AllFine (λ status calls. Both {0, _, _} (Unit {0}) (Exits status calls)) 0
+        (calls_in it.trace) it.ensures in
+      let (effects, leads) = subst (Exits 0) same ends.io refl in
+      let (_, is, did) = leads.shows story.answers first.bytes story.honest in
+      record {
+        effects = effects;
+        answers = story.answers;
+        did = did;
+        are_calls = subst (λ s. AreCalls story.answers 0 s.asked calls) is story.are_calls;
+        leaves = λ address high.
+          agree address high ∙ ap (λ w. w address) (sym story.world ∙ ap (λ s. s.world) is);
+      }
+
+  pub whenever : (source : MirProgram) (main : FunctionId) (program : Program)
+      → ((first last : Core) (steps result : ℕ) (calls : List Asked)
+          → Starts program first
+          → runs.Exits (text_of program) steps code_start first calls result last
+          → ∥ KeepsClaim source main claims first last calls result ∥₁)
+      → Whenever E finish Did program
+  whenever source main program keeps first last steps calls starts exits =
+      ∥∥₁_map (keeps first last steps 0 calls starts exits) happened

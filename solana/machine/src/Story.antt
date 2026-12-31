@@ -1,0 +1,60 @@
+-- What a program's system calls say, as Rattle sees them, about what Solana's machine did.
+--
+-- This is trusted. A Solana program of ours is a Rust program that makes three of Linux's system calls, and
+-- `Solana.Platform` has the routines that stand for them. So what Rattle proves of the program is about a
+-- list of these calls. This is what the list means.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Machine use load
+from RattleDenotation.Platform use Event, SystemRequest, replied, requested
+from RattleIntegers.Integer use pos
+from SolanaMachine.Machine use outside, written
+from SolanaMachine.Runs use Asked
+from native.List use get_or, length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub asked_for : String → (arguments : List ℕ) → (sent : List (List ℕ)) → SystemRequest
+asked_for name arguments sent = record { name = name; arguments = arguments; sent = sent }
+
+-- A request of the only thread, and its reply
+abbrev pub exchange : SystemRequest → (received : List (List ℕ)) → (result : ℕ) → List Event
+exchange it received result = [
+  requested 0 it, replied 0 (record { request = it; received = received; result = pos result })
+]
+
+abbrev pub byte_of : List ℕ → (index : ℕ) → ℕ
+byte_of bytes index = get_or bytes index 0
+
+-- These events and these calls of Solana's, in this order, lead from the bytes `first` to the last ones. It
+-- says nothing of the bytes below `outside`, which are the program's own.
+pub data Tells (first : (address : ℕ) → ℕ) : List Event → List Asked → (bytes : (address : ℕ) → ℕ) → Type 0 where
+  nothing : Tells first [] [] first
+  -- The program sees the bytes that are there.
+  reads : {events : List Event} {calls : List Asked} {bytes : ℕ → ℕ} (file size address : ℕ) (received : List ℕ)
+      → Tells first events calls bytes
+      → length received ≡ size
+      → ((i : ℕ) → i < size → byte_of received i ≡ bytes (address + i))
+      → Tells first
+          (events ++ exchange (asked_for "pread64" [ file, size, address ] []) [ received ] size)
+          calls bytes
+  writes : {events : List Event} {calls : List Asked} {bytes : ℕ → ℕ} (file size address : ℕ) (sent : List ℕ)
+      → Tells first events calls bytes
+      → length sent ≡ size
+      → Tells first
+          (events ++ exchange (asked_for "pwrite64" [ file, size, address ] [ sent ]) [] size)
+          calls (written address size (byte_of sent) bytes)
+  -- One of Solana's own calls, which succeeds. `sent` goes to the start of the heap, and its first five words
+  -- are the call's arguments.
+  asks : {events : List Event} {calls : List Asked} {bytes later : ℕ → ℕ} (size : ℕ) (sent : List ℕ) (it : Asked)
+      → Tells first events calls bytes
+      → length sent ≡ size
+      → ((address : ℕ) → outside ≤ address
+          → it.before.bytes address ≡ written outside size (byte_of sent) bytes address)
+      → ((r : ℕ) → r < 5 → it.before.register (suc r) ≡ load 8 (8 * r) (byte_of sent))
+      → it.after.register 0 ≡ 0
+      → ((address : ℕ) → outside ≤ address → later address ≡ it.after.bytes address)
+      → Tells first
+          (events ++ exchange (asked_for "write" [ it.hash, size ] [ sent ]) [] size)
+          (calls ++ [ it ]) later

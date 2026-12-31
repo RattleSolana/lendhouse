@@ -1,0 +1,65 @@
+-- What the calls of a program do that asks for the time, for the address of a vault's authority, and for transfers of
+-- tokens. This is assumed of Solana and of the token program, for each call. ./Transferring.antt has that it is about the
+-- call that was made alone, and that a token program which just moves the amount meets it.
+
+from Keeps.Accounts use Quiet, held
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.onchain.specs.Calls use
+    CLOCK, CREATE, INVOKE, IsAddress, Payment, Place, Placed, SYSVAR, clock_words, create_words, invoke_words, joined,
+    restart_words
+from Rattle.onchain.specs.Input use is_set
+from Rattle.onchain.specs.World use Ask, HEAP, INPUT, World, number, read
+from solana.Chain use Derivation, Key, Sealed, TOKEN
+from std.Bool use false, true
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- The lamports or the data of an account of the token program
+abbrev pub Its : World → Place → (address : ℕ) → Type 0
+Its w p address =
+    (read w 32 (p.start + 40) ≡ TOKEN)
+    × (((p.start + 72 ≤ address) × (address < p.start + 80)) ⊎ ((p.start + 88 ≤ address) × (address < p.start + 88 + p.long)))
+
+-- A `Transfer` of the token program. `given` is the memory at the start of the instruction, which has who signed it.
+-- Nothing is said here of the balances, since the program looks at them itself.
+pub record Transfers (p : Payment) (given before after : World) : Type 0 where
+  pub others : (address : ℕ)
+      → INPUT ≤ address
+      → (Its before p.from address → ⊥)
+      → (Its before p.to address → ⊥)
+      → after address ≡ before address
+  -- Mint, authority and the rest of an account that only its authority can take from stay.
+  pub keeps_from : (mint authority : Key)
+      → Sealed TOKEN mint authority (held before p.from.start)
+      → Sealed TOKEN mint authority (held after p.from.start)
+  pub keeps_to : (mint authority : Key)
+      → Sealed TOKEN mint authority (held before p.to.start)
+      → Sealed TOKEN mint authority (held after p.to.start)
+  -- That authority is named, and has signed, unless the program signs.
+  pub signed : p.signs ≡ false
+      → (mint authority : Key)
+      → Sealed TOKEN mint authority (held before p.from.start)
+      → (read before 32 (p.authority.start + 8) ≡ authority) × (is_set (given (p.authority.start + 1)) ≡ true)
+
+-- The slots that the first two calls tell aren't here, since no history of a program here needs them.
+--
+-- `it` is one of the calls, with the words that were sent, and `after` the memory that it left.
+pub record Behaves (id : Key) (derive : Derivation) (now : ℕ) (given : World) (it : Ask) (after : World) : Type 0 where
+  pub clock : it.hash ≡ CLOCK
+      → it.words ≡ joined clock_words
+      → (number after (HEAP + 72) ≡ now) × Quiet it.before after
+  pub restart : it.hash ≡ SYSVAR → it.words ≡ joined restart_words → Quiet it.before after
+  pub derives : (asset at bump : ℕ)
+      → it.hash ≡ CREATE
+      → IsAddress asset
+      → IsAddress at
+      → it.words ≡ joined (create_words asset at bump)
+      → read it.before 32 at ≡ id
+      → (derive (read it.before 32 asset) bump ≡ some (read after 32 (HEAP + 96))) × Quiet it.before after
+  pub transfers : (p : Payment)
+      → it.hash ≡ INVOKE
+      → Placed p.tokens × Placed p.from × Placed p.to × Placed p.authority
+      → it.words ≡ joined (invoke_words p)
+      → read it.before 32 (p.tokens.start + 8) ≡ TOKEN
+      → Transfers p given it.before after

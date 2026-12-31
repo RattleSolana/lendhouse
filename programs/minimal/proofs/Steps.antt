@@ -1,0 +1,193 @@
+-- What the members' instructions have in common: they read a seat, the listing and the pool, ask the kernel, and store its
+-- answer.
+from RattleGenerated.Prelude use ThisTarget
+mod Steps ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kernel.specs as kernel
+use Rattle.minimal.specs as specs
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.kernel.types use ledger-Listing, ledger-Loan, ledger-Pool, ledger-Standing
+from Rattle.minimal.crate.proofs.Program use plain, plain_listing, plus_none
+from Rattle.minimal.types use layout-Seat, program-Flow
+from lendhouse.Lists use some_injective
+from lendhouse.Local use Loan
+from lendhouse.Settings use KeepsAll, keeps_deposit, settings
+from lendhouse.Spec use Listing, Pool, Portfolio, Quote, accruePool, update
+from lendhouse.Standing use Standing, local-deposit, local-redeem, local-repay, local-supply
+from minimal.Book use Head, Seat, accrued-if, first-pool, head-in, portfolio-of, quote-in, seat-in, shown
+from minimal.Shapes use Seated
+from minimal.Turns use Money, Same, Turn, asker, seat
+from minimal.Writing use Rewrites, counted_is, then_seat, with-count, with-total
+from native.Bool use eqb
+from native.List use get_elem?
+from solana.Chain use Key
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What an instruction finds: the seat of whom it is from, and the listing and the pool
+pub record Opened (ix old : List ℕ) (who : Key) (place : ℕ) (s : layout-Seat) (l : ledger-Listing) (b : ledger-Pool) : Type 0 where
+  pub at : place ≡ seat ix
+  pub few : place < 16
+  pub there : seat ix < (head-in old).count
+  pub asks : specs.seat who s ≡ asker ix (seat-in old)
+  pub listing : specs.listing (quote-in 304 old) l ≡ (head-in old).listing
+  pub pool : specs.pool (quote-in 328 old) b ≡ (head-in old).pool
+  pub sound : specs.Sound b
+
+pub opened : {ix old : List ℕ} {who : Key} {place : ℕ} {s : layout-Seat} {book : ledger-Listing × ledger-Pool}
+    → place ≡ seat ix
+    → (place < 16) × (place < (head-in old).count) × (specs.seat who s ≡ seat-in old place)
+    → (specs.listing (quote-in 304 old) book.0 ≡ (head-in old).listing)
+      × (specs.pool (quote-in 328 old) book.1 ≡ (head-in old).pool)
+      × specs.Sound book.1
+    → Opened ix old who place s book.0 book.1
+opened {ix} {old} at (few, there, mine) (l, b, sound) = record {
+  at = at;
+  few = few;
+  there = subst (λ i. i < (head-in old).count) at there;
+  asks = mine ∙ ap (seat-in old) at;
+  listing = l;
+  pool = b;
+  sound = sound;
+}
+
+-- What an instruction ends with: the kernel's answer is stored, and nothing else of the head and the seats has changed.
+pub finish : {now : ℕ} {ix old new : List ℕ} {who : Key} {place : ℕ} {s : layout-Seat} {lo : ledger-Listing} {bo : ledger-Pool}
+    {flow : program-Flow} (O : Opened ix old who place s lo bo) (total : ℕ) (p : ledger-Pool) (l : Listing) (b : Pool)
+    (seats : ℕ → Seat)
+    → with-total total (head-in old).listing ≡ l
+    → with-count (specs.count p) (head-in old).pool ≡ b
+    → Rewrites new (specs.saved total p (head-in old)) seats
+    → Turn now ix (head-in old) (seat-in old) (asker ix (seat-in old)).who (record (head-in old) { listing = l; pool = b }) seats
+      (specs.money (head-in old) flow)
+    → specs.Did now ix who old new flow
+finish {now} {ix} {old} {new} {flow = flow} O total p l b seats same-l same-b wrote turn = record {
+  after = record (head-in old) { listing = l; pool = b };
+  seats = seats;
+  turn =
+    subst (λ w. Turn now ix (head-in old) (seat-in old) w (record (head-in old) { listing = l; pool = b }) seats
+        (specs.money (head-in old) flow))
+      (sym (ap (λ (s : Seat). s.who) O.asks)) turn;
+  wrote = subst (λ h. Rewrites new h seats) (λ i. record (head-in old) { listing = same-l i; pool = same-b i }) wrote;
+  sound = subst (λ (h : Pool). 0 < h.index) O.pool (omega O.sound.index.0);
+}
+
+-- The seat of whom it is from, by its number in the instruction
+pub by_number : {ix old new : List ℕ} {who : Key} {place : ℕ} {s : layout-Seat} {l : ledger-Listing} {b : ledger-Pool} {h : Head}
+    (O : Opened ix old who place s l b) (s' : layout-Seat)
+    → Rewrites new h (update (seat-in old) place (specs.seat (seat-in old place).who s'))
+    → Rewrites new h (update (seat-in old) (seat ix) (specs.seat (asker ix (seat-in old)).who s'))
+by_number {old = old} {new} {h = h} O s' = subst (λ i. Rewrites new h (update (seat-in old) i (specs.seat (seat-in old i).who s'))) O.at
+
+-- What the kernel changed of a portfolio is what the seat then says.
+pub kept_seat : {who : Key} {me : Seat} {s s' : layout-Seat} {p : Portfolio}
+    → specs.seat who s ≡ me
+    → Seated p
+    → ((w : Key) → Seated p → (p ≡ portfolio-of (specs.seat w s')) × (s'.shares ≡ s.shares))
+    → (p ≡ portfolio-of (specs.seat me.who s')) × Same me (specs.seat me.who s')
+kept_seat {me = me} asks seated says =
+    let (is, shares) = says me.who seated in
+    (is, record { who = refl; shares = shares ∙ ap (λ (s : Seat). s.shares) asks })
+
+-- The interest until now changes no setting, and nor does the kernel afterwards.
+pub accrued_settings : (c : Bool) (now : ℕ) (h : Pool) → settings (accrued-if c now h) ≡ settings h
+accrued_settings true now h = refl
+accrued_settings false now h = refl
+
+pub stored_pool : (q : Quote) (h : Pool) (p : ledger-Pool) → settings (specs.pool q p) ≡ settings h → with-count (specs.count p) h ≡ specs.pool q p
+stored_pool q h p same = counted_is h (specs.pool q p) same refl
+
+pub kept_listing : (q : Quote) (l : ledger-Listing) (h : Listing) → specs.listing q l ≡ h → with-total l.total h ≡ h
+kept_listing q l h is = ap (with-total l.total) (sym is) ∙ is
+
+pub kept_pool : (q : Quote) (b : ledger-Pool) (h : Pool) → specs.pool q b ≡ h → with-count (specs.count b) h ≡ h
+kept_pool q b h is = ap (with-count (specs.count b)) (sym is) ∙ is
+
+pub stored_listing : {p p' : Portfolio} {h : Listing} {n : ℕ} (q : Quote) (l : ledger-Listing)
+    → local-deposit p h 0 0 n ≡ some (p', specs.listing q l)
+    → with-total l.total h ≡ specs.listing q l
+stored_listing {p} {p'} {h} {n} q l runs =
+    sym (keeps_deposit p p' h (specs.listing q l) 0 0 n 0 runs (sym (plus_none l.total)) ∙ ap (λ v. record h { total = l.total; vault = v }) (plus_none l.total))
+
+-- The kernel's answers are about what the account said.
+
+pub supplied : {amount least minted : ℕ} {x : Pool} (q : Quote) (b b' : ledger-Pool)
+    → specs.pool q b ≡ x
+    → local-supply (kernel.pool (specs.outside q) b) amount least ≡ some (kernel.pool (specs.outside q) b', minted)
+    → local-supply x amount least ≡ some (specs.pool q b', minted)
+supplied {amount} {least} {minted} q b b' is runs =
+    subst (λ x. local-supply x amount least ≡ some (specs.pool q b', minted)) (plain q b ∙ is)
+      (runs ∙ ap (λ x. some (x, minted)) (plain q b'))
+
+pub redeemed : {staked staked' shares least atoms : ℕ} {x : Pool} (q : Quote) (b b' : ledger-Pool)
+    → specs.pool q b ≡ x
+    → staked ≡ staked'
+    → local-redeem (kernel.pool (specs.outside q) b) staked shares least ≡ some (kernel.pool (specs.outside q) b', atoms)
+    → local-redeem x staked' shares least ≡ some (specs.pool q b', atoms)
+redeemed {shares = shares} {least} {atoms} q b b' is same runs =
+    subst (λ n. local-redeem _ n shares least ≡ some (specs.pool q b', atoms)) same
+      (subst (λ x. local-redeem x _ shares least ≡ some (specs.pool q b', atoms)) (plain q b ∙ is)
+        (runs ∙ ap (λ x. some (x, atoms)) (plain q b')))
+
+pub deposited : {n : ℕ} {p p1 p' : Portfolio} {x : Listing} (q : Quote) (l l' : ledger-Listing)
+    → p ≡ p1
+    → specs.listing q l ≡ x
+    → local-deposit p (kernel.listing (specs.outside q) l) 0 0 n ≡ some (p', kernel.listing (specs.outside q) l')
+    → local-deposit p1 x 0 0 n ≡ some (p', specs.listing q l')
+deposited {n} {p' = p'} q l l' same is runs =
+    subst (λ p. local-deposit p _ 0 0 n ≡ some (p', specs.listing q l')) same
+      (subst (λ x. local-deposit _ x 0 0 n ≡ some (p', specs.listing q l')) (plain_listing q l ∙ is)
+        (runs ∙ ap (λ x. some (p', x)) (plain_listing q l')))
+
+pub repaid : {limit cost : ℕ} {p p1 p' : Portfolio} {x : Pool} (q : Quote) (b b' : ledger-Pool)
+    → p ≡ p1
+    → specs.pool q b ≡ x
+    → local-repay p (kernel.pool (specs.outside q) b) 0 limit ≡ some ((p', kernel.pool (specs.outside q) b'), cost)
+    → local-repay p1 x 0 limit ≡ some ((p', specs.pool q b'), cost)
+repaid {limit} {cost} {p' = p'} q b b' same is runs =
+    subst (λ p. local-repay p _ 0 limit ≡ some ((p', specs.pool q b'), cost)) same
+      (subst (λ x. local-repay _ x 0 limit ≡ some ((p', specs.pool q b'), cost)) (plain q b ∙ is)
+        (runs ∙ ap (λ x. some ((p', x), cost)) (plain q b')))
+
+pub same_shown : {now : ℕ} {l l' : Listing} {b b' : Pool} {s s' : Seat} → l ≡ l' → b ≡ b' → s ≡ s' → shown now l b s ≡ shown now l' b' s'
+same_shown {now} l b s = λ i. shown now (l i) (b i) (s i)
+
+-- The first loan of a standing is the only one.
+
+first_loan : (q : Quote) (ls : List ledger-Loan) (l : ledger-Loan) (old : Pool)
+    → get_elem? ls 0 ≡ some l
+    → (specs.pool q l.pool ≡ elim (kernel.loans (specs.lone q) ls) as (λ _. Pool) [ [] ↦ old | x ∷ _ ↦ x.pool ])
+      × (get_elem? (kernel.loans (specs.lone q) ls) 0 ≡ some (kernel.loan (specs.outside q) l))
+first_loan q [] l old at = absurd grind
+first_loan q (x ∷ ls) l old at =
+    let is : x ≡ l = some_injective at in
+    (sym (plain q l.pool) ∙ ap (λ (l : ledger-Loan). kernel.pool (specs.outside q) l.pool) (sym is), ap (λ l. some (kernel.loan (specs.outside q) l)) is)
+
+pub first_is : (q : Quote) (a : ledger-Standing) (l : ledger-Loan) (old : Pool)
+    → get_elem? a.loans 0 ≡ some l
+    → specs.pool q l.pool ≡ first-pool (specs.standing (specs.lone q) a) old
+first_is q a l old at = (first_loan q a.loans l old at).0
+
+pub first_kept : {now : ℕ} {hl : Listing} {hb : Pool} {me : Seat} (q : Quote) (a : ledger-Standing) (l : ledger-Loan)
+    → get_elem? a.loans 0 ≡ some l
+    → KeepsAll (shown now hl hb me).loans (specs.standing (specs.lone q) a).loans
+    → settings (specs.pool q l.pool) ≡ settings hb
+unfolding shown
+first_kept {hb = hb} q a l at keeps =
+    let (l0, old, same) = keeps 0 (kernel.loan (specs.outside q) l) (first_loan q a.loans l hb at).1 in
+    same ∙ ap (λ (l : Loan). settings l.pool) (sym (some_injective old))
+
+-- Two seats that change one after the other
+pub two_seats : {old mid new : List ℕ} {h : Head} (i j : ℕ) (x y : layout-Seat)
+    → i < 16
+    → eqb i j ≡ false
+    → Rewrites mid h (update (seat-in old) j (specs.seat (seat-in old j).who x))
+    → Rewrites new (head-in mid) (update (seat-in mid) i (specs.seat (seat-in mid i).who y))
+    → Rewrites new h
+      (update (update (seat-in old) j (specs.seat (seat-in old j).who x)) i (specs.seat (seat-in old i).who y))
+two_seats {old} {mid} {new} {h} i j x y few apart one two =
+    subst (λ who. Rewrites new h (update (update (seat-in old) j (specs.seat (seat-in old j).who x)) i (specs.seat who y)))
+      (ap (λ (s : Seat). s.who) (one.seated i few ∙ ap (λ c. cond c (specs.seat (seat-in old j).who x) (seat-in old i)) apart))
+      (then_seat one two)

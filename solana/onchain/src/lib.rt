@@ -1,0 +1,82 @@
+//! What a program for Solana needs of Solana: its input, its clock, and its calls. `specs/` says what each of these
+//! calls means.
+
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use std::os::linux;
+
+pub mod calls;
+pub mod input;
+pub mod invoking;
+pub mod paying;
+pub mod views;
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌, ◌<◌ };
+ghost { from Rattle.onchain.specs.Calls use AllFine, Fine, asks, joined };
+ghost { from Rattle.onchain.specs.Steps use Always, Leads, asking, puts, same };
+ghost { from Rattle.onchain.specs.World use HEAP, read as read_from };
+ghost { from Rattle.std.specs.System.Io use Exchange, Own };
+ghost { from native.List use length, take };
+ghost { from std.List use [], ◌++◌, ◌∷◌ };
+
+/// Solana gave less than what was asked for. That never happens.
+pub const SHORT: u64 = 254;
+
+/// Fills the buffer from this address on.
+pub fn read(address: usize, buffer: &mut [u8]) -> Result<(), u64>
+    requires { HEAP ≤ address }
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures { length buffer.new ≡ length buffer.old }
+    ensures io {
+        AllFine io.new
+        × (result ≡ Ok tt → Leads io.old io.new same (λ _ s. buffer.new ≡ read_from s.world (length buffer.old) address))
+    }
+{
+    let size = buffer.len();
+    if linux::pread64(0, buffer, address) == size as isize { Ok(()) } else { Err(SHORT) }
+}
+
+/// Writes the bytes from this address on.
+pub fn write(address: usize, bytes: &[u8]) -> Result<(), u64>
+    requires { HEAP ≤ address }
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures io { AllFine io.new × Leads io.old io.new (puts address bytes.now) Always }
+{
+    if linux::pwrite64(0, bytes, address) == bytes.len() as isize { Ok(()) } else { Err(SHORT) }
+}
+
+const ROOM: usize = 440;
+
+/// Puts these bytes after the first `at`. The library's own way to copy isn't there on Solana.
+fn append(sent: &mut [u8; ROOM], at: usize, bytes: &[u8])
+    requires { at + length bytes.now ≤ 440 }
+    ensures { take (at + length bytes.now) sent.new ≡ take at sent.old ++ bytes.now }
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        sent[at + i] = bytes[i];
+        i += 1;
+    }
+}
+
+/// Makes the call of Solana's with this hash. It gets the words, and then `last`.
+pub fn ask(hash: u32, words: &[[u8; 8]], last: &[u8]) -> Result<(), u64>
+    requires { 8 * length words.now + length last.now ≤ 440 }
+    requires fine { (call : Exchange) → asks hash (words.now ++ [ last.now ]) call → Fine call }
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures io { AllFine io.new × Leads io.old io.new (asking hash (words.now ++ [ last.now ])) Always }
+{
+    let mut sent = [0; ROOM];
+    let mut i = 0;
+    while i < words.len() {
+        append(&mut sent, 8 * i, &words[i]);
+        i += 1;
+    }
+    let size = 8 * i + last.len();
+    append(&mut sent, 8 * i, last);
+    if linux::write(hash, &sent[..size]) == size as isize { Ok(()) } else { Err(SHORT) }
+}

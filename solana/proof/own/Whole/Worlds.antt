@@ -1,0 +1,257 @@
+-- MIR's own machine, with one thread, makes each move that the code's proof relies on.
+--
+-- A move that MIR's machine calls a race, or that is undefined, faults. A verified program never does.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from RattleDenotation.Operations use on_memory, plain
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use IsPublic
+from RattleFunction.Operations use Finds, IsLocal, finds_exposed, finds_thread_local, at_builtin, perform_local, resumed
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack, free_thread_local, load,
+    map_pages, store, unmap_pages
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use BlockId, Pointer, Provenance
+use RattleMachine.History
+from RattleMachine.History use History, record_access, sees_conflicts
+from RattleMachine.Machine use
+    State, StepBy, Steps, faulted, first_step, halted, moves, no_steps, performs, running, schedules, trace_of, violates
+from RattleMachine.Thread use Caller, Computation, Thread, ThreadStep
+from RattleMachine.World use World, perform_plain, plain_access, refusals
+from RattleMemory.Memory use Block, Memory, MemoryChoice, cast_pointer, exposes, find_block, perform_memory
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleMiniProof.Whole.Careful use is_careful
+from RattleMiniProof.Whole.Formed use ArePlaced
+from native.List use get_elem?
+from std.Bool use Bool, false, false≢true, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The program's one thread, and the world around it
+abbrev pub alone : Thread → World → State
+alone thread world = running [ thread ] world
+
+pub steps_then : {program : Program} {a b c : State} → Steps program a b → Steps program b c → Steps program a c
+steps_then (no_steps _) later = later
+steps_then (first_step one rest) later = first_step one (steps_then rest later)
+
+mod _ {program : Program} (world : World) (is_awake : world.sleepers ≡ []) where
+  pub one_step : {thread : Thread} {after : State}
+      → StepBy program [ thread ] world 0 thread after
+      → Steps program (alone thread world) after
+  one_step {thread} {after} step =
+      first_step (schedules [ thread ] world 0 thread refl (rw is_awake refl) step) (no_steps after)
+
+  pub follows_move : {before after : Thread}
+      → ThreadStep program before after
+      → Steps program (alone before world) (alone after world)
+  follows_move step = one_step (moves step)
+
+-- MIR's machine faults here, or the program has made a call that isn't careful.
+abbrev pub is_wrong : State → Bool
+is_wrong (halted faulted _) = true
+is_wrong later = not (is_careful (trace_of later))
+
+-- A verified program never does this.
+abbrev pub Faults : Program → State → Type 0
+Faults program state = (later : State) × Steps program state later × (is_wrong later ≡ true)
+
+-- MIR's world after one of the operations that the code's proof takes one by one
+pub record Performed (program : Program) (thread : Thread) (world : World) (after : Thread)
+    (memory : Memory) : Type 0 where
+  pub world_after : World
+  pub steps : Steps program (alone thread world) (alone after world_after)
+  pub memory_is : world_after.memory ≡ memory
+  pub is_awake : world_after.sleepers ≡ []
+  pub same_trace : world_after.trace ≡ world.trace
+
+pub append_nothing : {A : Type 0} (list : List A) → list ++ [] ≡ list
+append_nothing [] = refl
+append_nothing (first ∷ rest) = ap (λ more. first ∷ more) (append_nothing rest)
+
+-- Of the plain operations, only a mapping leaves a trace, and only when it is refused.
+pub local_is_silent : (setting : Setting) (memory : Memory) (o : MemoryOp) (choice : MemoryChoice o)
+    (answer : MemoryAnswer o) (trace : List Event)
+    → IsLocal setting memory o choice
+    → refusals o answer trace ≡ trace
+local_is_silent _ _ (load _ _ _) _ _ _ _ = refl
+local_is_silent _ _ (store _ _ _ _) _ _ _ _ = refl
+local_is_silent _ _ (allocate_stack _ _) _ _ _ _ = refl
+local_is_silent _ _ (free_stack _ _) _ _ _ _ = refl
+local_is_silent _ _ (expose _) _ _ _ _ = refl
+local_is_silent _ _ (find_static _) _ _ _ _ = refl
+local_is_silent _ _ (free_thread_local _ _) _ _ _ never = absurd never
+local_is_silent _ _ (map_pages _) _ _ _ never = absurd never
+local_is_silent _ _ (unmap_pages _ _) _ _ _ never = absurd never
+local_is_silent _ _ (find_exposed _) _ _ _ never = absurd never
+
+pub local_is_same : (setting : Setting) (memory : Memory) (o : MemoryOp) (choice : MemoryChoice o)
+    → IsLocal setting memory o choice
+    → perform_local memory o choice 0 ≡ perform_memory x86_64 o choice memory
+local_is_same _ memory (allocate_stack size align) address _ =
+    ap (perform_memory x86_64 (allocate_stack size align) address) (append_nothing memory)
+local_is_same _ _ (load _ _ _) _ _ = refl
+local_is_same _ _ (store _ _ _ _) _ _ = refl
+local_is_same _ _ (free_stack _ _) _ _ = refl
+local_is_same _ _ (expose _) _ _ = refl
+local_is_same _ _ (find_static _) _ _ = refl
+local_is_same _ _ (free_thread_local _ _) _ never = absurd never
+local_is_same _ _ (map_pages _) _ never = absurd never
+local_is_same _ _ (unmap_pages _ _) _ never = absurd never
+local_is_same _ _ (find_exposed _) _ never = absurd never
+
+is_impossible : {A : Type 0} → Result A → Bool
+is_impossible impossible = true
+is_impossible _ = false
+
+is_recorded : (new : History.Access) (history : History) → ¬ (record_access 0 new history ≡ impossible)
+unfolding is_impossible
+is_recorded new history never =
+    let possible : is_impossible (record_access 0 new history) ≡ false =
+      by_test (sees_conflicts (history.views 0) new 0 history.accesses) (λ sees. rw sees refl)
+        λ races. rw races refl in
+    false≢true (sym possible ∙ ap is_impossible never)
+
+mod _ (world : World) (o : MemoryOp) (choice : MemoryChoice o) where
+  abbrev whole : Result (MemoryAnswer o × World)
+  whole = perform_plain x86_64 0 o choice world
+
+  -- What comes of an operation on memory, by the program's one thread
+  pub data Comes : Type 0 where
+    is_undefined : perform_plain x86_64 0 o choice world ≡ undefined → Comes
+    is_done : (answer : MemoryAnswer o) (after : World)
+        → perform_memory x86_64 o choice world.memory ≡ done (answer, after.memory)
+        → perform_plain x86_64 0 o choice world ≡ done (answer, after)
+        → after.sleepers ≡ world.sleepers
+        → after.trace ≡ refusals o answer world.trace
+        → Comes
+
+  recorded : (answer : MemoryAnswer o) (memory : Memory)
+      → perform_memory x86_64 o choice world.memory ≡ done (answer, memory)
+      → (access : Option History.Access)
+      → plain_access o answer ≡ access
+      → Comes
+  recorded answer memory made none same =
+      is_done answer (record world { memory = memory; trace = refusals o answer world.trace }) made
+        (rw made (rw same refl)) refl refl
+  recorded answer memory made (some new) same = by_history (record_access 0 new world.history) refl
+    where
+      by_history : (seen : Result History) → record_access 0 new world.history ≡ seen → Comes
+      by_history (done history) is_seen =
+          is_done answer
+            (record world {
+              memory = memory;
+              history = history;
+              trace = refusals o answer world.trace;
+            })
+            made (rw made (rw same (rw is_seen refl))) refl refl
+      by_history undefined is_seen = is_undefined (rw made (rw same (rw is_seen refl)))
+      by_history impossible never = absurd (is_recorded new world.history never)
+
+  pub comes : (result : Result (MemoryAnswer o × Memory))
+      → perform_memory x86_64 o choice world.memory ≡ result
+      → ¬ (result ≡ impossible)
+      → Comes
+  comes (done (answer, memory)) made _ = recorded answer memory made (plain_access o answer) refl
+  comes undefined made _ = is_undefined (rw made refl)
+  comes impossible _ never = absurd (never refl)
+
+mod _ {program : Program} (is_x86 : program.declarations.target ≡ x86_64) (setting : Setting)
+    (world : World) (is_awake : world.sleepers ≡ []) where
+  -- MIR is at fault, or it goes on with this answer and memory.
+  pub data Does (o : MemoryOp) (choice : MemoryChoice o) (next : MemoryAnswer o → Computation)
+      (callers : List Caller) : Type 0 where
+    is_at_fault : Faults program (alone (at_builtin (on_memory o) next callers) world)
+        → Does o choice next callers
+    goes_on : (answer : MemoryAnswer o) (memory : Memory)
+        → perform_memory x86_64 o choice world.memory ≡ done (answer, memory)
+        → Performed program (at_builtin (on_memory o) next callers) world
+            (resumed (next answer) callers) memory
+        → Does o choice next callers
+
+  pub does : (o : MemoryOp) (choice : MemoryChoice o) (next : MemoryAnswer o → Computation)
+      (callers : List Caller) (result : Result (MemoryAnswer o × Memory))
+      → perform_memory x86_64 o choice world.memory ≡ result
+      → ¬ (result ≡ impossible)
+      → ((answer : MemoryAnswer o) → refusals o answer world.trace ≡ world.trace)
+      → Does o choice next callers
+  does o choice next callers result made possible silent =
+      elim (comes world o choice result made possible) [
+        | is_undefined never ↦
+            is_at_fault (halted faulted world.trace,
+              one_step world is_awake (violates (plain o) next callers choice (rw is_x86 never)), refl)
+        | is_done answer after moved went same_sleepers same_trace ↦
+            goes_on answer after.memory moved (record {
+              world_after = after;
+              steps =
+                  one_step world is_awake
+                    (performs (plain o) next callers choice answer after (rw is_x86 went));
+              memory_is = refl;
+              is_awake = same_sleepers ∙ is_awake;
+              same_trace = same_trace ∙ silent answer;
+            })
+      ]
+
+-- ---- A pointer made from an address
+
+mod _ {program : Program} (is_x86 : program.declarations.target ≡ x86_64) (setting : Setting)
+    (world : World) (is_awake : world.sleepers ≡ []) (placed : ArePlaced setting world.memory) where
+  pub record Found (thread : Thread) (address : ℕ) (after : Pointer → Thread) : Type 1 where
+    pub provenance : Provenance
+    pub is_public : (Describes : Provenance → Type 0) → IsPublic Describes world.memory provenance
+    pub performed : Performed program thread world
+        (after (record { address = address; provenance = provenance })) world.memory
+
+  exposed_is_real : (address : ℕ) (rest : Memory) (first : ℕ)
+      → ((i : ℕ) → get_elem? rest i ≡ get_elem? world.memory (first + i))
+      → (Describes : Provenance → Type 0)
+      → IsPublic Describes world.memory (cast_pointer address (find_block (exposes address) first rest)).provenance
+  exposed_is_real address [] _ _ _ = tt
+  exposed_is_real address (block ∷ rest) first same Describes =
+      by_test (exposes address block)
+        (λ here. rw here (
+          let there : get_elem? world.memory first ≡ some block =
+            ap (get_elem? world.memory) (omega only) ∙ sym (same 0) in
+          let real = (placed.each first block there).2 (grind_qf only here) in
+          grind_qf only (there, real)))
+        λ not_here. rw not_here (
+          exposed_is_real address rest (first + 1)
+            (λ i. same (suc i) ∙ ap (get_elem? world.memory) (omega only)) Describes)
+
+  recast : (address : ℕ) (found : Option (BlockId × Block))
+      → cast_pointer address found
+        ≡ record { address = address; provenance = (cast_pointer address found).provenance }
+  recast _ none = refl
+  recast _ (some _) = refl
+
+  pub finds : {thread : Thread} {address : ℕ} {after : Pointer → Thread}
+      → ((id : StaticId) (size align : ℕ) → setting.image.thread_local_offset id size align ≡ none)
+      → Finds setting thread address after
+      → Found thread address after
+  finds {address = address} _ (finds_exposed {next = next} {callers = callers}) =
+      let found = cast_pointer address (find_block (exposes address) 0 world.memory) in
+      record {
+        provenance = found.provenance;
+        is_public = exposed_is_real address world.memory 0
+            (λ _. ap (get_elem? world.memory) (omega only));
+        performed = record {
+          world_after = world;
+          steps =
+              one_step world is_awake
+                (performs (plain (find_exposed address)) next callers tt
+                  (record { address = address; provenance = found.provenance })
+                  world
+                  (ap (λ it. done (it, world))
+                    (recast address (find_block (exposes address) 0 world.memory))));
+          memory_is = refl;
+          is_awake = is_awake;
+          same_trace = refl;
+        };
+      }
+  finds no_locals (finds_thread_local {id = id} {size = size} {align = align} has) =
+      absurd (none-ne-some _ (sym (no_locals id size align) ∙ has))

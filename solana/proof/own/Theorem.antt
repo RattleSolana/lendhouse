@@ -1,0 +1,133 @@
+-- What Rattle proves of a program holds of the Solana program that this backend makes of it.
+--
+-- `source` is the program as Rattle's own check sees it, with the empty input that its loader gives here.
+
+from Prim.Native.Nat use ℕ, ◌%◌
+from RattleDenotation.Platform use Event, calls_in
+from RattleDenotation.Program use Program as MirProgram
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use Claim, IsCorrect, main_call
+from RattleGuarantees.Verified use IsVerified, StartsWith, loaded
+from RattleLanguage.Limits use CompilationConfig
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use FunctionId, StaticId, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use int
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxInputs.Inputs use Inputs, linux_loader
+from RattleMachine.Machine use
+    MayEnd, Starts as MirStarts, State, Steps, aborted, faulted, halted, returned, running, stopped, trace_of
+from RattleMini.Program use program_of
+from RattleMini.Source use Source
+from RattleMiniProof.Linking.Explaining use explains, mir_start, mir_starts
+from RattleMiniProof.Linking.Hosted use host
+from RattleMiniProof.Linking.Pieces use IsLinked, Pieces
+from RattleMiniProof.Linking.Placed use program
+from RattleMiniProof.Platform.Finishing use the_outside
+from RattleMiniProof.Whole.Careful use careful_calls, is_careful
+from RattleMiniProof.Whole.Worlds use is_wrong
+from Solana.Linker use Layout, code_start
+from Solana.Loaded use as_loaded, no_inputs
+from SolanaMachine.Loading use Program, Starts, text_of
+from SolanaMachine.Machine use Core
+from SolanaMachine.Runs use Asked, Exits
+from std.Bool use false≢true, not, true
+from std.List use List
+from std.Logic use inl, inr, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The program can end with a trace that tells what the Solana program did, and its claim holds of that.
+--
+-- The trace says what was read and written outside of the program's own memory, and what every call of Solana
+-- had there. It doesn't say what was in the program's own memory, so a contract that is about a call has to say
+-- that what it points to is in what was sent.
+pub record KeepsClaim {κ μ} (program : MirProgram) (main : FunctionId) (claim : Claim {κ, μ})
+    (first last : Core) (calls : List Asked) (result : ℕ) : Type (κ ⊔ μ) where
+  pub trace : List Event
+  pub may_end : MayEnd program (main_call main) (returned (int u8 (pos (result % 256)))) trace
+  pub tells : (the_outside first.bytes).Tells trace calls last.bytes
+  pub always : claim.always (calls_in trace)
+  pub ensures : claim.ensures (result % 256) (calls_in trace)
+
+mod _ (source : Source) (ids : List StaticId) (layout : Layout) (pieces : Pieces)
+    (linked : IsLinked (as_loaded source) ids layout pieces)
+    (is_for_x86 : source.declarations.target ≡ x86_64) where
+  abbrev pub solana_program : Program
+  solana_program = program (as_loaded source) ids layout pieces linked
+
+  pub program_keeps_claim {κ μ} :
+      (limits : CompilationConfig) (crates : List CrateCode) (claim : Inputs → Claim {κ, μ})
+      → program_of (as_loaded source) ids
+        ≡ loaded linux_loader (link x86_64 limits linux_calls crates) source.main no_inputs
+      → IsVerified x86_64 limits linux_calls linux_loader crates source.main claim
+      -- Its contract says that it reads and writes outside its own memory only. A contract that lets `main`
+      -- panic can't say so, since it doesn't see what a panic writes.
+      → ((trace : List Event) → (claim no_inputs).always trace → is_careful trace ≡ true)
+      → (first last : Core) (steps result : ℕ) (calls : List Asked)
+      → Starts solana_program first
+      → Exits (text_of solana_program) steps code_start first calls result last
+      → ∥ KeepsClaim (loaded linux_loader (link x86_64 limits linux_calls crates) source.main no_inputs) source.main
+            (claim no_inputs) first last calls result ∥₁
+  unfolding host
+  program_keeps_claim limits crates claim same verified careful first last steps result calls starts exits =
+      elim (explains (as_loaded source) ids layout pieces linked is_for_x86 first starts steps result last calls exits) [
+        | inl (later, goes_there, wrong) ↦ absurd (never_wrong later goes_there wrong)
+        | inr it ↦
+            ∥∥₁_elim (correct.always it.trace (the_start, _, begins, it.steps, refl)) ∥∥₁_prop λ always.
+              ∥∥₁_map (correct.ends_well _ it.trace (the_start, begins, it.steps))
+                λ (status, small, is_value, ensures).
+                  let is_status = it.is_status status small is_value in
+                  record {
+                    trace = it.trace;
+                    may_end =
+                        subst (λ program. MayEnd program (main_call source.main) (returned (int u8 (pos (result % 256)))) it.trace)
+                          same
+                          (subst (λ value. MayEnd (program_of (as_loaded source) ids) (main_call source.main) (returned value) it.trace)
+                            (sym is_value ∙ ap (λ n. int u8 (pos n)) (sym is_status)) (the_start, begins, it.steps));
+                    tells = it.tells;
+                    always = always;
+                    ensures =
+                        subst (λ status. (claim no_inputs).ensures status (calls_in it.trace)) (sym is_status) ensures;
+                  }
+      ]
+    where
+      the_start : State
+      the_start = mir_start (as_loaded source) ids layout pieces linked is_for_x86
+
+      begins : MirStarts (program_of (as_loaded source) ids) (main_call source.main) the_start
+      begins = mir_starts (as_loaded source) ids layout pieces linked is_for_x86
+
+      starts_with : StartsWith linux_loader (link x86_64 limits linux_calls crates) source.main no_inputs
+      starts_with = record {
+        is_given = refl;
+        starts =
+            subst (λ it. (first : State) × MirStarts it (main_call source.main) first) same (the_start, begins);
+      }
+
+      correct : IsCorrect (program_of (as_loaded source) ids) source.main (claim no_inputs)
+      correct =
+          subst⁻¹ (λ it. IsCorrect it source.main (claim no_inputs)) same
+            (verified.correct.given no_inputs starts_with)
+
+      no_two : IsProp ⊥
+      no_two never = absurd never
+
+      not_careless : (later : State)
+          → Steps (program_of (as_loaded source) ids) the_start later
+          → ¬ (not (is_careful (trace_of later)) ≡ true)
+      not_careless later goes_there wrong =
+          ∥∥₁_elim (correct.always (trace_of later) (the_start, later, begins, goes_there, refl)) no_two
+            λ always.
+              let is_right : is_careful (trace_of later) ≡ true =
+                sym (careful_calls (trace_of later)) ∙ careful (calls_in (trace_of later)) always in
+              false≢true (ap not (sym is_right) ∙ wrong)
+
+      never_wrong : (later : State)
+          → Steps (program_of (as_loaded source) ids) the_start later
+          → ¬ (is_wrong later ≡ true)
+      never_wrong (running threads world) goes_there wrong = not_careless (running threads world) goes_there wrong
+      never_wrong (halted (returned value) trace) goes_there wrong = not_careless (halted (returned value) trace) goes_there wrong
+      never_wrong (halted stopped trace) goes_there wrong = not_careless (halted stopped trace) goes_there wrong
+      never_wrong (halted (aborted kind) trace) goes_there wrong = not_careless (halted (aborted kind) trace) goes_there wrong
+      never_wrong (halted faulted trace) goes_there _ =
+          ∥∥₁_elim (correct.ends_well faulted trace (the_start, begins, goes_there)) no_two λ it. it.lower

@@ -1,0 +1,253 @@
+-- Property 12 of docs/kernel.md §12, the reserve: it is always there, only a write-off lowers it,
+-- and accrual raises it by its part of the interest and no more.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from lendhouse.Books use Reserved, kept_part, whole_books
+from lendhouse.Bounds use Live, MAX-DEBT, Sized, live_inv
+from lendhouse.Fair use Keeps, exit-loss, liquidate_exit, liquidate_fair, written-off
+from lendhouse.Inv use Inv
+from lendhouse.Ops use Liquidated, after-liquidation, at_update, bind_spec, guard_spec, traded
+from lendhouse.Others use liquidation
+from lendhouse.Spec use
+    BPS, MAX-INDEX, Op, Payment, Pool, Portfolio, U64MAX, World, accrue, accruePool, addDebt, borrow, borrows,
+    debtShares, deposit, deposits, donate-listing, donate-pool, dropDebt, entryBook, exitBook, grossBook, isEmpty,
+    liquidate, liquidates, mark, marks, only, open-portfolio, open-stake, owed-by, owing, pay, put, quote-listing,
+    quote-pool, redeem, redeems, reflag, repay, repays, savedAt, settle, step, supplies, supply, sureBook, tick,
+    update, wantsFlag, withdraw, withdraws, writeDown, writeOff
+from lendhouse.Lists use some_injective
+from native.Bool use ltb
+from native.List use get_elem?
+from native.Nat use le_trans, mul-le-mul_left, mul-le-mul_right
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- In every world that a group can get to, a reserve is part of what its pool has and is owed. So neither value
+-- of the pool is cut off at 0, and the reserve covers flagged debts first.
+pub reserve_backed : {w : World} (k : ℕ)
+    → Live w
+    → let b : Pool = w.pools k in
+      (b.reserve ≤ grossBook b)
+        × (entryBook b + b.reserve ≡ grossBook b)
+        × (exitBook b + (b.reserve - b.flagged * b.index) ≡ sureBook b)
+reserve_backed {w} k L =
+    let R = (live_inv L).reserve k in
+    let B = whole_books (w.pools k) R in
+    (R.backed, B.0, B.1)
+
+-- The reserve of `b'` is that of `b`, with its part of the interest in between.
+abbrev pub Saved : Pool → Pool → Type 0
+Saved b b' = b'.reserve ≡ savedAt b b'.index
+
+saved_idle : (b : Pool) → Reserved b → Saved b b
+unfolding savedAt
+saved_idle b R =
+    let same : b.index - b.index ≡ 0 = omega in
+    let nothing : b.performing * (b.index - b.index) / BPS * b.cut ≡ 0 = rw same (rw (nil b.performing) omega) in
+    omega (nothing, R.small)
+  where
+    nil : (n : ℕ) → n * 0 / BPS ≡ 0
+    nil n = omega
+
+saved_accrued : (c : Bool) (now : ℕ) (b : Pool) → Reserved b → Saved b (cond c (accruePool now b) b)
+saved_accrued true now b R = refl
+saved_accrued false now b R = saved_idle b R
+
+-- A change that leaves the index and the reserve alone
+abbrev Same : Pool → Pool → Type 0
+Same b b' = (b'.reserve ≡ b.reserve) × (b'.index ≡ b.index)
+
+saved_same : (b b1 b2 : Pool) → Saved b b1 → Same b1 b2 → Saved b b2
+saved_same b b1 b2 h same = same.0 ∙ h ∙ ap (savedAt b) (sym same.1)
+
+same_dropped : (fl : Bool) (n c m v : ℕ) (b : Pool) → Same b (record (dropDebt fl n b) { cash = c; room = m; vault = v })
+same_dropped true n c m v b = (refl, refl)
+same_dropped false n c m v b = (refl, refl)
+
+same_flagged : (was fl : Bool) (n : ℕ) (b : Pool) → Same b (addDebt fl n (dropDebt was n b))
+same_flagged true true n b = (refl, refl)
+same_flagged true false n b = (refl, refl)
+same_flagged false true n b = (refl, refl)
+same_flagged false false n b = (refl, refl)
+
+saved_updated : (which : ℕ → Bool) (w : World) (n : ℕ) (b' : Pool) (k : ℕ)
+    → Inv w
+    → Same ((accrue which w).pools n) b'
+    → Saved (w.pools k) (update (accrue which w).pools n b' k)
+saved_updated which w n b' k I h =
+    at_update {A = Pool} (λ j b. Saved (w.pools j) b) (accrue which w).pools n b' k
+      (saved_same (w.pools n) ((accrue which w).pools n) b' (saved_accrued (which n) w.now (w.pools n) (I.reserve n)) h)
+      λ e. saved_accrued (which k) w.now (w.pools k) (I.reserve k)
+
+-- Every operation but a liquidation: the reserve gets its part of the interest, and nobody takes any of it.
+pub step_reserve : (op : Op) {w w' : World} (k : ℕ)
+    → Inv w
+    → step op w ≡ some w'
+    → liquidation op ≡ false
+    → Saved (w.pools k) (w'.pools k)
+unfolding step supply redeem deposit withdraw borrow repay liquidate mark reflag
+step_reserve open-portfolio {w} k I h quiet = rw (sym (some_injective h)) (saved_idle (w.pools k) (I.reserve k))
+step_reserve (open-stake n) {w} k I h quiet = rw (sym (some_injective h)) (saved_idle (w.pools k) (I.reserve k))
+step_reserve (supplies i a least) {w} k I h quiet =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    rw (sym (some_injective (guard_spec _ s.2).1)) (saved_updated (only s.0.pool) w s.0.pool _ k I (refl, refl))
+step_reserve (redeems i n least) {w} k I h quiet =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    rw (sym (some_injective (guard_spec _ s.2).1)) (saved_updated (only s.0.pool) w s.0.pool _ k I (refl, refl))
+step_reserve (deposits i slot n a) {w} k I h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot n a) _ p.2 in
+    rw (sym (some_injective (guard_spec _ held.2).1)) (saved_idle (w.pools k) (I.reserve k))
+step_reserve (borrows i slot n a) {w} k I h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let debts = bind_spec (put p.0.debts slot n _) _ p.2 in
+    rw (sym (some_injective (guard_spec _ debts.2).1))
+      (saved_updated (λ j. owed-by p.0 j || only n j) w n _ k I (refl, refl))
+step_reserve (withdraws i slot a) {w} k I h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1)) (saved_accrued (owed-by p.0 k) w.now (w.pools k) (I.reserve k))
+step_reserve (repays i slot limit) {w} k I h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    let b : Pool = (accrue (only e.0.asset) w).pools e.0.asset in
+    let r : Payment = pay b.index e.0.amount limit in
+    let d : Pool = dropDebt p.0.flag r.cleared b in
+    rw (sym (some_injective (guard_spec _ e.2).1))
+      (saved_updated (only e.0.asset) w e.0.asset _ k I
+        (same_dropped p.0.flag r.cleared (d.cash + r.cost) d.room (d.vault + r.cost) b))
+step_reserve (liquidates i dslot cslot limit least) k I h quiet = absurd grind
+step_reserve (marks i fl) {w} k I h quiet =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let b : Pool = (accrue (owed-by p.0) w).pools k in
+    let n : ℕ = owing k p.0 in
+    rw (sym (some_injective (guard_spec _ p.2).1))
+      (saved_same (w.pools k) b (addDebt fl n (dropDebt p.0.flag n b))
+        (saved_accrued (owed-by p.0 k) w.now (w.pools k) (I.reserve k)) (same_flagged p.0.flag fl n b))
+step_reserve (quote-listing n q) {w} k I h quiet =
+    rw (sym (some_injective h)) (saved_idle (w.pools k) (I.reserve k))
+step_reserve (quote-pool n q) {w} k I h quiet =
+    rw (sym (some_injective h))
+      (at_update {A = Pool} (λ j b. Saved (w.pools j) b) w.pools n _ k (saved_idle (w.pools n) (I.reserve n))
+        λ _. saved_idle (w.pools k) (I.reserve k))
+step_reserve (donate-listing n a) {w} k I h quiet =
+    rw (sym (some_injective h)) (saved_idle (w.pools k) (I.reserve k))
+step_reserve (donate-pool n a) {w} k I h quiet =
+    rw (sym (some_injective h))
+      (at_update {A = Pool} (λ j b. Saved (w.pools j) b) w.pools n _ k (saved_idle (w.pools n) (I.reserve n))
+        λ _. saved_idle (w.pools k) (I.reserve k))
+step_reserve (tick t) {w} k I h quiet =
+    rw (sym (some_injective (guard_spec _ h).1)) (saved_idle (w.pools k) (I.reserve k))
+
+-- The end of a liquidation takes from the reserve what is written off, down to 0, and nothing otherwise.
+pub settle_reserve : (w : World) (i : ℕ) (p : Portfolio) (k : ℕ)
+    → (((settle w i p).pools k).reserve
+        ≡ (w.pools k).reserve - cond (isEmpty p.held) (owing k p * (w.pools k).index) 0)
+      × (((settle w i p).pools k).index ≡ (w.pools k).index)
+unfolding settle writeOff reflag
+settle_reserve w i p k = go (isEmpty p.held)
+  where
+    down : (o old : Bool) (n : ℕ) (b : Pool)
+        → ltb 0 n ≡ o
+        → ((cond o (writeDown old n b) b).reserve ≡ b.reserve - n * b.index)
+          × ((cond o (writeDown old n b) b).index ≡ b.index)
+    down true true n b e = (refl, refl)
+    down true false n b e = (refl, refl)
+    down false old n b e =
+        let none : n ≡ 0 = grind_qf in
+        let nothing : n * b.index ≡ 0 = rw none omega in (omega nothing, refl)
+
+    go : (c : Bool)
+        → (((cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).pools k).reserve
+            ≡ (w.pools k).reserve - cond c (owing k p * (w.pools k).index) 0)
+          × (((cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).pools k).index ≡ (w.pools k).index)
+    go true = down (owed-by p k) p.flag (owing k p) (w.pools k) refl
+    go false = let F = same_flagged p.flag (wantsFlag w p) (owing k p) (w.pools k) in (omega F.0, F.1)
+
+pub liquidate_reserve : {w w' : World} {i dslot cslot limit least : ℕ} (k : ℕ)
+    → Inv w
+    → (L : Liquidated w w' i dslot cslot limit least)
+    → let w1 : World = accrue (owed-by L.p) w in
+      let p' : Portfolio = after-liquidation w1 L.p dslot L.d cslot L.c L.t in
+      (w'.pools k).reserve
+        ≡ savedAt (w.pools k) (w'.pools k).index - cond (isEmpty p'.held) (owing k p' * (w'.pools k).index) 0
+liquidate_reserve {w = w0} {w'} {i} {dslot} {cslot} k I L =
+    let w : World = accrue (owed-by L.p) w0 in
+    let b : Pool = w.pools L.d.asset in
+    let r : Payment = pay b.index L.d.amount L.t.most in
+    let d : Pool = dropDebt L.p.flag r.cleared b in
+    let w1 : World = traded w L.p dslot L.d L.c L.t in
+    let p' : Portfolio = after-liquidation w L.p dslot L.d cslot L.c L.t in
+    let before : Saved (w0.pools k) (w1.pools k) =
+      saved_updated (owed-by L.p) w0 L.d.asset _ k I 
+        (same_dropped L.p.flag r.cleared (d.cash + r.cost) d.room (d.vault + r.cost) b) in
+    let after = settle_reserve w1 i p' k in
+    rw L.result (whole (w1.pools k) ((settle w1 i p').pools k) (w0.pools k) (owing k p') (isEmpty p'.held) before after.0 after.1)
+  where
+    whole : (b1 b2 b : Pool) (n : ℕ) (c : Bool)
+        → Saved b b1
+        → b2.reserve ≡ b1.reserve - cond c (n * b1.index) 0
+        → b2.index ≡ b1.index
+        → b2.reserve ≡ savedAt b b2.index - cond c (n * b2.index) 0
+    whole b1 b2 b n c before after same =
+        after
+          ∙ ap (λ m. m - cond c (n * b1.index) 0) (before ∙ ap (savedAt b) (sym same))
+          ∙ ap (λ i. savedAt b b2.index - cond c (n * i) 0) (sym same)
+
+-- How much accrual puts in. The largest reserve, 2^122, is never in the way: for all that a pool can have and be
+-- owed, `savedAt` is a plain sum. What it adds is less than `cut` of the interest by `cut` units of 1 / ONE of an
+-- atom at most.
+pub savings_exact : {w : World} (k index : ℕ)
+    → Sized w
+    → index ≤ MAX-INDEX
+    → let b : Pool = w.pools k in
+      let paid : ℕ = b.performing * (index - b.index) in
+      let part : ℕ = paid / BPS * b.cut in
+      (savedAt b index ≡ b.reserve + part) × (part * BPS ≤ paid * b.cut) × (paid * b.cut ≤ (part + b.cut) * BPS)
+unfolding savedAt grossBook
+savings_exact {w} k index S le =
+    let b : Pool = w.pools k in
+    let paid : ℕ = b.performing * (index - b.index) in
+    let R = S.inv.reserve k in
+    let cash : b.cash ≤ U64MAX = le_trans (S.inv.cash k) (S.vault k) in
+    let owed : debtShares b * b.index ≤ MAX-DEBT * MAX-INDEX =
+      le_trans (mul-le-mul_right b.index (S.debt k)) (mul-le-mul_left MAX-DEBT (S.inv.to-max k)) in
+    let grows : paid ≤ MAX-DEBT * MAX-INDEX =
+      le_trans (mul-le-mul_right (index - b.index) some-of) (mul-le-mul_left MAX-DEBT up) in
+    let part : paid / BPS * b.cut ≤ paid / BPS * 5000 = mul-le-mul_left (paid / BPS) R.cut in
+    let K = kept_part paid b.cut in
+    (omega (R.backed, cash, owed, part, grows), K.0, K.1)
+  where
+    up : index - (w.pools k).index ≤ MAX-INDEX
+    up = omega le
+
+    some-of : (w.pools k).performing ≤ MAX-DEBT
+    some-of = omega (S.debt k)
+
+-- A write-off that the reserve covers, of debts that had a flag, costs no lender anything: neither value of a
+-- share falls.
+pub covered_loss : {w w' : World} {i dslot cslot limit least : ℕ} (k : ℕ)
+    → Inv w
+    → (L : Liquidated w w' i dslot cslot limit least)
+    → L.p.flag ≡ true
+    → let w1 : World = traded (accrue (owed-by L.p) w) L.p dslot L.d L.c L.t in
+      let p' : Portfolio = after-liquidation (accrue (owed-by L.p) w) L.p dslot L.d cslot L.c L.t in
+      owing k p' * (w1.pools k).index ≤ (w1.pools k).reserve
+    → Keeps entryBook (w.pools k) 0 (w'.pools k) × Keeps exitBook (w.pools k) 0 (w'.pools k)
+covered_loss {w} {w'} {i} {dslot} {cslot} k I L f enough =
+    let w1 : World = traded (accrue (owed-by L.p) w) L.p dslot L.d L.c L.t in
+    let p' : Portfolio = after-liquidation (accrue (owed-by L.p) w) L.p dslot L.d cslot L.c L.t in
+    let entry = (liquidate_fair I L).2 k in
+    let exit = liquidate_exit I L k in
+    (none entryBook (w.pools k) (w'.pools k) (written-off w1 p' k) entry (nothing (isEmpty p'.held) enough),
+      none exitBook (w.pools k) (w'.pools k) (exit-loss w1 p' k) exit (flagged (isEmpty p'.held || wantsFlag w1 p') f))
+  where
+    nothing : {x y : ℕ} (c : Bool) → x ≤ y → cond c (x - y) 0 ≡ 0
+    nothing true h = omega
+    nothing false h = refl
+
+    flagged : {fl : Bool} {n : ℕ} (c : Bool) → fl ≡ true → cond c (cond fl 0 n) 0 ≡ 0
+    flagged true is = rw is refl
+    flagged false is = refl
+
+    none : (book : Pool → ℕ) (b b' : Pool) (loss : ℕ) → Keeps book b loss b' → loss ≡ 0 → Keeps book b 0 b'
+    none book b b' loss h z = omega (h, ap (λ n. (book b' + n) * b.shares) z)

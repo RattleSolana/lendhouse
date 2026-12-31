@@ -1,0 +1,48 @@
+-- One step of the model, as numbers. `compare.py` adds the questions.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Loaded use Text
+from Rattle.assembler.specs.Machine use load
+from SolanaMachine.Machine use
+    Core, Outcome, Saved, asks, bytes_after, ends, fails, goes, outcome, system_call_of, unknown
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+
+look_up : List (ℕ × ℕ) → (address : ℕ) → ℕ
+look_up [] _ = 0
+look_up (first ∷ rest) address = cond (eqb address first.0) first.1 (look_up rest address)
+
+each : List (ℕ × ℕ) → (ℕ → ℕ) → List ℕ
+each [] _ = []
+each (first ∷ rest) f = f first.0 ∷ each rest f
+
+saved : (back : ℕ) → List ℕ → Saved
+saved back registers = record { register = λ r. get_or registers r 0; back = back }
+
+text_with : (pc first second : ℕ) → Text
+text_with pc first second at =
+    cond (leb pc at && ltb at (pc + 16))
+      (some ((first + 2 ^ 64 * second) / 256 ^ (at - pc) % 256)) none
+
+all_registers : (ℕ → ℕ) → List ℕ
+all_registers r = [ r 0, r 1, r 2, r 3, r 4, r 5, r 6, r 7, r 8, r 9 ]
+
+as_numbers : List (ℕ × ℕ) → Core → Outcome → List ℕ
+as_numbers near _ (goes next s) = 0 ∷ next ∷ (all_registers s.register ++ each near s.bytes)
+as_numbers near s (asks hash next) =
+    1 ∷ next ∷ (all_registers s.register ++ each near (bytes_after (system_call_of hash) s))
+as_numbers _ _ (ends result) = [ 2, result ]
+as_numbers _ _ fails = [ 3 ]
+as_numbers _ _ unknown = [ 4 ]
+
+after : (pc first second : ℕ) → List ℕ → List Saved → List (ℕ × ℕ) → List ℕ
+after pc first second registers calls near =
+    let s : Core = record {
+      register = λ r. get_or registers r 0;
+      calls = calls;
+      bytes = look_up near;
+    } in
+    as_numbers near s (outcome (text_with pc first second) pc s)

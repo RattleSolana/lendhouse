@@ -1,0 +1,114 @@
+-- The three system calls that have a routine
+
+from Prim.Native.String use String
+from RattleDenotation.Platform use SystemCall
+from RattleCallTable.Abi.Sysno use Sysno
+from RattleCallTable.Linux.External.Signature use inCounted, int, long, outReceived, wide
+from RattleLanguage.Options use all, any, bind, find, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLinux.Proofs use as_computed, call_of, computed
+from RattleLinux.Row use Row, row
+from RattleLinux.SystemCalls use linux_calls, same_name
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Code use Code
+from RattleMini.Control use routine_named
+from Solana.Platform use routine_code
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextEquality use path_by_compare
+
+abbrev pub reads_row : Row
+reads_row = row "pread64" Sysno.pread64 17 wide [ int, outReceived 2, long, long ]
+
+abbrev pub writes_row : Row
+writes_row = row "pwrite64" Sysno.pwrite64 18 wide [ int, inCounted 2, long, long ]
+
+abbrev pub asks_row : Row
+asks_row = row "write" Sysno.write 1 wide [ int, inCounted 2, long ]
+
+-- A name that Rattle knows and that has a routine
+pub data IsServed : String → SystemCall → Type 0 where
+  reads : IsServed "pread64" (call_of reads_row)
+  writes : IsServed "pwrite64" (call_of writes_row)
+  asks : IsServed "write" (call_of asks_row)
+
+abbrev three : List String
+three = [ "pread64", "pwrite64", "write" ]
+
+abbrev has_routine : String → Bool
+has_routine name = is_some (routine_code (routine_named name))
+
+abbrev passes : String × SystemCall → Bool
+passes it = not (has_routine it.0) || any (same_name it.0) three
+
+all_pass : all passes computed ≡ true
+unfolding routine_code RattleMini.Linker.Directory.same_item RattleMini.Linker.Directory.compare_items Rattle.base.specs.Item.child_id
+all_pass = refl
+
+one_name : (a b : String) → same_name a b ≡ true → a ≡ b
+one_name a b same = path_by_compare a b (grind_qf only same)
+
+calls_of_three : (name : String) (call : SystemCall)
+    → any (same_name name) three ≡ true
+    → linux_calls name ≡ some call
+    → IsServed name call
+calls_of_three name call one_of found =
+    by_name (same_name name "pread64") (same_name name "pwrite64") (same_name name "write") refl refl refl one_of
+  where
+    known : (own : String) (wanted : SystemCall)
+        → bind (find (λ (it : String × SystemCall). same_name it.0 own) computed) (λ it. some it.1) ≡ some wanted
+        → name ≡ own
+        → wanted ≡ call
+    known own wanted is same =
+        some-injective _ _ (sym is ∙ as_computed own ∙ ap linux_calls (sym same) ∙ found)
+
+    served : (own : String) (wanted : SystemCall)
+        → bind (find (λ (it : String × SystemCall). same_name it.0 own) computed) (λ it. some it.1) ≡ some wanted
+        → same_name name own ≡ true
+        → IsServed own wanted
+        → IsServed name call
+    served own wanted is test it =
+        let same = one_name name own test in
+        subst (IsServed name) (known own wanted is same) (subst (λ it. IsServed it wanted) (sym same) it)
+
+    by_name : (first second third : Bool)
+        → same_name name "pread64" ≡ first
+        → same_name name "pwrite64" ≡ second
+        → same_name name "write" ≡ third
+        → first || (second || (third || false)) ≡ true
+        → IsServed name call
+    by_name true _ _ same _ _ _ = served "pread64" (call_of reads_row) refl same reads
+    by_name false true _ _ same _ _ = served "pwrite64" (call_of writes_row) refl same writes
+    by_name false false true _ _ same _ = served "write" (call_of asks_row) refl same asks
+    by_name false false false _ _ _ never = absurd (cc only never)
+
+found_passes : (name : String) (list : List (String × SystemCall)) (it : String × SystemCall)
+    → all passes list ≡ true
+    → find (λ (own : String × SystemCall). same_name own.0 name) list ≡ some it
+    → (same_name it.0 name ≡ true) × (passes it ≡ true)
+found_passes _ [] _ _ never = absurd (cc only never)
+found_passes name (first ∷ rest) it each found =
+    by_test (same_name first.0 name)
+      (λ is_it.
+        let same = some-injective _ _ (rw is_it at found) in
+        rw (← same) (is_it, grind_qf only each))
+      λ differs. found_passes name rest it (grind_qf only each) (rw differs at found)
+
+either_way : (a b : Bool) → not a || b ≡ true → a ≡ true → b ≡ true
+either_way true _ passes _ = passes
+either_way false _ _ never = absurd (cc only never)
+
+pub is_served : (name : String) (call : SystemCall) (code : Code)
+    → linux_calls name ≡ some call
+    → routine_code (routine_named name) ≡ some code
+    → IsServed name call
+is_served name call code found has_code =
+    let (it, is_there, _) = bind_found _ _ (as_computed name ∙ found) in
+    let (same, passed) = found_passes name computed it all_pass is_there in
+    let is_it : it.0 ≡ name = one_name it.0 name same in
+    let served : is_some (routine_code (routine_named name)) ≡ true = rw has_code refl in
+    let one_of =
+      subst (λ own. not (has_routine own) || any (same_name own) three ≡ true) is_it passed in
+    calls_of_three name call (either_way _ _ one_of served) found

@@ -1,0 +1,329 @@
+-- The books of a pool, §4 of docs/kernel.md, and what each change does to them. All are in atoms
+-- times ONE. `Reserved` is property 12 for one pool.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from lendhouse.Spec use
+    BPS, MAX-INDEX, MAX-RESERVE, ONE, Pool, Quote, accruePool, addDebt, dropDebt, entryBook, exitBook, grossBook,
+    nextIndex, savedAt, sureBook, writeDown
+from native.Nat use add-mul, div-mul-le_self, le_trans, mul-add, mul-le-mul_left, mul-le-mul_right
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- The reserve is no more than what the pool has and is owed.
+pub record Reserved (b : Pool) : Type 0 where
+  pub cut : b.cut ≤ 5000
+  pub small : b.reserve ≤ MAX-RESERVE
+  pub backed : b.reserve ≤ grossBook b
+
+pub exit_le_entry : (b : Pool) → exitBook b ≤ entryBook b
+unfolding exitBook
+exit_le_entry b = omega
+
+pub nothing_flagged : (b : Pool) → b.flagged ≡ 0 → exitBook b ≡ entryBook b
+unfolding exitBook entryBook grossBook sureBook
+nothing_flagged b none = omega (ap (λ n. (b.performing + n) * b.index) none)
+
+-- Neither value goes below 0.
+pub whole_books : (b : Pool)
+    → Reserved b
+    → (entryBook b + b.reserve ≡ grossBook b)
+      × (exitBook b + (b.reserve - b.flagged * b.index) ≡ sureBook b)
+unfolding exitBook entryBook grossBook sureBook
+whole_books b R = (omega R.backed, omega (R.backed, add-mul b.performing b.flagged b.index))
+
+-- A change that leaves the reserve alone
+same_reserve : (b b' : Pool)
+    → b'.reserve ≡ b.reserve
+    → grossBook b ≤ grossBook b'
+    → sureBook b ≤ sureBook b'
+    → (entryBook b ≤ entryBook b') × (exitBook b ≤ exitBook b')
+unfolding entryBook exitBook
+same_reserve b b' same gross sure = (omega (same, gross), omega (same, gross, sure))
+
+pub still_reserved : (b b' : Pool)
+    → Reserved b
+    → b'.cut ≡ b.cut
+    → b'.reserve ≡ b.reserve
+    → grossBook b ≤ grossBook b'
+    → Reserved b'
+still_reserved b b' R cut same gross = record {
+  cut = omega (R.cut, cut);
+  small = omega (R.small, same);
+  backed = omega (R.backed, same, gross);
+}
+
+pub quote_reserved : (b : Pool) (q : Quote) (v : ℕ) → Reserved b → Reserved (record b { quote = q; vault = v })
+unfolding grossBook
+quote_reserved b q v R = record { cut = R.cut; small = R.small; backed = R.backed }
+
+-- Accrual
+
+-- What a reserve gets is no more than its part of the interest, and less by no more than the rounding.
+pub kept_part : (n cut : ℕ)
+    → (n / BPS * cut * BPS ≤ n * cut) × (n * cut ≤ (n / BPS * cut + cut) * BPS)
+kept_part n cut =
+    let low : n / BPS * BPS * cut ≤ n * cut = mul-le-mul_right cut (div-mul-le_self n BPS) in
+    let high : n * cut ≤ (n / BPS * BPS + BPS) * cut = mul-le-mul_right cut omega in
+    (grind low, grind high)
+
+grown : (b : Pool) (index : ℕ)
+    → b.index ≤ index
+    → b.cut ≤ BPS
+    → let b' : Pool = record b { index = index; reserve = savedAt b index } in
+      let more : ℕ = b.performing * (index - b.index) in
+      (b'.reserve ≤ b.reserve + more)
+        × (grossBook b + more ≤ grossBook b')
+        × (sureBook b + more ≡ sureBook b')
+unfolding savedAt grossBook sureBook
+grown b index up cut =
+    let more : ℕ = b.performing * (index - b.index) in
+    let gap : index ≡ b.index + (index - b.index) = omega up in
+    let part : more / BPS * b.cut ≤ more = le_trans (mul-le-mul_left (more / BPS) cut) (div-mul-le_self more BPS) in
+    let perf : b.performing * index ≡ b.performing * b.index + more =
+      ap (λ i. b.performing * i) gap ∙ mul-add b.performing b.index (index - b.index) in
+    let flag : b.flagged * b.index ≤ b.flagged * index = mul-le-mul_left b.flagged up in
+    (omega part, omega (perf, flag, add-mul b.performing b.flagged b.index, add-mul b.performing b.flagged index),
+      omega perf)
+
+index_up : (b : Pool) (now : ℕ) → b.index ≤ MAX-INDEX → b.index ≤ nextIndex b now
+unfolding nextIndex
+index_up b now le = omega le
+
+pub accrue_books : (c : Bool) (now : ℕ) (b : Pool)
+    → b.index ≤ MAX-INDEX
+    → b.cut ≤ 5000
+    → (entryBook b ≤ entryBook (cond c (accruePool now b) b))
+      × (exitBook b ≤ exitBook (cond c (accruePool now b) b))
+      × ((cond c (accruePool now b) b).shares ≡ b.shares)
+unfolding entryBook exitBook grossBook sureBook
+accrue_books true now b le cut =
+    let g = grown b (nextIndex b now) (index_up b now le) (omega cut) in (omega (g.0, g.1), omega g, refl)
+accrue_books false now b le cut = (omega, omega, refl)
+
+pub accrue_reserved : (c : Bool) (now : ℕ) (b : Pool)
+    → b.index ≤ MAX-INDEX
+    → Reserved b
+    → Reserved (cond c (accruePool now b) b)
+unfolding savedAt grossBook
+accrue_reserved true now b le R = record {
+  cut = R.cut;
+  small = omega;
+  backed =
+      let g = grown b (nextIndex b now) (index_up b now le) (omega R.cut) in omega (g.0, g.1, R.backed);
+}
+accrue_reserved false now b le R = R
+
+-- Lenders
+
+supply_books : (b : Pool) (a n m v : ℕ)
+    → let b' : Pool = record b { cash = b.cash + a; shares = n; room = m; vault = v } in
+      (grossBook b' ≡ grossBook b + a * ONE) × (sureBook b' ≡ sureBook b + a * ONE)
+unfolding grossBook sureBook
+supply_books b a n m v = (omega (add-mul b.cash a ONE), omega (add-mul b.cash a ONE))
+
+-- A pool whose reserve is more than it has can't be, but then a supply is worth less.
+pub entry_supply : (b : Pool) (a n m v : ℕ)
+    → Reserved b
+    → entryBook (record b { cash = b.cash + a; shares = n; room = m; vault = v }) ≡ entryBook b + a * ONE
+unfolding entryBook
+entry_supply b a n m v R = omega (supply_books b a n m v, R.backed)
+
+pub exit_supply : (b : Pool) (a n m v : ℕ)
+    → Reserved b
+    → exitBook (record b { cash = b.cash + a; shares = n; room = m; vault = v }) ≡ exitBook b + a * ONE
+unfolding exitBook entryBook
+exit_supply b a n m v R = omega (supply_books b a n m v, R.backed)
+
+pub supply_reserved : (b : Pool) (a n m v : ℕ)
+    → Reserved b
+    → Reserved (record b { cash = b.cash + a; shares = n; room = m; vault = v })
+supply_reserved b a n m v R = still_reserved b _ R refl refl (omega (supply_books b a n m v).0)
+
+redeem_books : (b : Pool) (out n m v : ℕ)
+    → out ≤ b.cash
+    → let b' : Pool = record b { cash = b.cash - out; shares = n; room = m; vault = v } in
+      (grossBook b' + out * ONE ≡ grossBook b) × (sureBook b' + out * ONE ≡ sureBook b)
+unfolding grossBook sureBook
+redeem_books b out n m v le = (omega le, omega le)
+
+pub entry_redeem : (b : Pool) (out n m v : ℕ)
+    → out ≤ b.cash
+    → entryBook (record b { cash = b.cash - out; shares = n; room = m; vault = v }) ≡ entryBook b - out * ONE
+unfolding entryBook
+entry_redeem b out n m v le = omega (redeem_books b out n m v le)
+
+pub exit_redeem : (b : Pool) (out n m v : ℕ)
+    → out ≤ b.cash
+    → exitBook (record b { cash = b.cash - out; shares = n; room = m; vault = v }) ≡ exitBook b - out * ONE
+unfolding exitBook entryBook
+exit_redeem b out n m v le = omega (redeem_books b out n m v le)
+
+-- Those who leave never take any of the reserve with them.
+pub redeem_reserved : (b : Pool) (out n m v : ℕ)
+    → Reserved b
+    → out ≤ b.cash
+    → out * ONE ≤ exitBook b
+    → Reserved (record b { cash = b.cash - out; shares = n; room = m; vault = v })
+unfolding exitBook entryBook
+redeem_reserved b out n m v R le worth = record {
+  cut = R.cut;
+  small = R.small;
+  backed = omega (redeem_books b out n m v le, R.backed, worth);
+}
+
+-- Borrowers
+
+lent_gross : (b : Pool) (a s m v : ℕ)
+    → a ≤ b.cash
+    → a * ONE ≤ s * b.index
+    → let b' : Pool = record b { cash = b.cash - a; performing = b.performing + s; room = m; vault = v } in
+      (grossBook b ≤ grossBook b') × (sureBook b ≤ sureBook b')
+unfolding grossBook sureBook
+lent_gross b a s m v le worth =
+    (omega (le, worth, add-mul b.performing b.flagged b.index,
+        add-mul (b.performing + s) b.flagged b.index, add-mul b.performing s b.index),
+      omega (le, worth, add-mul b.performing s b.index))
+
+pub lent_books : (b : Pool) (a s m v : ℕ)
+    → a ≤ b.cash
+    → a * ONE ≤ s * b.index
+    → let b' : Pool = record b { cash = b.cash - a; performing = b.performing + s; room = m; vault = v } in
+      (entryBook b ≤ entryBook b') × (exitBook b ≤ exitBook b')
+lent_books b a s m v le worth = let g = lent_gross b a s m v le worth in same_reserve b _ refl g.0 g.1
+
+pub lent_reserved : (b : Pool) (a s m v : ℕ)
+    → Reserved b
+    → a ≤ b.cash
+    → a * ONE ≤ s * b.index
+    → Reserved (record b { cash = b.cash - a; performing = b.performing + s; room = m; vault = v })
+lent_reserved b a s m v R le worth = still_reserved b _ R refl refl (lent_gross b a s m v le worth).0
+
+-- `b` after a payment of `cost` atoms that clears `cleared` shares
+abbrev pub paid-into : Bool → Pool → (cleared cost m v : ℕ) → Pool
+paid-into fl b cleared cost m v = record (dropDebt fl cleared b) {
+  cash = (dropDebt fl cleared b).cash + cost;
+  room = m;
+  vault = v;
+}
+
+-- A payment is worth at least the debt that it clears.
+paid_gross : (fl : Bool) (b : Pool) (cleared cost m v : ℕ)
+    → cleared ≤ cond fl b.flagged b.performing
+    → cleared * b.index ≤ cost * ONE
+    → (grossBook b ≤ grossBook (paid-into fl b cleared cost m v))
+      × (sureBook b ≤ sureBook (paid-into fl b cleared cost m v))
+      × ((paid-into fl b cleared cost m v).reserve ≡ b.reserve)
+      × ((paid-into fl b cleared cost m v).cut ≡ b.cut)
+unfolding grossBook sureBook
+paid_gross true b n c m v le worth =
+    let back : b.flagged - n + n ≡ b.flagged = omega in
+    let parts : (b.flagged - n) * b.index + n * b.index ≡ b.flagged * b.index =
+      omega (add-mul (b.flagged - n) n b.index, ap (λ m. m * b.index) back) in
+    (omega (parts, worth, add-mul b.performing b.flagged b.index,
+        add-mul b.performing (b.flagged - n) b.index), omega, refl, refl)
+paid_gross false b n c m v le worth =
+    let back : b.performing - n + n ≡ b.performing = omega in
+    let parts : (b.performing - n) * b.index + n * b.index ≡ b.performing * b.index =
+      omega (add-mul (b.performing - n) n b.index, ap (λ m. m * b.index) back) in
+    (omega (parts, worth, add-mul b.performing b.flagged b.index,
+        add-mul (b.performing - n) b.flagged b.index), omega (parts, worth), refl, refl)
+
+pub paid_books : (fl : Bool) (b : Pool) (cleared cost m v : ℕ)
+    → cleared ≤ cond fl b.flagged b.performing
+    → cleared * b.index ≤ cost * ONE
+    → (entryBook b ≤ entryBook (paid-into fl b cleared cost m v))
+      × (exitBook b ≤ exitBook (paid-into fl b cleared cost m v))
+paid_books fl b n c m v le worth =
+    let g = paid_gross fl b n c m v le worth in same_reserve b (paid-into fl b n c m v) g.2 g.0 g.1
+
+pub paid_reserved : (fl : Bool) (b : Pool) (cleared cost m v : ℕ)
+    → Reserved b
+    → cleared ≤ cond fl b.flagged b.performing
+    → cleared * b.index ≤ cost * ONE
+    → Reserved (paid-into fl b cleared cost m v)
+paid_reserved fl b n c m v R le worth =
+    let g = paid_gross fl b n c m v le worth in still_reserved b (paid-into fl b n c m v) R g.3 g.2 g.0
+
+-- Flags
+
+moved_gross : (was fl : Bool) (s : ℕ) (b : Pool)
+    → s ≤ cond was b.flagged b.performing
+    → let b' : Pool = addDebt fl s (dropDebt was s b) in
+      (grossBook b' ≡ grossBook b)
+        × (sureBook b ≤ sureBook b' + cond fl (cond was 0 (s * b.index)) 0)
+        × (b'.reserve ≡ b.reserve)
+        × (b'.cut ≡ b.cut)
+unfolding grossBook sureBook
+moved_gross true true s b le =
+    let back : b.flagged - s + s ≡ b.flagged = omega in
+    (omega (ap (λ m. (b.performing + m) * b.index) back), omega, refl, refl)
+moved_gross true false s b le =
+    let back : b.performing + s + (b.flagged - s) ≡ b.performing + b.flagged = omega in
+    (omega (ap (λ m. m * b.index) back), omega (add-mul b.performing s b.index), refl, refl)
+moved_gross false true s b le =
+    let back : b.performing - s + (b.flagged + s) ≡ b.performing + b.flagged = omega in
+    let part : b.performing - s + s ≡ b.performing = omega in
+    (omega (ap (λ m. m * b.index) back),
+      omega (ap (λ m. m * b.index) part, add-mul (b.performing - s) s b.index), refl, refl)
+moved_gross false false s b le =
+    let back : b.performing - s + s ≡ b.performing = omega in
+    (omega (ap (λ m. (m + b.flagged) * b.index) back), omega (ap (λ m. m * b.index) back), refl, refl)
+
+pub moved_books : (was fl : Bool) (s : ℕ) (b : Pool)
+    → s ≤ cond was b.flagged b.performing
+    → (entryBook (addDebt fl s (dropDebt was s b)) ≡ entryBook b)
+      × (exitBook b
+        ≤ exitBook (addDebt fl s (dropDebt was s b)) + cond fl (cond was 0 (s * b.index)) 0)
+unfolding entryBook exitBook
+moved_books was fl s b le =
+    let g = moved_gross was fl s b le in (omega (g.0, g.2), omega (g.0, g.1, g.2))
+
+pub moved_reserved : (was fl : Bool) (s : ℕ) (b : Pool)
+    → s ≤ cond was b.flagged b.performing
+    → Reserved b
+    → Reserved (addDebt fl s (dropDebt was s b))
+moved_reserved was fl s b le R =
+    let g = moved_gross was fl s b le in still_reserved b (addDebt fl s (dropDebt was s b)) R g.3 g.2 (omega g.0)
+
+-- Write-offs
+
+down_gross : (fl : Bool) (s : ℕ) (b : Pool)
+    → s ≤ cond fl b.flagged b.performing
+    → (grossBook (writeDown fl s b) + s * b.index ≡ grossBook b)
+      × (sureBook b ≡ sureBook (writeDown fl s b) + cond fl 0 (s * b.index))
+      × ((writeDown fl s b).reserve ≡ b.reserve - s * b.index)
+      × ((writeDown fl s b).cut ≡ b.cut)
+      × (sureBook b + cond fl (s * b.index) 0 ≤ grossBook b)
+unfolding grossBook sureBook
+down_gross true s b le =
+    let back : b.performing + (b.flagged - s) + s ≡ b.performing + b.flagged = omega in
+    let part : s * b.index ≤ b.flagged * b.index = mul-le-mul_right b.index le in
+    (omega (ap (λ m. m * b.index) back, add-mul (b.performing + (b.flagged - s)) s b.index), omega, refl, refl,
+      omega (part, add-mul b.performing b.flagged b.index))
+down_gross false s b le =
+    let back : b.performing - s + b.flagged + s ≡ b.performing + b.flagged = omega in
+    let part : b.performing - s + s ≡ b.performing = omega in
+    (omega (ap (λ m. m * b.index) back, add-mul (b.performing - s + b.flagged) s b.index),
+      omega (ap (λ m. m * b.index) part, add-mul (b.performing - s) s b.index), refl, refl,
+      omega (add-mul b.performing b.flagged b.index))
+
+-- The reserve pays first, and the lenders pay the rest.
+pub writeDown_books : (fl : Bool) (s : ℕ) (b : Pool)
+    → s ≤ cond fl b.flagged b.performing
+    → entryBook (writeDown fl s b) + (s * b.index - b.reserve) ≡ entryBook b
+unfolding entryBook
+writeDown_books fl s b le = let g = down_gross fl s b le in omega (g.0, g.2)
+
+pub writeDown_exit : (fl : Bool) (s : ℕ) (b : Pool)
+    → s ≤ cond fl b.flagged b.performing
+    → exitBook b ≤ exitBook (writeDown fl s b) + cond fl 0 (s * b.index)
+unfolding exitBook entryBook
+writeDown_exit true s b le = let g = down_gross true s b le in omega (g.0, g.1, g.2, g.4)
+writeDown_exit false s b le = let g = down_gross false s b le in omega (g.0, g.1, g.2)
+
+pub writeDown_reserved : (fl : Bool) (s : ℕ) (b : Pool)
+    → s ≤ cond fl b.flagged b.performing
+    → Reserved b
+    → Reserved (writeDown fl s b)
+writeDown_reserved fl s b le R =
+    let g = down_gross fl s b le in
+    record { cut = omega (g.3, R.cut); small = omega (g.2, R.small); backed = omega (g.0, g.2, R.backed) }

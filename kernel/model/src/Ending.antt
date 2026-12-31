@@ -1,0 +1,595 @@
+-- A flag never stays for good while there is a fresh price for one debt and one kind of collateral. Anyone
+-- can repay the other debts, and then the last one buys at least an atom, however little it is worth.
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb
+from native.List use get_elem?, length, set-set
+from native.Nat use le_trans, le_refl, mul-le-mul_right
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Spec use
+    wholeBurden, BPS, Entry, Listing, Op, PRICE-ONE, Payment, Pool, Portfolio, Terms, U64MAX, World, accrue,
+    allOf, covered, dropDebt, fresh, isEmpty, leave, liquidatable, liquidate, liquidates, mark, mayLiquidate,
+    nextIndex, only, owed-by, owedAt, owing, pay, payIn, reflag, repay, repays, seizure, settle, step,
+    strictPrice, sureCredit, terms, value, wantsFlag, writeOff
+from lendhouse.Arith use div_mono
+from lendhouse.Inv use Inv, accrue_pres
+from lendhouse.Sums use get_set_same, le_sumOf
+from lendhouse.Sizes use length_set
+from lendhouse.Lists use some_injective
+from lendhouse.Ops use
+    Liquidated, after-liquidation, bind_spec, bought, entry_le, guard_spec, liquidate_is, same_quote, seizure_le,
+    traded, wants_owes
+from lendhouse.Health use Valid, covered_is_safe, flag_goes_or_liquidates
+from lendhouse.Isolation use SameSettings, accrue_same, get_set_other, step_settings, valid_same
+from lendhouse.Liquidation use
+    Payable, can_liquidate, finishing, flag_ends, none-asked, offer_limited, offer_stands, unlimited
+from lendhouse.Bounds use Live, MAX-DEBT, debts_are_owed, live_debt, live_inv, live_valid, next, pay_fits
+from lendhouse.Exits use repays_all, without-debt
+from lendhouse.Seen use Edits, step_edits
+
+-- A payment that clears the last debt of a flagged portfolio buys something.
+pub last_debt_buys : (w : World) (p : Portfolio) (dslot : ℕ) (d c : Entry) (t : Terms)
+    → p.flag ≡ true
+    → isEmpty (leave p.debts dslot d (d.amount - (pay (w.pools d.asset).index d.amount t.most).cleared)) ≡ true
+    → 0 < c.amount
+    → 0 < bought w p dslot d c t
+unfolding seizure
+last_debt_buys w p dslot d c t flagged last more =
+    rw (flagged, last) (some-atom _ more)
+  where
+    some-atom : (n : ℕ) {a : ℕ} → 0 < a → 0 < min a (n + (1 - n))
+    some-atom n h = omega h
+
+-- If only the debt `d` is left in the list, what holds of it holds of each.
+only_one : (g : Entry → Bool) (es : List Entry) (slot : ℕ) (d : Entry) (x : ℕ)
+    → get_elem? es slot ≡ some d
+    → isEmpty (leave es slot d x) ≡ true
+    → g d ≡ true
+    → allOf (λ e. eqb e.amount 0 || g e) es ≡ true
+only_one g [] slot d x at last ok = refl
+only_one g (e ∷ es) zero d x at last ok =
+    let is : e ≡ d = some_injective at in
+    let one : g e ≡ true = rw is ok in
+    rw (one, others es (grind last)) (any (eqb e.amount 0))
+  where
+    any : (c : Bool) → (c || true) && true ≡ true
+    any true = refl
+    any false = refl
+
+    others : (es : List Entry) → isEmpty es ≡ true → allOf (λ e. eqb e.amount 0 || g e) es ≡ true
+    others [] h = refl
+    others (e ∷ es) h =
+        let a : eqb e.amount 0 ≡ true = grind h in
+        let b : isEmpty es ≡ true = grind h in
+        rw (a, others es b) refl
+only_one g (e ∷ es) (suc slot) d x at last ok =
+    let a : eqb e.amount 0 ≡ true = grind last in
+    let b : isEmpty (leave es slot d x) ≡ true = grind last in
+    rw (a, only_one g es slot d x at b ok) refl
+
+-- For the last debt a liquidator takes no more than it is worth, with the pool's weight, by its whole last price, and at the listing's
+-- maintenance weight. The one atom can still be worth weight / maintenance times
+-- the debt, which is more than the bonus that a liquidation takes else.
+pub last_atom_within_burden : {w w' : World} {i dslot cslot limit least : ℕ}
+    → Valid w
+    → (L : Liquidated w w' i dslot cslot limit least)
+    → let a : World = accrue (owed-by L.p) w in
+      let l : Listing = w.listings L.c.asset in
+      isEmpty (after-liquidation a L.p dslot L.d cslot L.c L.t).debts ≡ true
+    → value (strictPrice l w.now) (bought a L.p dslot L.d L.c L.t) * l.maintenance / BPS ≤ wholeBurden a L.p
+unfolding mayLiquidate liquidatable covered sureCredit
+last_atom_within_burden {w} {w'} {i} {dslot} {cslot} {limit} V L last =
+    le_trans
+      (le_trans
+        (div_mono BPS (mul-le-mul_right l.maintenance (div_mono PRICE-ONE
+          (mul-le-mul_right (strictPrice l w.now) (seizure_le _ _ _ _ _ _)))))
+        (le_sumOf sure L.p.held cslot L.c L.at-c))
+      (owes (leb (wholeBurden a L.p) (sureCredit a L.p)) refl)
+  where
+    a : World
+    a = accrue (owed-by L.p) w
+
+    l : Listing
+    l = w.listings L.c.asset
+
+    sure : Entry → ℕ
+    sure e = value (strictPrice (w.listings e.asset) w.now) e.amount * (w.listings e.asset).maintenance / BPS
+
+    is-fresh : Entry → Bool
+    is-fresh e = fresh (a.pools e.asset).quote (a.pools e.asset).maxAge w.now
+
+    named : is-fresh L.d ≡ true
+    named =
+        let q = same_quote (owed-by L.p L.d.asset) w.now (w.pools L.d.asset) in
+        rw (q.0, q.1) L.fresh-debt
+
+    -- If the credit were larger, the portfolio would be covered, and nobody may liquidate that.
+    owes : (c : Bool) → leb (wholeBurden a L.p) (sureCredit a L.p) ≡ c → sureCredit a L.p ≤ wholeBurden a L.p
+    owes false e = grind_qf e
+    owes true e =
+        let cov : covered a L.p ≡ true =
+          rw (only_one is-fresh L.p.debts dslot L.d _ L.at-d last named, e) refl in
+        absurd (grind_qf (L.allowed, covered_is_safe (valid_same V (accrue_same (owed-by L.p) w)) L.p cov))
+
+-- Payments of 2^64 - 1 atoms at the same moment into debts of the portfolio `i`, but for the one at `keep`.
+-- Anyone may make them.
+pub data Repaid (i keep : ℕ) (w : World) : World → Type 0 where
+  none-yet : Repaid i keep w w
+  and-then : {w1 w2 : World} (slot : ℕ)
+      → Repaid i keep w w1
+      → (slot ≡ keep → ⊥)
+      → repay w1 i slot U64MAX ≡ some w2
+      → Repaid i keep w w2
+
+-- What such payments leave: the first `n` debts are clear, except for `keep`.
+record Left (w w' : World) (i keep : ℕ) (d : Entry) (p p' : Portfolio) (n : ℕ) : Type 0 where
+  live : Live w'
+  at : get_elem? w'.portfolios i ≡ some p'
+  held : p'.held ≡ p.held
+  flag : p'.flag ≡ true
+  as-many : length p'.debts ≡ length p.debts
+  kept : get_elem? p'.debts keep ≡ some d
+  clear : (j : ℕ) (e : Entry) → j < n → (j ≡ keep → ⊥) → get_elem? p'.debts j ≡ some e → e.amount ≡ 0
+  now : w'.now ≡ w.now
+  listings : w'.listings ≡ w.listings
+  quotes : (k : ℕ) → ((w'.pools k).quote ≡ (w.pools k).quote) × ((w'.pools k).maxAge ≡ (w.pools k).maxAge)
+
+same? : (j k : ℕ) → (j ≡ k) ⊎ (j ≡ k → ⊥)
+same? j k = go (eqb j k) refl
+  where
+    go : (c : Bool) → eqb j k ≡ c → (j ≡ k) ⊎ (j ≡ k → ⊥)
+    go true e = inl (grind_qf e)
+    go false e = inr λ is. absurd (grind_qf (e, is))
+
+not-empty : (es : List Entry) (j : ℕ) (d : Entry) → get_elem? es j ≡ some d → 0 < d.amount → isEmpty es ≡ false
+not-empty [] j d at more = grind at
+not-empty (e ∷ es) zero d at more =
+    let is : e ≡ d = some_injective at in
+    let c : eqb d.amount 0 ≡ false = grind_qf more in
+    rw (is, c) refl
+not-empty (e ∷ es) (suc j) d at more = rw (not-empty es j d at more) (no (eqb e.amount 0))
+  where
+    no : (c : Bool) → c && false ≡ false
+    no true = refl
+    no false = refl
+
+all-clear : (es : List Entry) (keep : ℕ) (d : Entry)
+    → get_elem? es keep ≡ some d
+    → ((j : ℕ) (e : Entry) → j < length es → (j ≡ keep → ⊥) → get_elem? es j ≡ some e → e.amount ≡ 0)
+    → isEmpty (leave es keep d 0) ≡ true
+all-clear es keep d at clear =
+    empties (leave es keep d 0) λ j e lt there. elim (same? j keep) [
+      | inl is ↦
+        let new = get_set_same es keep d (record d { amount = 0 }) at in
+        ap (λ e. e.amount) (some_injective (sym (subst (λ j. get_elem? (leave es keep d 0) j ≡ some e) is there) ∙ new))
+      | inr other ↦
+        clear j e (subst (λ n. j < n) (length_set es keep _) lt) other
+          (sym (get_set_other es keep j (record d { amount = 0 }) λ e. other (sym (some_injective e))) ∙ there)
+    ]
+  where
+    empties : (es : List Entry)
+        → ((j : ℕ) (e : Entry) → j < length es → get_elem? es j ≡ some e → e.amount ≡ 0)
+        → isEmpty es ≡ true
+    empties [] h = refl
+    empties (e ∷ es) h =
+        let a : eqb e.amount 0 ≡ true = grind_qf (h 0 e omega refl) in
+        rw (a, empties es λ j e lt at. h (suc j) e omega at) refl
+
+look : {A : Type 0} (o : Option A) → ((a : A) × (o ≡ some a)) ⊎ (o ≡ none)
+look (some a) = inl (a, refl)
+look none = inr refl
+
+-- A payment changes no price.
+paid_quotes : (w : World) (e : Entry) (r : Payment) (f : Bool) (k : ℕ)
+    → let w' : World = payIn (accrue (only e.asset) w) f e r in
+      ((w'.pools k).quote ≡ (w.pools k).quote) × ((w'.pools k).maxAge ≡ (w.pools k).maxAge)
+paid_quotes w e r f k = go (eqb k e.asset) refl f
+  where
+    b : Pool
+    b = (accrue (only e.asset) w).pools e.asset
+
+    go : (c : Bool)
+        → eqb k e.asset ≡ c
+        → (f : Bool)
+        → let w' : World = payIn (accrue (only e.asset) w) f e r in
+          ((w'.pools k).quote ≡ (w.pools k).quote) × ((w'.pools k).maxAge ≡ (w.pools k).maxAge)
+    go false h f = rw h (refl, refl)
+    go true h f =
+        let is : k ≡ e.asset = grind_qf h in
+        let q = same_quote (only e.asset e.asset) w.now (w.pools e.asset) in
+        rw h (kept f ∙ q.0 ∙ ap (λ k. (w.pools k).quote) (sym is), aged f ∙ q.1 ∙ ap (λ k. (w.pools k).maxAge) (sym is))
+      where
+        kept : (f : Bool) → (dropDebt f r.cleared b).quote ≡ b.quote
+        kept true = refl
+        kept false = refl
+
+        aged : (f : Bool) → (dropDebt f r.cleared b).maxAge ≡ b.maxAge
+        aged true = refl
+        aged false = refl
+
+clear-others : {w : World} {i keep : ℕ} {p : Portfolio} {d : Entry}
+    → Live w
+    → get_elem? w.portfolios i ≡ some p
+    → p.flag ≡ true
+    → get_elem? p.debts keep ≡ some d
+    → 0 < d.amount
+    → (n : ℕ)
+    → (w' : World) × (p' : Portfolio) × Repaid i keep w w' × Left w w' i keep d p p' n
+unfolding step
+clear-others {w} {i} {keep} {p} {d} L at flagged at-d more zero =
+    (w, p, none-yet, record {
+      live = L;
+      at = at;
+      held = refl;
+      flag = flagged;
+      as-many = refl;
+      kept = at-d;
+      clear = λ j e lt _ _. absurd (omega lt);
+      now = refl;
+      listings = refl;
+      quotes = λ k. (refl, refl);
+    })
+clear-others {w} {i} {keep} {p} {d} L at flagged at-d more (suc n) = step-on (clear-others L at flagged at-d more n)
+  where
+    Done : Type 0
+    Done = (w' : World) × (p' : Portfolio) × Repaid i keep w w' × Left w w' i keep d p p' (suc n)
+
+    stay : (w1 : World) (p1 : Portfolio)
+        → Repaid i keep w w1
+        → Left w w1 i keep d p p1 n
+        → ((e : Entry) → (n ≡ keep → ⊥) → get_elem? p1.debts n ≡ some e → e.amount ≡ 0)
+        → Done
+    stay w1 p1 R F nothing = (w1, p1, R, record {
+      live = F.live;
+      at = F.at;
+      held = F.held;
+      flag = F.flag;
+      as-many = F.as-many;
+      kept = F.kept;
+      clear = λ j e lt other there. elim (same? j n) [
+        | inl is ↦ nothing e (λ k. other (is ∙ k)) (subst (λ j. get_elem? p1.debts j ≡ some e) is there)
+        | inr less ↦ F.clear j e (below lt less) other there
+      ];
+      now = F.now;
+      listings = F.listings;
+      quotes = F.quotes;
+    })
+      where
+        below : {j : ℕ} → j < suc n → (j ≡ n → ⊥) → j < n
+        below lt less = grind_qf (lt, less)
+
+    pay-one : (w1 : World) (p1 : Portfolio) (e : Entry)
+        → Repaid i keep w w1
+        → Left w w1 i keep d p p1 n
+        → (n ≡ keep → ⊥)
+        → get_elem? p1.debts n ≡ some e
+        → 0 < e.amount
+        → Done
+    pay-one w1 p1 e R F other at-e owes =
+        let ok = repays_all i n p1 e F.live F.at at-e owes in
+        (_, without-debt p1 n e, and-then n R other ok, record {
+          live = next (repays i n U64MAX) F.live ok;
+          at = get_set_same w1.portfolios i p1 _ F.at;
+          held = F.held;
+          flag = rw (F.flag, not-empty (leave p1.debts n e 0) keep d still more) refl;
+          as-many = length_set p1.debts n _ ∙ F.as-many;
+          kept = still;
+          clear = λ j x lt out there. elim (same? j n) [
+            | inl is ↦
+              let new = get_set_same p1.debts n e (record e { amount = 0 }) at-e in
+              ap (λ e. e.amount)
+                (some_injective (sym (subst (λ j. get_elem? (leave p1.debts n e 0) j ≡ some x) is there) ∙ new))
+            | inr less ↦
+              F.clear j x (grind_qf (lt, less)) out
+                (sym (get_set_other p1.debts n j (record e { amount = 0 }) λ e. less (sym (some_injective e))) ∙ there)
+          ];
+          now = F.now;
+          listings = F.listings;
+          quotes = λ k.
+            let q = paid_quotes w1 e (record { cleared = e.amount; cost = owedAt (nextIndex (w1.pools e.asset) w1.now) e.amount })
+              p1.flag k in
+            (q.0 ∙ (F.quotes k).0, q.1 ∙ (F.quotes k).1);
+        })
+      where
+        still : get_elem? (leave p1.debts n e 0) keep ≡ some d
+        still = get_set_other p1.debts n keep (record e { amount = 0 }) (λ e. other (some_injective e)) ∙ F.kept
+
+    step-on : (w' : World) × (p' : Portfolio) × Repaid i keep w w' × Left w w' i keep d p p' n → Done
+    step-on (w1, p1, R, F) = elim (look (get_elem? p1.debts n)) [
+      | inr none-there ↦ stay w1 p1 R F λ e _ there. absurd (grind_qf (none-there, there))
+      | inl (e, there) ↦ elim (same? n keep) [
+          | inl is ↦ stay w1 p1 R F λ e other _. absurd (other is)
+          | inr other ↦ go w1 p1 R F e there other e.amount refl
+        ]
+    ]
+      where
+        go : (w1 : World) (p1 : Portfolio)
+            → Repaid i keep w w1
+            → Left w w1 i keep d p p1 n
+            → (e : Entry)
+            → get_elem? p1.debts n ≡ some e
+            → (n ≡ keep → ⊥)
+            → (a : ℕ)
+            → e.amount ≡ a
+            → Done
+        go w1 p1 R F e there other zero z =
+            stay w1 p1 R F λ x _ at-x. ap (λ e. e.amount) (some_injective (sym at-x ∙ there)) ∙ z
+        go w1 p1 R F e there other (suc a) z = pay-one w1 p1 e R F other there (rw z omega)
+
+settled_flag : (w : World) (i : ℕ) (p p' : Portfolio)
+    → get_elem? w.portfolios i ≡ some p
+    → isEmpty p'.debts ≡ true
+    → (p2 : Portfolio) × (get_elem? (settle w i p').portfolios i ≡ some p2) × (p2.flag ≡ false)
+unfolding settle writeOff reflag wantsFlag
+settled_flag w i p p' at none-owed = rw none-owed (go (isEmpty p'.held))
+  where
+    go : (c : Bool)
+        → (p2 : Portfolio)
+          × (get_elem? (cond c (writeOff w i p') (reflag w i p' false)).portfolios i ≡ some p2)
+          × (p2.flag ≡ false)
+    go true = (_, get_set_same w.portfolios i p _ at, refl)
+    go false = (_, get_set_same w.portfolios i p _ at, refl)
+
+marked_flag : {w w' : World} {i : ℕ}
+    → mark w i false ≡ some w'
+    → (p2 : Portfolio) × (get_elem? w'.portfolios i ≡ some p2) × (p2.flag ≡ false)
+unfolding mark reflag
+marked_flag {w} {w'} {i} h =
+    let (p, at, run) = bind_spec (get_elem? w.portfolios i) _ h in
+    let is = some_injective (guard_spec _ run).1 in
+    (_, subst (λ w'. get_elem? w'.portfolios i ≡ some (record p { flag = false })) is (get_set_same w.portfolios i p _ at),
+      refl)
+
+-- Payments of up to 2^64 - 1 atoms at the same moment into one debt, for one kind of collateral. Anyone may make
+-- them. Each pays the whole debt, or no more than what is enough.
+pub data Sold (i dslot cslot : ℕ) (w : World) : World → Type 0 where
+  none-sold : Sold i dslot cslot w w
+  then-sold : {w1 w2 : World}
+      → Sold i dslot cslot w w1
+      → liquidate w1 i dslot cslot U64MAX 0 ≡ some w2
+      → Sold i dslot cslot w w2
+
+-- That only the debt at `dslot` is left of a portfolio with a flag, and that both prices are fresh
+record Alone (w : World) (i dslot cslot : ℕ) (p : Portfolio) (d c : Entry) : Type 0 where
+  live : Live w
+  at : get_elem? w.portfolios i ≡ some p
+  flag : p.flag ≡ true
+  at-d : get_elem? p.debts dslot ≡ some d
+  at-c : get_elem? p.held cslot ≡ some c
+  owes : 0 < d.amount
+  holds : 0 < c.amount
+  only-one : isEmpty (leave p.debts dslot d 0) ≡ true
+  fresh-d : fresh (w.pools d.asset).quote (w.pools d.asset).maxAge w.now ≡ true
+  fresh-c : fresh (w.listings c.asset).quote (w.listings c.asset).maxAge w.now ≡ true
+
+-- Such a flag ends after one or more payments, or once anybody asks. Each payment that doesn't end it leaves less
+-- of the debt, and some of the collateral.
+abbrev Flagless : World → ℕ → Type 0
+Flagless w i = (p : Portfolio) × (get_elem? w.portfolios i ≡ some p) × (p.flag ≡ false)
+
+abbrev Over : World → ℕ → ℕ → ℕ → Type 0
+Over w i dslot cslot =
+    (w1 w2 : World) × Sold i dslot cslot w w1 × ((w1 ≡ w2) ⊎ (mark w1 i false ≡ some w2)) × Flagless w2 i
+
+sold-first : {i dslot cslot : ℕ} {w w1 w2 : World}
+    → liquidate w i dslot cslot U64MAX 0 ≡ some w1
+    → Sold i dslot cslot w1 w2
+    → Sold i dslot cslot w w2
+sold-first ok none-sold = then-sold none-sold ok
+sold-first ok (then-sold before last) = then-sold (sold-first ok before) last
+
+-- After a payment that leaves some of the collateral, the portfolio has the flag that `wantsFlag` says.
+kept_flag : (w : World) (i : ℕ) (p p' : Portfolio)
+    → get_elem? w.portfolios i ≡ some p
+    → isEmpty p'.held ≡ false
+    → get_elem? (settle w i p').portfolios i ≡ some (record p' { flag = wantsFlag w p' })
+unfolding settle reflag
+kept_flag w i p p' at some-left = rw some-left (get_set_same w.portfolios i p _ at)
+
+-- That such a flag ends if at most `n` of the debt is left
+abbrev Ends : (i dslot cslot n : ℕ) → Type 0
+Ends i dslot cslot n =
+    (w : World) (p : Portfolio) (d c : Entry)
+    → d.amount ≤ n
+    → Alone w i dslot cslot p d c
+    → Over w i dslot cslot
+
+alone_step : (i dslot cslot n : ℕ) → Ends i dslot cslot n → Ends i dslot cslot (suc n)
+unfolding step
+alone_step i dslot cslot n shorter w p d c small A = go (covered a p) refl
+  where
+    a : World
+    a = accrue (owed-by p) w
+
+    I : Inv a
+    I = accrue_pres (owed-by p) w (live_inv A.live)
+
+    V : Valid a
+    V = valid_same (live_valid A.live) (accrue_same (owed-by p) w)
+
+    fits : d.amount ≤ MAX-DEBT
+    fits =
+        omega (entry_le p.debts dslot d A.at-d, le_sumOf (owing d.asset) w.portfolios i p A.at,
+          debts_are_owed (live_inv A.live) d.asset, live_debt A.live d.asset)
+
+    all : (pay (a.pools d.asset).index d.amount U64MAX).cleared ≡ d.amount
+    all =
+        ap (λ r. r.cleared)
+          (pay_fits (a.pools d.asset).index d.amount U64MAX (I.from-one d.asset) (I.to-max d.asset) fits (le_refl _)).2
+
+    free : Terms
+    free = unlimited a p d c U64MAX
+
+    last : isEmpty (leave p.debts dslot d (d.amount - (pay (a.pools d.asset).index d.amount U64MAX).cleared)) ≡ true
+    last = let nothing : d.amount - d.amount ≡ 0 = omega in rw (all, nothing) A.only-one
+
+    fresh-d : fresh (a.pools d.asset).quote (a.pools d.asset).maxAge w.now ≡ true
+    fresh-d = let q = same_quote (owed-by p d.asset) w.now (w.pools d.asset) in rw (q.0, q.1) A.fresh-d
+
+    go : (b : Bool) → covered a p ≡ b → Over w i dslot cslot
+    go true cov =
+        let (w2, ok) = (flag_ends w i p (live_valid A.live) (live_inv A.live) A.at A.flag).0 cov in
+        (w, w2, none-sold, inr ok, marked_flag ok)
+    go false off = paid (offer_limited V I offer)
+      where
+        offer : Payable a p dslot d c free
+        offer = record {
+          allowed = elim (flag_goes_or_liquidates a p A.flag) [
+            | inl cov ↦ absurd (grind_qf (cov, off))
+            | inr m ↦ m
+          ];
+          fresh-debt = fresh-d;
+          fresh-held = A.fresh-c;
+          pays = rw all A.owes;
+          buys = last_debt_buys a p dslot d c free A.flag last A.holds;
+          leaves = finishing {b = a.pools d.asset} (inl all);
+        }
+
+        t : Terms
+        t = terms a p d c U64MAX
+
+        made : (w' : World) × (liquidate w i dslot cslot U64MAX 0 ≡ some w')
+        made = can_liquidate w i dslot cslot U64MAX 0 p d c A.at A.at-d A.at-c (offer_stands V I offer) none-asked
+
+        w' : World
+        w' = made.0
+
+        p' : Portfolio
+        p' = after-liquidation a p dslot d cslot c t
+
+        result : w' ≡ settle (traded a p dslot d c t) i p'
+        result =
+            let M = liquidate_is i dslot cslot U64MAX 0 made.1 in
+            let same-p : M.p ≡ p = some_injective (sym M.at-p ∙ A.at) in
+            let same-d : M.d ≡ d =
+              some_injective (sym M.at-d ∙ subst (λ q. get_elem? q.debts dslot ≡ some d) (sym same-p) A.at-d) in
+            let same-c : M.c ≡ c =
+              some_injective (sym M.at-c ∙ subst (λ q. get_elem? q.held cslot ≡ some c) (sym same-p) A.at-c) in
+            let same-t : M.t ≡ t = M.t-is ∙ rw (same-p, same-d, same-c) refl in
+            M.result ∙ rw (same-p, same-d, same-c, same-t) refl
+
+        done : Flagless w' i → Over w i dslot cslot
+        done none-left = (w', w', then-sold none-sold made.1, inl refl, none-left)
+
+        paid : (t ≡ free) ⊎ (Payable a p dslot d c t × (bought a p dslot d c t < c.amount)) → Over w i dslot cslot
+        paid (inl same) =
+            let empty : isEmpty p'.debts ≡ true = rw same last in
+            done (subst (λ w. Flagless w i) (sym result) (settled_flag (traded a p dslot d c t) i p p' A.at empty))
+        paid (inr (y, some-left)) = next-one (wantsFlag (traded a p dslot d c t) p') refl
+          where
+            cleared-some : ℕ
+            cleared-some = (pay (a.pools d.asset).index d.amount t.most).cleared
+
+            d' : Entry
+            d' = record d { amount = d.amount - cleared-some }
+
+            c' : Entry
+            c' = record c { amount = c.amount - bought a p dslot d c t }
+
+            at-c' : get_elem? p'.held cslot ≡ some c'
+            at-c' = get_set_same p.held cslot c c' A.at-c
+
+            at-d' : get_elem? p'.debts dslot ≡ some d'
+            at-d' = get_set_same p.debts dslot d d' A.at-d
+
+            at' : get_elem? w'.portfolios i ≡ some (record p' { flag = wantsFlag (traded a p dslot d c t) p' })
+            at' =
+                rw result
+                  (kept_flag (traded a p dslot d c t) i p p' A.at (not-empty p'.held cslot c' at-c' (omega some-left)))
+
+            with-flag : Bool → Option Portfolio
+            with-flag f = some (record p' { flag = f })
+
+            next-one : (f : Bool) → wantsFlag (traded a p dslot d c t) p' ≡ f → Over w i dslot cslot
+            next-one false is = done (record p' { flag = false }, at' ∙ ap with-flag is, refl)
+            next-one true is =
+                let (w1, w2, sold, end, none-left) = shorter w' (record p' { flag = true }) d' c' (omega (small, y.pays)) again in
+                (w1, w2, sold-first made.1 sold, end, none-left)
+              where
+                op : Op
+                op = liquidates i dslot cslot U64MAX 0
+
+                S : SameSettings w w'
+                S = step_settings op made.1
+
+                E : (which : ℕ → Bool) × Edits w w' which op
+                E = step_edits op refl made.1
+
+                owes' : 0 < d'.amount
+                owes' = some-of d'.amount refl
+                  where
+                    some-of : (m : ℕ) → d'.amount ≡ m → 0 < m
+                    some-of zero z =
+                        let empty : isEmpty p'.debts ≡ true = rw z A.only-one in
+                        absurd (grind_qf (is, wants_owes (traded a p dslot d c t) p' is, empty))
+                    some-of (suc m) z = omega
+
+                again : Alone w' i dslot cslot (record p' { flag = true }) d' c'
+                again = record {
+                  live = next op A.live made.1;
+                  at = at' ∙ ap with-flag is;
+                  flag = refl;
+                  at-d = at-d';
+                  at-c = at-c';
+                  owes = owes';
+                  holds = omega some-left;
+                  only-one = rw (set-set p.debts dslot d' (record d { amount = 0 })) A.only-one;
+                  fresh-d =
+                      let q = same_quote (E.0 d.asset) w.now (w.pools d.asset) in
+                      rw ((E.1.pools d.asset).quote, (S.pool d.asset).maxAge, E.1.now, q.0) A.fresh-d;
+                  fresh-c = rw (E.1.listings c.asset, (S.listing c.asset).maxAge, E.1.now) A.fresh-c;
+                }
+
+alone_ends : (i dslot cslot n : ℕ) (w : World) (p : Portfolio) (d c : Entry)
+    → d.amount ≤ n
+    → Alone w i dslot cslot p d c
+    → Over w i dslot cslot
+alone_ends i dslot cslot zero w p d c small A = absurd (omega (small, A.owes))
+alone_ends i dslot cslot (suc n) w p d c small A =
+    alone_step i dslot cslot n (alone_ends i dslot cslot n) w p d c small A
+
+-- Somebody can end each flag at once, if the prices of a debt and of a kind of collateral are fresh. They repay the
+-- other debts. Then they liquidate the portfolio for the one that is left until the flag goes, or the portfolio is
+-- covered, and anyone may clear it. Nothing here asks what an atom is worth, nor whether the pools are closed. That it
+-- pays is another matter. Whoever repays the others gets nothing for those, and nothing at all if the portfolio is covered then.
+pub flag_can_end : {w : World} {i dslot cslot : ℕ} {p : Portfolio} {d c : Entry}
+    → Live w
+    → get_elem? w.portfolios i ≡ some p
+    → p.flag ≡ true
+    → get_elem? p.debts dslot ≡ some d
+    → get_elem? p.held cslot ≡ some c
+    → 0 < d.amount
+    → 0 < c.amount
+    → fresh (w.pools d.asset).quote (w.pools d.asset).maxAge w.now ≡ true
+    → fresh (w.listings c.asset).quote (w.listings c.asset).maxAge w.now ≡ true
+    → (w1 w2 w3 : World)
+      × Repaid i dslot w w1
+      × Sold i dslot cslot w1 w2
+      × ((w2 ≡ w3) ⊎ (mark w2 i false ≡ some w3))
+      × (p3 : Portfolio)
+      × (get_elem? w3.portfolios i ≡ some p3)
+      × (p3.flag ≡ false)
+flag_can_end {w} {i} {dslot} {cslot} {p} {d} {c} L at flagged at-d at-c more there fd fc =
+    let (w1, p1, R, F) = clear-others L at flagged at-d more (length p.debts) in
+    let o = alone_ends i dslot cslot d.amount w1 p1 d c (le_refl _) (alone w1 p1 F) in
+    (w1, o.0, o.1, R, o.2, o.3, o.4.0, o.4.1, o.4.2)
+  where
+    alone : (w1 : World) (p1 : Portfolio)
+        → Left w w1 i dslot d p p1 (length p.debts)
+        → Alone w1 i dslot cslot p1 d c
+    alone w1 p1 F = record {
+      live = F.live;
+      at = F.at;
+      flag = F.flag;
+      at-d = F.kept;
+      at-c = rw F.held at-c;
+      owes = more;
+      holds = there;
+      only-one = all-clear p1.debts dslot d F.kept λ j e lt. F.clear j e (subst (λ n. j < n) F.as-many lt);
+      fresh-d = rw ((F.quotes d.asset).0, (F.quotes d.asset).1, F.now) fd;
+      fresh-c = rw (F.listings, F.now) fc;
+    }

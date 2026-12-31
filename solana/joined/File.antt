@@ -1,0 +1,13 @@
+-- The file of the program that `Result` is about is the one that ../joined/judge.sh was given.
+--
+-- `Final.file` proves this, by computing the file: ../opened.py.
+
+from Build.Bytes use value as bytes
+from Build.Pieces use pieces
+use Build.Result
+from RattleMiniProof.Linking.Pieces use program_from
+from SolanaMachine.File use file_of
+from std.Path use ◌≡◌
+
+abbrev pub IsTheFile : Type 0
+IsTheFile = file_of (program_from pieces) ≡ bytes

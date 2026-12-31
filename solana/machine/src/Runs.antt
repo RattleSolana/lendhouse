@@ -1,0 +1,34 @@
+-- Whole runs of a program on Solana's machine.
+--
+-- This is trusted. Only a run that exits counts: any other makes the transaction fail, which undoes all
+-- that it did. So does one that exits with another result than 0, or that leaves accounts which Solana refuses
+-- to take back.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.assembler.specs.Loaded use Text
+from SolanaMachine.Machine use Core, Outcome, Step, SystemCall, asks, ends, other_call, outcome, system_call_of
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- A system call that may do more than change the program's own memory
+pub record Asked : Type 0 where
+  pub hash : ℕ
+  pub before : Core
+  pub after : Core
+
+abbrev pub asked_by : Outcome → (before after : Core) → List Asked
+asked_by (asks hash _) before after = elim (system_call_of hash) [
+  | other_call _ ↦ [ record { hash = hash; before = before; after = after } ]
+  | _ ↦ []
+]
+asked_by _ _ _ = []
+
+-- The machine takes this many steps from here, makes these calls, and exits with this result.
+pub data Exits (text : Text) : (steps pc : ℕ) (s : Core) → List Asked → (result : ℕ) (last : Core) → Type 0 where
+  exits_here : {pc result : ℕ} {s : Core}
+      → outcome text pc s ≡ ends result
+      → Exits text 0 pc s [] result s
+  steps_on : {steps pc next result : ℕ} {s t last : Core} {later : List Asked}
+      → Step text (pc, s) (next, t)
+      → Exits text steps next t later result last
+      → Exits text (suc steps) pc s (asked_by (outcome text pc s) s t ++ later) result last

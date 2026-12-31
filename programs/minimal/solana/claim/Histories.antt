@@ -1,0 +1,111 @@
+-- Whatever a chain comes through with the proved file on it, as ./Chain.antt has that, is a history of the model. So each
+-- circle on it keeps what the kernel promises.
+
+from Keeps.Accounts use Given, Left, cut_to
+from Keeps.Calls use IsCall
+from Keeps.Chain use Follows, KeepsAll, deployed, others, ran, shown_of
+from Keeps.Happens use Happened, Happens
+from Keeps.Paying use behaving
+from Keeps.Stepping use accepted, executed
+from Keeps.Transfers use Behaves
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.minimal_solana.specs use finish
+from Rattle.onchain.specs.Input use instruction, views_to
+from Rattle.onchain.specs.World use Ask, World, begin
+from SolanaMachine.Loading use Program
+from SolanaMachine.Machine use Core
+from SolanaMachine.Runs use Asked
+from minimal.Accounts use Circle, History, Passes, begins, passes, runs
+from minimal.Book use Own, SIZE, u64
+from minimal.Faithful use circle_kept
+from native.Bool use leb
+from native.List use get_elem?, length
+from solana.Chain use Chain, Derivation, Key, Sealed, Stored, TOKEN, Unshared, Unsigned, balance
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Logic use inl, inr, ∥∥₁_map
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev cut : Stored → Stored
+cut = cut_to SIZE
+
+-- ---- What is true of the accounts as they are is true of them as they are shown.
+
+-- One that is shown with data has it.
+whole : (x : Stored) → (length (cut x).bytes ≡ 0 → ⊥) → cut x ≡ x
+whole x some_there = go (leb (length x.bytes) SIZE) refl
+  where
+    go : (c : Bool) → leb (length x.bytes) SIZE ≡ c → cut x ≡ x
+    go true is = ap (λ c. record x { bytes = cond c x.bytes [] }) is
+    go false is = absurd (some_there (ap (λ c. length (cond c x.bytes [])) is))
+
+circle_whole : {id : Key} {S : Chain} (k : Key) → Circle id (shown_of S) k → Circle id S k
+circle_whole {id} {S} k own = subst (Own id) (whole (S k) (λ no. absurd (omega only (no, own.size)))) own
+
+blank_shown : (x : Stored) → u64 0 x.bytes ≡ 0 → u64 0 (cut x).bytes ≡ 0
+blank_shown x blank = go (leb (length x.bytes) SIZE)
+  where
+    go : (c : Bool) → u64 0 (cond c x.bytes []) ≡ 0
+    go true = blank
+    go false = refl
+
+passes_shown : {id : Key} {derive : Derivation} {now now' : ℕ} {S S' : Chain}
+    → Passes id TOKEN derive now now' S S'
+    → Passes id TOKEN derive now now' (shown_of S) (shown_of S')
+passes_shown {id} {S = S} {S'} P = record {
+  later = P.later;
+  ours = λ k mine funded. ap cut (P.ours k mine funded);
+  new = λ k mine. elim (P.new k mine) [
+    | inl same ↦ inl (ap cut same)
+    | inr blank ↦ inr (blank_shown (S' k) blank)
+  ];
+  sealed = λ k m h of bump own by closed.
+    let was = whole (S k) (λ no. absurd (omega only (no, closed.size))) in
+    let (after, more) = P.sealed k m h of bump (circle_whole {S = S} of own) by (subst (Sealed TOKEN m h) was closed) in
+    let is = cut_same (S' k) (omega only after.size) in
+    (subst (Sealed TOKEN m h) (sym is) after, omega only (more, ap balance was, ap balance is));
+}
+  where
+    cut_same : (x : Stored) → length x.bytes ≤ SIZE → cut x ≡ x
+    cut_same x small = let yes : leb (length x.bytes) SIZE ≡ true = grind_qf small in rw yes refl
+
+-- ---- The theorem
+
+one_more : {program : Program} {id : Key} {derive : Derivation} {now : ℕ} {S S' : Chain} {first last : Core} {calls : List Asked}
+    → (id ≡ TOKEN → ⊥)
+    → History id TOKEN derive now (shown_of S)
+    → Unshared derive (Circle id S)
+    → Unsigned derive (Circle id S) (views_to SIZE first.bytes)
+    → Given id S first.bytes
+    → ((k : ℕ) (call : Asked) (it : Ask) (after : World)
+      → get_elem? calls k ≡ some call
+      → IsCall it after call
+      → Behaves id derive now first.bytes it after)
+    → Left S S' first.bytes last.bytes
+    → Happened first last calls
+    → History id TOKEN derive now (shown_of S')
+one_more {id = id} {derive} {now} {S} {S'} {first} {last} {calls} other H unshared unsigned given behaves left it =
+    let asked = behaving {answers = it.answers} (finish it.effects it.answers (begin first.bytes)).asked calls it.are_calls behaves in
+    runs (views_to SIZE first.bytes) (instruction first.bytes) it.effects H
+      (λ a b h x y A B. unshared a b h x y (circle_whole {S = S} a A) (circle_whole {S = S} b B))
+      (λ i v of bump A. unsigned i v of bump (circle_whole {S = S} of A))
+      (accepted {S = S} {S' = S'} {e = it.effects} {answers = it.answers} other given it.did asked it.leaves left H)
+      (λ _. executed {S = S} {S' = S'} {e = it.effects} {answers = it.answers} other given it.did asked it.leaves left H)
+
+pub is_history : {P : Program} → Happens P → Follows P
+is_history happens id derive _ _ other (deployed now S blank) =
+    ∣ begins (λ k mine. blank_shown (S k) (blank k mine)) ∣₁
+is_history {P} happens id derive now _ other
+  (ran {S = S} S' first last steps calls before unshared unsigned starts exits given behaves left) =
+    ∥∥₁_rec squash₁
+      (λ H.
+        ∥∥₁_rec squash₁ (λ it. ∣ one_more {program = P} other H unshared unsigned given behaves left it ∣₁)
+          (happens first last steps calls starts exits))
+      (is_history happens id derive now S other before)
+is_history happens id derive _ _ other (others {now = now} {S = S} S' before P) =
+    ∥∥₁_rec squash₁ (λ H. ∣ passes H (passes_shown P) ∣₁) (is_history happens id derive now S other before)
+
+pub keeps_all : {P : Program} → Happens P → KeepsAll P
+keeps_all {P} happens id derive now S other on x own =
+    ∥∥₁_map (is_history {P = P} happens id derive now S other on) λ H. circle_kept H x own

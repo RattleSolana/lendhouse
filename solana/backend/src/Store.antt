@@ -1,0 +1,102 @@
+-- Parts of this are Rattle's, from its bootstrap/backend/src/Commands.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- Code for commands. It uses all registers but the frame's.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Machine use byte_count
+from RattleMini.Code use Code, nothing, size_of, ◌++◌
+from RattleMini.Item use Places
+from RattleMini.Words use
+    Command, Word, branch, copy, fill_bytes, long_quotient, move_bytes, number, skip, spread, store,
+    store_long, ◌⨾◌
+use Solana.Isa as I
+from Solana.Isa use Address, Reg, alu, alu_reg, jump_back, jump_if, jump_over, num, over, system_call, under
+from Solana.Evaluate use displaced, frame_address, into, small_number, jump_if_zero
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Option use Option, none, some
+
+abbrev pub move_hash : ℕ
+move_hash = 1128493560
+
+abbrev pub fill_hash : ℕ
+fill_hash = 930151202
+
+abbrev pub further : Address → ℕ → Address
+further (over r n) more = over r (n + more)
+further (under r n) more = elim (leb more n) [ true ↦ under r (n - more) | false ↦ over r (more - n) ]
+
+unfoldable pub widest : (left : ℕ) → Width
+widest left = elim (ltb left 4) [
+  | true ↦ elim (ltb left 2) [ true ↦ Bits8 | false ↦ Bits16 ]
+  | false ↦ elim (ltb left 8) [ true ↦ Bits32 | false ↦ Bits64 ]
+]
+
+-- Copies `left` bytes from `done` on, in at most that many moves.
+unfoldable pub moves : (to from : Address) (fuel done left : ℕ) → Code
+moves _ _ _ _ zero = nothing
+moves _ _ zero _ _ = nothing
+moves to from (suc fuel) done (suc less) =
+    let w = widest (suc less) in
+    I.load w 0 (further from done)
+    ++ (I.store w (further to done) 0
+    ++ moves to from fuel (done + byte_count w) (suc less - byte_count w))
+
+mod _ (places : Places) where
+  -- Code that is needed for an address, and the address
+  unfoldable pub locate : Reg → Word → Code × Address
+  locate r word = elim (frame_address word) [
+    | some it ↦ (nothing, it)
+    | none ↦ let it = displaced word in (into places it.0 r 0, over r it.1)
+  ]
+
+  unfoldable pub copying : (is_short : Bool) (size : ℕ) (to from : Word) → Code
+  copying true size to from =
+      let target = locate 1 to in
+      let origin = locate 2 from in
+      target.0 ++ (origin.0 ++ moves target.1 origin.1 size 0 size)
+  copying false size to from =
+      into places to 1 0 ++ (into places from 2 0 ++ (into places (number size) 3 0 ++ system_call move_hash))
+
+  -- More copies of the bytes at `r1`, below `r2`
+  unfoldable pub spreading : (size count : ℕ) → Code
+  spreading size count = elim (eqb size 1) [
+    | true ↦ I.load Bits8 2 (over 1 0) ++ (I.load_number 3 count ++ system_call fill_hash)
+    | false ↦ elim (leb count 1) [
+      | true ↦ nothing
+      | false ↦
+          let body = moves (over 1 size) (over 1 0) size 0 size ++ (alu I.add 1 size ++ alu I.sub 2 1) in
+          I.load_number 2 (count - 1) ++ (body ++ jump_if_back (size_of body))
+    ]
+  ]
+    where
+      jump_if_back : (distance : ℕ) → Code
+      jump_if_back distance = jump_if I.eq 2 (num 0) 8 ++ jump_back (distance + 16)
+
+  unfoldable pub command_code : Command → Code
+  command_code skip = nothing
+  command_code (first ⨾ rest) = command_code first ++ command_code rest
+  command_code (branch test a b) =
+      let second = command_code b in
+      let first = command_code a ++ jump_over (size_of second) in
+      jump_if_zero places test 0 (size_of first) ++ (first ++ second)
+  command_code (store w to a) =
+      let target = locate 1 to in
+      target.0 ++ elim (small_number a) [
+        | some n ↦ elim (eqb (byte_count w) 1 && leb 256 n) [
+          | true ↦ into places a 2 0 ++ I.store w target.1 2
+          | false ↦ I.store_number w target.1 n
+        ]
+        | none ↦ into places a 2 0 ++ I.store w target.1 2
+      ]
+  command_code (store_long to a b) =
+      let target = locate 1 to in
+      target.0 ++ (into places a 2 0 ++ (into places b 3 0
+      ++ (I.store Bits64 target.1 2 ++ I.store Bits64 (further target.1 8) 3)))
+  command_code (copy size to from) = copying (leb size 64) size to from
+  command_code (move_bytes to from count) =
+      into places to 1 0 ++ (into places from 2 0 ++ (into places count 3 0 ++ system_call move_hash))
+  command_code (fill_bytes to byte count) =
+      into places to 1 0 ++ (into places byte 2 0 ++ (into places count 3 0 ++ system_call fill_hash))
+  command_code (spread to size count) = into places to 1 0 ++ spreading size count

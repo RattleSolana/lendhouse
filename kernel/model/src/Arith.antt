@@ -1,0 +1,34 @@
+-- Rounded division, and sums, with one side larger than the other.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Nat use
+    add-mul, div-eq_of_lt, div-mul-le_self, le-div_iff_mul-le, lt-mul-div-succ, mul_comm
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+from lendhouse.Spec use ceilDiv, sumOf
+
+pub div_mono : {x y : ℕ} (k : ℕ) → x ≤ y → x / k ≤ y / k
+div_mono {x} {y} zero h = omega
+div_mono {x} {y} (suc k) h =
+    (le-div_iff_mul-le {k = suc k} omega).1 (omega (div-mul-le_self x (suc k), h))
+
+pub ceilDiv_bounds : (a b : ℕ) → 0 < b → (a ≤ ceilDiv a b * b) × (ceilDiv a b * b < a + b)
+unfolding ceilDiv
+ceilDiv_bounds a zero h = absurd omega
+ceilDiv_bounds a (suc b) h =
+    (omega (lt-mul-div-succ (a + suc b - 1) {b = suc b} omega, mul_comm (suc b) ((a + suc b - 1) / suc b + 1), add-mul ((a + suc b - 1) / suc b) 1 (suc b)),
+      omega (div-mul-le_self (a + suc b - 1) (suc b)))
+
+pub ceilDiv_mono : {x y : ℕ} (k : ℕ) → x ≤ y → ceilDiv x k ≤ ceilDiv y k
+unfolding ceilDiv
+ceilDiv_mono k h = div_mono k omega
+
+pub ceilDiv_zero_of : (k : ℕ) → ceilDiv 0 (suc k) ≡ 0
+unfolding ceilDiv
+ceilDiv_zero_of k = div-eq_of_lt omega
+
+pub sumOf_mono : {A : Type 0} (f g : A → ℕ) (xs : List A)
+    → ((x : A) → f x ≤ g x)
+    → sumOf f xs ≤ sumOf g xs
+sumOf_mono f g [] h = omega
+sumOf_mono f g (x ∷ xs) h = omega (h x, sumOf_mono f g xs h)

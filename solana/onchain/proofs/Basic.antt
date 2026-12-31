@@ -1,0 +1,126 @@
+-- One read, one write and one call of Solana's
+from RattleGenerated.Prelude use ThisTarget
+mod Basic ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.onchain.crate.needs
+from Rattle.onchain.crate.proofs.Sending use append_nil, last_part, one_word
+from Rattle.onchain.specs.Facts use one_byte
+from Rattle.onchain.specs.Stories use appended, has_asked, has_read, has_written
+from Rattle.onchain.specs.Calls use Fine, joined
+from Rattle.onchain.specs.Steps use Leads, same
+from Rattle.onchain.specs.World use read
+from Rattle.std.specs.System.Linux use Appends, request
+from RattleGenerated.Prelude use inl, inr
+from RattleIntegers.Integer use pos
+from RattleStatements.Proofs.OwnCalls use own_steps
+from native.List use length, length-set, take, take_of_length-le
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub read-pread64-always {𝓁} : needs.read-pread64-always-goal {𝓁}
+read-pread64-always known = own_steps λ _ it. appended known.requires.io (λ _ is. Fine.reads _ _ known.requires.plain is) it
+
+pub read-returns {𝓁} : needs.read-returns-goal {𝓁}
+read-returns known =
+    let it = known.pread64.ensures.io in
+    let whole : length known.args.buffer.new ≡ length known.args.buffer.old =
+      ap length known.end-buffer ∙ known.borrow-pread64.length in
+    record {
+      plain = whole;
+      io = (
+        appended known.requires.io (λ _ is. Fine.reads _ _ known.requires.plain is) it.0,
+        λ is. elim known.if-pread64-size.branch [
+          | inl way ↦
+            subst (λ new. Leads known.io.old known.pread64.io same (λ _ s. new ≡ read s.world (length known.args.buffer.old) known.args.address))
+              (sym known.end-buffer)
+              (has_read it (way.if-pread64-size.is ∙ ap pos known.len-size.ensures.value) known.borrow-pread64.length)
+          | inr way ↦ absurd (grind (sym is ∙ way.value-is))
+        ]);
+    }
+
+pub write-pwrite64-always {𝓁} : needs.write-pwrite64-always-goal {𝓁}
+write-pwrite64-always known = own_steps λ _ it. appended known.requires.io (λ _ is. Fine.writes _ _ known.requires.plain is) it
+
+pub write-returns {𝓁} : needs.write-returns-goal {𝓁}
+write-returns known =
+    record {
+      plain = tt;
+      io = (
+        appended known.requires.io (λ _ is. Fine.writes _ _ known.requires.plain is) known.pwrite64.ensures.io.0,
+        has_written known.pwrite64.ensures.io.0);
+    }
+
+pub append-loop-i-init {𝓁} : needs.append-loop-i-init-goal {𝓁}
+append-loop-i-init known =
+    (omega, known.ranges.sent-length,
+      ap (λ n. take n known.args.sent.old) (omega only) ∙ sym (append_nil (take known.args.at known.args.sent.old)))
+
+pub append-loop-i-preserved {𝓁} : needs.append-loop-i-preserved-goal {𝓁}
+append-loop-i-preserved known =
+    let (_, long, before) = known.loop-i.invariant in
+    let inside : known.loop-i.i < length known.args.bytes.now = omega only (known.loop-i-test.is, known.len.ensures.value) in
+    let next : known.i.result ≡ suc known.loop-i.i = omega only known.i.is in
+    rw next (inside, length-set _ _ _ ∙ long,
+      one_byte known.loop-i.sent known.args.sent.old known.args.bytes.now known.args.at known.loop-i.i
+        known.element-bytes.value before known.element-bytes.is (omega only (inside, long, known.requires)))
+
+pub append-returns {𝓁} : needs.append-returns-goal {𝓁}
+append-returns known =
+    let all : known.loop-i.i ≡ length known.args.bytes.now =
+      omega only (known.loop-i-test.is, known.len.ensures.value, known.loop-i.invariant.0) in
+    ap (take (known.args.at + length known.args.bytes.now)) known.end-sent
+      ∙ ap (λ i. take (known.args.at + i) known.loop-i.sent) (sym all) ∙ known.loop-i.invariant.2
+      ∙ ap (λ l. take known.args.at known.args.sent.old ++ l) (take_of_length-le known.args.bytes.now (omega only all))
+
+pub ask-loop-i-preserved {𝓁} : needs.ask-loop-i-preserved-goal {𝓁}
+ask-loop-i-preserved known =
+    let (_, long, before) = known.loop-i.invariant in
+    let i = known.loop-i.i in
+    let word = known.element-words.value in
+    let inside : i < length known.args.words.now = omega only (known.len.ensures.value, known.loop-i-test.is) in
+    let next : 8 * known.i.result ≡ 8 * i + length word = omega only (known.i.is, known.ranges-words.value-length) in
+    let suc_i : known.i.result ≡ suc i = omega only known.i.is in
+    (omega only (inside, suc_i),
+      known.ranges-returned-sent.sent-length,
+      ap (λ n. take n known.borrow-append.new) next ∙ known.append.ensures.value
+        ∙ ap (λ l. l ++ word) before
+        ∙ sym (one_word known.args.words.now i word known.element-words.is)
+        ∙ ap (λ n. joined (take n known.args.words.now)) (sym suc_i))
+
+pub ask-write-always {𝓁} : needs.ask-write-always-goal {𝓁}
+ask-write-always known =
+    let sent : known.index.result.now ≡ joined (known.args.words.now ++ [ known.args.last.now ]) =
+      let (_, long, before) = known.loop-i.invariant in
+      let count : known.loop-i.i ≡ length known.args.words.now =
+        omega only (known.len.ensures.value, known.loop-i-test.is, known.loop-i.invariant.0) in
+      let is_size : 8 * known.loop-i.i + length known.args.last.now ≡ known.size.result =
+        omega only (known.size.is, known.len-2.ensures.value) in
+      known.index.ensures.value ∙ ap (λ n. take n known.borrow-append-2.new) (sym is_size)
+        ∙ known.append-2.ensures.value ∙ ap (λ l. l ++ known.args.last.now) before
+        ∙ ap (λ l. l ++ known.args.last.now) (ap joined (take_of_length-le known.args.words.now (omega only count)))
+        ∙ sym (last_part known.args.words.now known.args.last.now) in
+    own_steps λ now it.
+      appended known.requires.io known.requires.plain.fine
+        (subst
+          (λ (bytes : List ℕ). Appends (request "write" [ known.args.hash, length bytes ] [ bytes ]) known.io.old now)
+          sent it)
+
+pub ask-returns {𝓁} : needs.ask-returns-goal {𝓁}
+ask-returns known =
+    let sent : known.index.result.now ≡ joined (known.args.words.now ++ [ known.args.last.now ]) =
+      let (_, long, before) = known.loop-i.invariant in
+      let count : known.loop-i.i ≡ length known.args.words.now =
+        omega only (known.len.ensures.value, known.loop-i-test.is, known.loop-i.invariant.0) in
+      let is_size : 8 * known.loop-i.i + length known.args.last.now ≡ known.size.result =
+        omega only (known.size.is, known.len-2.ensures.value) in
+      known.index.ensures.value ∙ ap (λ n. take n known.borrow-append-2.new) (sym is_size)
+        ∙ known.append-2.ensures.value ∙ ap (λ l. l ++ known.args.last.now) before
+        ∙ ap (λ l. l ++ known.args.last.now) (ap joined (take_of_length-le known.args.words.now (omega only count)))
+        ∙ sym (last_part known.args.words.now known.args.last.now) in
+    let it =
+      subst
+        (λ (bytes : List ℕ).
+          Appends (request "write" [ known.args.hash, length bytes ] [ bytes ]) known.io.old known.write.io)
+        sent known.write.ensures.io.0 in
+    record { plain = tt; io = (appended known.requires.io known.requires.plain.fine it, has_asked {parts = known.args.words.now ++ [ known.args.last.now ]} it) }

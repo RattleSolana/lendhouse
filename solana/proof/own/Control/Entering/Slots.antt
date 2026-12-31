@@ -1,0 +1,64 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which argument is which, on Solana's machine. Each one takes one word.
+--
+-- Partly copied from Rattle's `RattleMiniProof.Control.Entering.Slots` (Apache-2.0).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.x64_refinement.specs.Convention use Passing, type_of, word_passing
+from RattleDenotation.Context use Context, has_type, have_types
+from RattleFunction.Processor use Encoding, Setting
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Value use Value
+from RattleMiniProof.Solana.Convention use HasArgument, HasArguments
+from SolanaMachine.Machine use Core
+from native.List use get_elem?, length
+from std.Bool use Bool, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, ◌≡◌
+
+abbrev pub passings : List Value → List Passing
+passings = map λ value. word_passing (type_of value)
+
+mod _ (setting : Setting) (start : Core) (Stands : Encoding) (is_private : ℕ → Bool)
+    (all : List Value) where
+  pub argument_at : (values : List Value) (first index : ℕ) (value : Value)
+      → HasArguments setting start Stands is_private all (passings values) values first
+      → get_elem? values index ≡ some value
+      → HasArgument setting start Stands is_private all (word_passing (type_of value)) value
+          (first + index)
+  argument_at [] _ _ _ _ never = absurd (cc only never)
+  argument_at (own ∷ _) first zero value has found =
+      let Has = λ (it : Value) (n : ℕ).
+        HasArgument setting start Stands is_private all (word_passing (type_of it)) it n in
+      subst (Has value) {x = first} (omega only)
+        (subst (λ it. Has it first) (some-injective own value found) has.0)
+  argument_at (_ ∷ rest) first (suc index) value has found =
+      subst
+        (λ n.
+          HasArgument setting start Stands is_private all (word_passing (type_of value)) value n)
+        {x = suc first + index} (omega only)
+        (argument_at rest (suc first) index value has.1 found)
+
+mod _ (context : Context) where
+  pub same_count : (values : List Value) (types : List Ty)
+      → have_types context values types ≡ true
+      → length values ≡ length types
+  same_count [] [] _ = refl
+  same_count [] (_ ∷ _) never = absurd (cc only never)
+  same_count (_ ∷ _) [] never = absurd (cc only never)
+  same_count (_ ∷ values) (_ ∷ types) typed = ap suc (same_count values types (grind_qf only typed))
+
+  pub typed_at : (values : List Value) (types more : List Ty) (index : ℕ)
+      → have_types context values types ≡ true
+      → index < length types
+      → (value : Value) × (ty : Ty) × (get_elem? values index ≡ some value)
+        × (get_elem? (types ++ more) index ≡ some ty)
+        × (has_type context value ty ≡ true)
+  typed_at _ [] _ _ _ never = absurd (omega only never)
+  typed_at [] (_ ∷ _) _ _ never _ = absurd (cc only never)
+  typed_at (value ∷ _) (ty ∷ _) _ zero typed _ = (value, ty, refl, refl, grind_qf only typed)
+  typed_at (_ ∷ values) (_ ∷ types) more (suc index) typed inside =
+      typed_at values types more index (grind_qf only typed) (omega only inside)

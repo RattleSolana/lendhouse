@@ -1,0 +1,507 @@
+-- Prices, interest, payments, supplies and redemptions of `ledger.rs`, as the model has them
+from RattleGenerated.Prelude use ThisTarget
+mod Pools ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kernel.specs as specs
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use SomeIf
+from Rattle.kernel.crate.needs use
+    ledger-ceil_div-returns-goal, ledger-impl-Limits-price-returns-clause-some-goal,
+    ledger-impl-Limits-price-returns-else-low-clause-some-goal,
+    ledger-impl-Limits-price-returns-else-time-now-clause-some-goal,
+    ledger-impl-Limits-price-returns-then-expiry-age-clause-some-goal, ledger-impl-Pool-accrue-returns-goal,
+    ledger-impl-Pool-accrue-returns-then-seconds-eq0-goal, ledger-impl-Pool-closed-overflow_add-result-goal,
+    ledger-impl-Pool-closed-returns-goal, ledger-impl-Pool-entry_value-returns-goal,
+    ledger-impl-Pool-exit_value-returns-goal, ledger-impl-Pool-gross-returns-goal,
+    ledger-impl-Pool-room_at-returns-goal, ledger-impl-Pool-saved_at-returns-goal, ledger-impl-Pool-owed-returns-goal,
+    ledger-impl-Pool-payment-returns-goal, ledger-impl-Pool-payment-returns-then-owed-limit-goal,
+    ledger-impl-Pool-rate-overflow_add-book-goal, ledger-impl-Pool-rate-overflow_mul-utilization-goal,
+    ledger-impl-Pool-rate-returns-goal, ledger-impl-Pool-redeem-returns-goal, ledger-impl-Pool-reset-returns-goal,
+    ledger-impl-Pool-reset-returns-in_err-check-clause-err-goal, ledger-impl-Pool-supply-returns-goal,
+    ledger-impl-Pool-write_down-overflow_add-lost-goal, ledger-impl-Track-publish-returns-goal,
+    ledger-impl-Weights-spare_bonus-returns-goal, ledger-roomier-returns-goal
+from Rattle.kernel.specs.Facts use checked, ok_same, some_same, unchecked
+from RattleGenerated.Prelude use None, Option, Some
+from lendhouse.Code use accrue_idle, ceil_split, index_past, last_low_none, last_low_some, last_none, last_some, malformed_by, price_none, price_some, redeem_runs, supply_runs
+from lendhouse.Inv use staked
+
+from lendhouse.Local use no-price, price-of
+from lendhouse.Ops use cleared_le
+from lendhouse.Standing use local-supply
+from lendhouse.Breaker use jumps, track
+from lendhouse.Spec use
+    BPS, MAX-BOOK, ONE, PRICE-BOUND, Payment, Pool, ceilDiv, cleared, closed, cost, covered, debtShares, entryBook, exitBook,
+    grossBook, accruePool, malformed, nextIndex, owedAt, pay, rate, roomAt, roomier, savedAt, spareBonus, sureBook, utilization
+from lendhouse.Widths use owed_width
+from lendhouse.Health use ValidPool
+from lendhouse.Resets use reset-pool
+from Rattle.kernel.types use ledger-Pool, ledger-Quote
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What `checked_mul` answers
+
+pub ledger-ceil_div-returns {𝓁} : ledger-ceil_div-returns-goal {𝓁}
+ledger-ceil_div-returns known =
+    elim known.if-a-eq0.branch [
+      | inl way ↦ way.value-is ∙ known.floor.is ∙ whole way.if-a-eq0.is
+      | inr way ↦ way.value-is ∙ ap (λ n. n + 1) known.floor.is ∙ up way.if-a-eq0.is
+    ]
+  where
+    is : cond (eqb (known.args.a % known.args.b) 0) (known.args.a / known.args.b) (known.args.a / known.args.b + 1)
+        ≡ ceilDiv known.args.a known.args.b
+    is = ceil_split known.args.a known.args.b known.requires
+
+    whole : known.args.a % known.args.b ≡ 0 → known.args.a / known.args.b ≡ ceilDiv known.args.a known.args.b
+    whole h = grind_qf (h, is)
+
+    up : ¬ (known.args.a % known.args.b ≡ 0) → known.args.a / known.args.b + 1 ≡ ceilDiv known.args.a known.args.b
+    up h = grind_qf (h, is)
+
+or_true : (b : Bool) → b || true ≡ true
+or_true true = refl
+or_true false = refl
+
+and_false : (b : Bool) → b && false ≡ false
+and_false true = refl
+and_false false = refl
+
+least-below : (a b : ℕ) → a < 72057594037927936 → min a b < 72057594037927936
+least-below a b h = omega h
+
+pub ledger-impl-Limits-price-returns-else-low-clause-some {𝓁} : ledger-impl-Limits-price-returns-else-low-clause-some-goal {𝓁}
+ledger-impl-Limits-price-returns-else-low-clause-some known q is =
+    let same : _ = some_same (sym known.in-Some.is ∙ is) in
+    let what : (q.low ≤ 0) ⊎ (q.high < q.low) ⊎ (72057594037927936 ≤ q.high) =
+      rw (sym same) (elim known.not-then-low.branch [
+        | inl way ↦ inl way.if-low.is
+        | inr (inl way) ↦ inr (inl way.if-low-high.is)
+        | inr (inr way) ↦ inr (inr way.if-high-lt72057594037927936.is)
+      ])
+    in
+    let bad : _ = elim what [ inl a ↦ inl a | inr (inl b) ↦ inr (inl b) | inr (inr c) ↦ inr (inr (inl c)) ] in
+    (sym (price_none (specs.quote q) _ _ _ _ (inl (malformed_by (specs.quote q) _ bad))
+      ∙ ap (λ (n : ℕ × ℕ). record no-price { last = n.0; last-low = n.1 })
+        (rw (last_none (specs.quote q) known.args.self.max_price what, last_low_none (specs.quote q) known.args.self.max_price what) refl)), omega, omega)
+
+-- A price that is no longer one, but for the last one
+late_is : (q : ledger-Quote) (limit age expiry now : ℕ) {last low : ℕ}
+    → last ≡ min q.high (4 * limit)
+    → low ≡ min q.low (4 * limit)
+    → 0 < q.low
+    → q.low ≤ q.high
+    → q.high < PRICE-BOUND
+    → (malformed (specs.quote q) now ≡ true) ⊎ (expiry < now - q.time)
+    → record no-price { last = last; last-low = low } ≡ price-of (specs.quote q) limit age expiry now
+late_is q limit age expiry now is is-low a b c late =
+    rw (is, is-low) (sym (price_none (specs.quote q) limit age expiry now late
+      ∙ rw (last_some (specs.quote q) limit refl a b c, last_low_some (specs.quote q) limit refl a b c) refl))
+
+pub ledger-impl-Limits-price-returns-else-time-now-clause-some {𝓁} : ledger-impl-Limits-price-returns-else-time-now-clause-some-goal {𝓁}
+ledger-impl-Limits-price-returns-else-time-now-clause-some known q is =
+    let same : _ = some_same (sym known.in-Some.is ∙ is) in
+    subst (λ (q : ledger-Quote).
+        (specs.price (record { fresh = false; low = 0; high = 0; within_limit = false; sale = 0; last = known.loss_price-last.result; last_low = known.loss_price-last_low.result })
+            ≡ price-of (specs.quote q) known.args.self.max_price known.args.self.max_age known.args.self.expiry known.args.now)
+          × (0 < PRICE-BOUND) × (known.loss_price-last.result < PRICE-BOUND)) same
+      (late_is known.in-Some.field-0 _ _ _ _ known.loss_price-last.ensures.value known.loss_price-last_low.ensures.value known.if-low.is known.if-low-high.is known.if-high-lt72057594037927936.is
+        (inl (malformed_by (specs.quote known.in-Some.field-0) _ (inr (inr (inr known.if-time-now.is))))),
+        omega, rw known.loss_price-last.ensures.value (least-below known.in-Some.field-0.high _ known.if-high-lt72057594037927936.is))
+
+pub ledger-impl-Limits-price-returns-then-expiry-age-clause-some {𝓁} : ledger-impl-Limits-price-returns-then-expiry-age-clause-some-goal {𝓁}
+ledger-impl-Limits-price-returns-then-expiry-age-clause-some known q is =
+    let same : _ = some_same (sym known.in-Some.is ∙ is) in
+    subst (λ (q : ledger-Quote).
+        (specs.price (record { fresh = false; low = 0; high = 0; within_limit = false; sale = 0; last = known.loss_price-last.result; last_low = known.loss_price-last_low.result })
+            ≡ price-of (specs.quote q) known.args.self.max_price known.args.self.max_age known.args.self.expiry known.args.now)
+          × (0 < PRICE-BOUND) × (known.loss_price-last.result < PRICE-BOUND)) same
+      (late_is known.in-Some.field-0 _ _ _ _ known.loss_price-last.ensures.value known.loss_price-last_low.ensures.value known.if-low.is known.if-low-high.is known.if-high-lt72057594037927936.is
+        (inr (rw (sym known.age.is) known.if-expiry-age.is)),
+        omega, rw known.loss_price-last.ensures.value (least-below known.in-Some.field-0.high _ known.if-high-lt72057594037927936.is))
+
+pub ledger-impl-Limits-price-returns-clause-some {𝓁} : ledger-impl-Limits-price-returns-clause-some-goal {𝓁}
+ledger-impl-Limits-price-returns-clause-some known q is = elim known.match-quote.branch [
+  | inl way ↦
+    let same : _ = some_same (sym way.in-Some.is ∙ is) in
+    let low : 0 < q.low = rw (sym same) way.if-low.is in
+    let order : q.low ≤ q.high = rw (sym same) way.if-low-high.is in
+    let high : q.high < 72057594037927936 = rw (sym same) way.if-high-lt72057594037927936.is in
+    let fresh : way.after-if-age-max_age.value
+        ≡ leb way.age.result known.args.self.max_age && way.in-Some.field-0.settled =
+      elim way.after-if-age-max_age.branch [
+        | inl both ↦ rw (both.value-is, both.if-settled.is) (sym (grind_qf both.if-age-max_age.is))
+        | inr one ↦ elim one.not-then-age-max_age.branch [
+          | inl old ↦ rw one.value-is (grind_qf old.if-age-max_age.is)
+          | inr jumped ↦ rw (one.value-is, jumped.if-settled.is) (sym (and_false _))
+        ]
+      ]
+    in
+    rw (way.value-is, fresh)
+      (rw (way.min.ensures.value, way.min-in-Some.ensures.value, way.loss_price-last.ensures.value, way.loss_price-last_low.ensures.value, way.age.is, same)
+        (sym (price_some (specs.quote q) _ _ _ _ refl low order high (rw (sym same) way.if-time-now.is)
+          (rw (sym same, sym way.age.is) way.if-expiry-age.is))),
+        rw way.min-in-Some.ensures.value (least-below way.in-Some.field-0.high known.args.self.max_price (rw same high)),
+        rw way.loss_price-last.ensures.value (least-below way.in-Some.field-0.high _ (rw same high)))
+  | inr way ↦ absurd (grind_qf (sym way.in-None.is ∙ is))
+]
+
+leb_zero : (s : ℕ) → eqb s 0 ≡ leb s 0
+leb_zero s = go (leb s 0) refl
+  where
+    go : (c : Bool) → leb s 0 ≡ c → eqb s 0 ≡ leb s 0
+    go true h = grind_qf h
+    go false h = grind_qf h
+
+pub ledger-impl-Track-publish-returns {𝓁} : ledger-impl-Track-publish-returns-goal {𝓁}
+unfolding track
+ledger-impl-Track-publish-returns known = elim known.after-if-apart.branch [
+  | inl way ↦
+    let far : jumps (specs.track known.args.self) known.args.low known.args.high ≡ true =
+      elim way.after-if-apart-2.branch [
+        | inl first ↦ rw (sym known.apart.ensures.value, first.if-apart.is) refl
+        | inr second ↦
+          rw (sym second.apart-else-apart.ensures.value, second.if-apart-else-apart.is) (or_true _)
+      ]
+    in
+    rw (way.value-is, far, way.settled.is, leb_zero known.args.self.steady) refl
+  | inr way ↦
+    let near : jumps (specs.track known.args.self) known.args.low known.args.high ≡ false =
+      rw (sym known.apart.ensures.value, way.if-apart.is, sym way.apart-else-apart.ensures.value,
+          way.if-apart-else-apart.is) refl
+    in
+    let passed : known.if-ref_time-time.since ≡ known.args.time - known.args.self.ref_time =
+      elim known.if-ref_time-time.branch [
+        | inl later ↦ later.since-is ∙ later.since.is
+        | inr early ↦ early.since-is ∙ omega early.if-ref_time-time.is
+      ]
+    in
+    elim way.if-steady-since.branch [
+      | inl long ↦
+        let is : leb known.args.self.steady (known.args.time - known.args.self.ref_time) ≡ true =
+          grind_qf (long.if-steady-since.is, passed) in
+        rw (way.value-is, long.value-is, near, is) refl
+      | inr short ↦
+        let is : leb known.args.self.steady (known.args.time - known.args.self.ref_time) ≡ false =
+          grind_qf (short.if-steady-since.is, passed) in
+        rw (way.value-is, short.value-is, near, is) refl
+    ]
+]
+
+pub ledger-impl-Pool-owed-returns {𝓁} : ledger-impl-Pool-owed-returns-goal {𝓁}
+unfolding owedAt
+ledger-impl-Pool-owed-returns known = known.ceil_div.ensures.value
+
+pub ledger-impl-Pool-rate-overflow_add-book {𝓁} : ledger-impl-Pool-rate-overflow_add-book-goal {𝓁}
+ledger-impl-Pool-rate-overflow_add-book known =
+    let w : _ = owed_width known.args.self.index known.args.debt (omega known.ranges.self-index) (omega known.ranges.debt) in
+    omega (w.1, known.owed-owed.ensures.value, known.ranges.self-cash)
+
+pub ledger-impl-Pool-rate-overflow_mul-utilization {𝓁} : ledger-impl-Pool-rate-overflow_mul-utilization-goal {𝓁}
+ledger-impl-Pool-rate-overflow_mul-utilization known =
+    let w : _ = owed_width known.args.self.index known.args.debt (omega known.ranges.self-index) (omega known.ranges.debt) in
+    omega (w.1, known.owed-owed.ensures.value)
+
+pub ledger-impl-Pool-rate-returns {𝓁} : ledger-impl-Pool-rate-returns-goal {𝓁}
+unfolding rate utilization
+ledger-impl-Pool-rate-returns known o =
+    let owed : known.owed-owed.result ≡ owedAt known.args.self.index (known.args.self.performing + known.args.self.flagged) =
+      known.owed-owed.ensures.value ∙ ap (owedAt known.args.self.index) known.requires.all in
+    let used : known.if-book-eq0.utilization ≡ utilization (specs.pool o known.args.self) =
+      elim known.if-book-eq0.branch [
+        | inl way ↦ rw (sym owed, sym known.book.is, way.if-book-eq0.is) way.utilization-is
+        | inr way ↦ rw (sym owed, sym known.book.is) (way.utilization-is ∙ way.utilization.is ∙ other way.if-book-eq0.is)
+      ] in
+    rw (sym used) (elim known.if-utilization-kink.branch [
+      | inl way ↦ rw (yes (sym known.kink.is) way.if-utilization-kink.is) (way.value-is ∙ rw known.kink.is refl)
+      | inr way ↦ rw (no (sym known.kink.is) way.if-utilization-kink.is) (way.value-is ∙ rw known.kink.is refl)
+    ])
+  where
+    other : {x : ℕ} → ¬ (known.book.result ≡ 0) → x ≡ cond (eqb known.book.result 0) 0 x
+    other h = grind_qf h
+
+    yes : {u k k' : ℕ} → k ≡ k' → u ≤ k' → leb u k ≡ true
+    yes e h = grind_qf
+
+    no : {u k k' : ℕ} → k ≡ k' → k' < u → leb u k ≡ false
+    no e h = grind_qf
+
+pub ledger-impl-Pool-accrue-returns-then-seconds-eq0 {𝓁} : ledger-impl-Pool-accrue-returns-then-seconds-eq0-goal {𝓁}
+ledger-impl-Pool-accrue-returns-then-seconds-eq0 known new o is =
+    let (seconds, order) = known.minus-seconds.ensures.ok _ known.in_ok-seconds.is in
+    rw (sym (ok_same is))
+      (sym (accrue_idle (specs.pool o known.args.self) known.args.now known.requires.index.1 known.requires.reserve order
+        (sym seconds ∙ known.if-seconds-eq0.is)))
+
+pub ledger-impl-Pool-accrue-returns {𝓁} : ledger-impl-Pool-accrue-returns-goal {𝓁}
+unfolding nextIndex
+ledger-impl-Pool-accrue-returns known new o is =
+    let (seconds, order) = known.minus-seconds.ensures.ok _ known.in_ok-seconds.is in
+    let p : known.args.self.index * known.rate-rate.result * known.in_ok-seconds.field-0
+        ≡ known.args.self.index * rate (specs.pool o known.args.self) * (known.args.now - known.args.self.last_time) =
+      rw (seconds, known.rate-rate.ensures.value o) refl in
+    let next : known.match-checked_mul.index ≡ nextIndex (specs.pool o known.args.self) known.args.now =
+      rw (sym p) (elim known.match-checked_mul.branch [
+        | inl way ↦
+          let product : _ = checked known.checked_mul.ensures.value way.in-Some.is in
+          way.index-is ∙ elim way.if-index.branch [
+            | inl w ↦ omega (w.index-is, w.index-2.is, way.index.is, w.if-index.is, product)
+            | inr w ↦ omega (w.index-is, way.index.is, w.if-index.is, product)
+          ]
+        | inr way ↦
+          way.index-is
+            ∙ sym (index_past known.args.self.index _ (unchecked known.checked_mul.ensures.value way.in-None.is))
+      ]) in
+    rw (sym (ok_same is), known.saved_at.ensures.value o, next, known.room_at.ensures.value o) refl
+
+pub ledger-impl-Pool-room_at-returns {𝓁} : ledger-impl-Pool-room_at-returns-goal {𝓁}
+unfolding roomAt
+ledger-impl-Pool-room_at-returns known o = elim known.if-now-last_time.branch [
+  | inl way ↦ rw (same way.if-now-last_time.is) way.value-is
+  | inr way ↦ rw (other way.if-now-last_time.is) way.value-is
+]
+  where
+    same : {a b : ℕ} → a ≡ b → eqb a b ≡ true
+    same h = grind_qf h
+
+    other : {a b : ℕ} → ¬ (a ≡ b) → eqb a b ≡ false
+    other h = grind_qf h
+
+pub ledger-roomier-returns {𝓁} : ledger-roomier-returns-goal {𝓁}
+unfolding roomier
+ledger-roomier-returns known = elim known.match-checked_add.branch [
+  | inl way ↦
+    omega (way.value-is, checked known.checked_add.ensures.value way.in-Some.is, way.ranges-more.more)
+  | inr way ↦ omega (way.value-is, unchecked known.checked_add.ensures.value way.in-None.is)
+]
+
+pub ledger-impl-Pool-reset-returns {𝓁} : ledger-impl-Pool-reset-returns-goal {𝓁}
+unfolding nextIndex savedAt
+ledger-impl-Pool-reset-returns known new o is =
+    let self = known.args.self in
+    let old = known.in_ok-pool.field-0 in
+    let charged : specs.pool o old ≡ accruePool known.args.now (specs.pool o self) =
+      known.accrue-pool.ensures.value _ o known.in_ok-pool.is in
+    let asked : ledger-Pool = record self { terms = known.args.terms; limits = known.args.limits } in
+    let both : (known.valid.result ≡ true) × (known.in_ok-debt.field-0 ≤ known.args.terms.debt_cap) =
+      elim known.after-if-valid.branch [
+        | inl way ↦ (way.if-valid.is, way.if-debt-debt_cap.is)
+        | inr way ↦ absurd (grind (way.value-is, known.check.ensures.ok known.in_ok-check.is))
+      ] in
+    let V : ValidPool (specs.pool o (record old { terms = known.args.terms; limits = known.args.limits; room = known.min.result })) =
+      known.valid.ensures.value o both.0 in
+    let index : old.index ≡ nextIndex (specs.pool o self) known.args.now = ap (λ b. b.index) charged in
+    let reserve : old.reserve ≡ savedAt (specs.pool o self) (nextIndex (specs.pool o self) known.args.now) =
+      ap (λ b. b.reserve) charged in
+    let R = known.requires in
+    rw (sym (ok_same is))
+      (rw known.min.ensures.value (ap (λ b. reset-pool b (specs.pool o asked)) charged),
+       V,
+       omega (both.1, known.debt-debt.ensures.value _ known.in_ok-debt.is),
+       record { kink = V.kink; index = omega (index, R.index); cut = V.cut; window = V.flow.1; reserve = omega reserve })
+
+-- Where the settings are valid and leave room for the debts, the pool that they give is valid as well.
+pub ledger-impl-Pool-reset-returns-in_err-check-clause-err {𝓁} : ledger-impl-Pool-reset-returns-in_err-check-clause-err-goal {𝓁}
+unfolding nextIndex savedAt
+ledger-impl-Pool-reset-returns-in_err-check-clause-err known e o is after V =
+    let self = known.args.self in
+    let old = known.in_ok-pool.field-0 in
+    let R = known.requires in
+    let charged : specs.pool o old ≡ accruePool known.args.now (specs.pool o self) =
+      known.accrue-pool.ensures.value _ o known.in_ok-pool.is in
+    let index : old.index ≡ nextIndex (specs.pool o self) known.args.now = ap (λ b. b.index) charged in
+    let reserve : old.reserve ≡ savedAt (specs.pool o self) (nextIndex (specs.pool o self) known.args.now) =
+      ap (λ b. b.reserve) charged in
+    let new : ledger-Pool = record old { terms = known.args.terms; limits = known.args.limits; room = known.min.result } in
+    let fine : ValidPool (specs.pool o new) = record {
+      weight = V.weight;
+      price = V.price;
+      age = V.age;
+      expiry = V.expiry;
+      kink = V.kink;
+      rate = V.rate;
+      cap = V.cap;
+      loss = V.loss;
+      least = V.least;
+      cut = V.cut;
+      flow = V.flow;
+    } in
+    let valid : known.valid.result ≡ true =
+      known.valid.ensures.met o fine
+        (record { kink = V.kink; index = omega (index, R.index); cut = V.cut; window = V.flow.1; reserve = omega reserve }) in
+    elim known.after-if-valid.branch [
+      | inl way ↦ absurd (grind (way.value-is, known.check.ensures.err _ known.in_err-check.is))
+      | inr way ↦ elim way.not-then-valid.branch [
+        | inl bad ↦ absurd (grind (bad.if-valid.is, valid))
+        | inr more ↦ omega (more.if-debt-debt_cap.is, known.debt-debt.ensures.value _ known.in_ok-debt.is)
+      ]
+    ]
+
+pub ledger-impl-Pool-entry_value-returns {𝓁} : ledger-impl-Pool-entry_value-returns-goal {𝓁}
+unfolding entryBook
+ledger-impl-Pool-entry_value-returns known o =
+    known.ceil_div.ensures.value
+      ∙ ap (λ n. ceilDiv n ONE) (known.less.ensures.value ∙ ap (λ n. n - known.args.self.reserve) (known.gross.ensures.value o))
+
+pub ledger-impl-Pool-saved_at-returns {𝓁} : ledger-impl-Pool-saved_at-returns-goal {𝓁}
+unfolding savedAt
+ledger-impl-Pool-saved_at-returns known o =
+    let all : known.reserve.result
+        ≡ known.args.self.reserve
+          + known.args.self.performing * (known.args.index - known.args.self.index) / BPS * known.args.self.terms.cut =
+      rw (sym known.interest.is) known.reserve.is in
+    elim known.if-reserve.branch [
+      | inl way ↦ omega (way.value-is, way.if-reserve.is, all)
+      | inr way ↦ omega (way.value-is, way.if-reserve.is, all)
+    ]
+
+pub ledger-impl-Pool-gross-returns {𝓁} : ledger-impl-Pool-gross-returns-goal {𝓁}
+unfolding grossBook
+ledger-impl-Pool-gross-returns known o = refl
+
+pub ledger-impl-Pool-exit_value-returns {𝓁} : ledger-impl-Pool-exit_value-returns-goal {𝓁}
+unfolding exitBook sureBook entryBook
+ledger-impl-Pool-exit_value-returns known o =
+    let entry : known.less-entry.result ≡ grossBook (specs.pool o known.args.self) - known.args.self.reserve =
+      known.less-entry.ensures.value ∙ ap (λ n. n - known.args.self.reserve) (known.gross.ensures.value o) in
+    ap (λ n. n / ONE) (elim known.if-sure-entry.branch [
+      | inl way ↦ omega (way.value-is, way.if-sure-entry.is, entry, known.sure.is)
+      | inr way ↦ omega (way.value-is, way.if-sure-entry.is, entry, known.sure.is)
+    ])
+
+pub ledger-impl-Pool-closed-overflow_add-result {𝓁} : ledger-impl-Pool-closed-overflow_add-result-goal {𝓁}
+ledger-impl-Pool-closed-overflow_add-result known =
+    let w : _ = owed_width known.args.self.index known.args.self.flagged (omega known.ranges.self-index)
+      (omega known.ranges.self-flagged) in
+    omega (w.1, known.owed.ensures.value, known.ranges.self-lost)
+
+pub ledger-impl-Pool-closed-returns {𝓁} : ledger-impl-Pool-closed-returns-goal {𝓁}
+unfolding closed
+ledger-impl-Pool-closed-returns known o = rw known.owed.ensures.value refl
+
+pub ledger-impl-Pool-payment-returns-then-owed-limit {𝓁} : ledger-impl-Pool-payment-returns-then-owed-limit-goal {𝓁}
+unfolding pay
+ledger-impl-Pool-payment-returns-then-owed-limit known p is =
+    let all : leb (owedAt known.args.self.index known.args.shares) known.args.limit ≡ true =
+      grind_qf (known.if-owed-limit.is, known.owed-owed.ensures.value) in
+    let some-limit : 0 < known.args.limit = grind_qf (known.check.ensures.ok known.in_ok-check.is) in
+    rw (sym (ok_same is)) (rw (all, known.owed-owed.ensures.value) refl, some-limit, omega, λ h. h)
+
+pub ledger-impl-Pool-payment-returns {𝓁} : ledger-impl-Pool-payment-returns-goal {𝓁}
+unfolding pay
+ledger-impl-Pool-payment-returns known p is =
+    let some-limit : 0 < known.args.limit = grind_qf (known.check.ensures.ok known.in_ok-check.is) in
+    let clears : 0 < known.in_ok-cleared.field-0 = grind_qf (known.check-2.ensures.ok known.in_ok-check-2.is) in
+    rw (sym (ok_same is))
+      (paid, some-limit, subst (λ (r : Payment). r.cleared ≤ known.args.shares) (sym paid)
+        (cleared_le known.args.self.index known.args.shares known.args.limit known.requires.index.0), λ _. clears)
+  where
+    paid : ◌≡◌ {A = Payment} record { cleared = known.in_ok-cleared.field-0; cost = known.in_ok-narrow.field-0 }
+      (pay known.args.self.index known.args.shares known.args.limit)
+    paid =
+        let part : leb (owedAt known.args.self.index known.args.shares) known.args.limit ≡ false =
+          grind_qf (known.if-owed-limit.is, known.owed-owed.ensures.value) in
+        rw (part, known.narrow.ensures.ok _ known.in_ok-narrow.is, known.owed.ensures.value,
+          known.narrow-cleared.ensures.ok _ known.in_ok-cleared.is)
+          refl
+
+pub ledger-impl-Pool-write_down-overflow_add-lost {𝓁} : ledger-impl-Pool-write_down-overflow_add-lost-goal {𝓁}
+ledger-impl-Pool-write_down-overflow_add-lost known =
+    let w : _ = owed_width known.args.self.index known.args.shares (omega known.ranges.self-index) (omega known.ranges.shares) in
+    omega (w.1, known.owed.ensures.value, known.ranges.self-lost)
+
+pub ledger-impl-Pool-supply-returns {𝓁} : ledger-impl-Pool-supply-returns-goal {𝓁}
+unfolding grossBook
+ledger-impl-Pool-supply-returns known new credited o is =
+    let both : _ = ok_same is in
+    rw (sym (ap (λ x. x.0) both), sym (ap (λ x. x.1) both), cash, shares, known.roomier.ensures.value)
+      (runs ∙ ap (λ v. some (record (pool-with (b.cash + known.args.amount) (b.shares + known.in_ok-minted.field-0.0)) { room = roomier b.room known.args.amount; vault = v },
+        known.in_ok-minted.field-0.1)) moved)
+  where
+    pool-with : ℕ → ℕ → Pool
+    pool-with c s = record (specs.pool o known.args.self) { cash = c; shares = s; vault = c + o.surplus }
+
+    b : Pool
+    b = specs.pool o known.args.self
+
+    cash : known.in_ok-plus.field-0 ≡ b.cash + known.args.amount
+    cash = known.plus.ensures.ok _ known.in_ok-plus.is
+
+    shares : known.in_ok-plus-2.field-0 ≡ b.shares + known.in_ok-minted.field-0.0
+    shares = known.plus-2.ensures.ok _ known.in_ok-plus-2.is
+
+    moved : b.cash + o.surplus + known.args.amount ≡ b.cash + known.args.amount + o.surplus
+    moved = omega
+
+    unclosed : closed b ≡ false
+    unclosed = grind_qf (known.closed.ensures.value o, known.check-2.ensures.ok known.in_ok-check-2.is)
+
+    amount : 0 < known.args.amount
+    amount = grind_qf (known.check.ensures.ok known.in_ok-check.is)
+
+    pos : 0 < known.in_ok-minted.field-0.1
+    pos = grind_qf (known.check-3.ensures.ok known.in_ok-check-3.is)
+
+    enough : known.args.least ≤ known.in_ok-minted.field-0.1
+    enough = grind_qf (known.check-4.ensures.ok known.in_ok-check-4.is)
+
+    small : known.ceil_div.result ≤ 4611686018427387904
+    small = grind_qf (known.check-5.ensures.ok known.in_ok-check-5.is)
+
+    few : known.in_ok-plus-2.field-0 ≤ 9223372036854775808
+    few = grind_qf (known.check-6.ensures.ok known.in_ok-check-6.is)
+
+    computed : ceilDiv (grossBook (pool-with known.in_ok-plus.field-0 known.in_ok-plus-2.field-0)) ONE ≤ MAX-BOOK
+    computed =
+        rw (sym (known.ceil_div.ensures.value ∙ ap (λ n. ceilDiv n ONE) (known.gross.ensures.value o))) small
+
+    book : ceilDiv (grossBook (record b {
+      cash = b.cash + known.args.amount;
+      shares = b.shares + known.in_ok-minted.field-0.0;
+      vault = b.vault + known.args.amount;
+    })) ONE ≤ MAX-BOOK
+    book = subst (λ c. ceilDiv (c * ONE + debtShares b * b.index) ONE ≤ MAX-BOOK) cash computed
+
+    runs : local-supply b known.args.amount known.args.least
+      ≡ some (record b {
+        cash = b.cash + known.args.amount;
+        shares = b.shares + known.in_ok-minted.field-0.0;
+        room = roomier b.room known.args.amount;
+        vault = b.vault + known.args.amount;
+      }, known.in_ok-minted.field-0.1)
+    runs = supply_runs b known.args.amount known.args.least known.in_ok-minted.field-0.0 known.in_ok-minted.field-0.1
+      amount unclosed (known.mint-minted.ensures.value _ _ o known.in_ok-minted.is) pos enough book (omega (shares, few))
+
+pub ledger-impl-Pool-redeem-returns {𝓁} : ledger-impl-Pool-redeem-returns-goal {𝓁}
+ledger-impl-Pool-redeem-returns known new paid o is =
+    let both : _ = ok_same is in
+    let (left, held) = known.minus-left.ensures.ok _ known.in_ok-left.is in
+    let (cash, covered) = known.minus-cash.ensures.ok _ known.in_ok-cash.is in
+    let (room, most) = known.minus-room.ensures.ok _ known.in_ok-room.is in
+    let staked : known.args.shares ≤ known.args.staked = grind_qf (known.check-2.ensures.ok known.in_ok-check-2.is) in
+    let pos : 0 < known.in_ok-out.field-0 = grind_qf (known.check-3.ensures.ok known.in_ok-check-3.is) in
+    let enough : known.args.least ≤ known.in_ok-out.field-0 = grind_qf (known.check-4.ensures.ok known.in_ok-check-4.is) in
+    let product : _ = checked known.checked_mul.ensures.value known.in-Some.is in
+    let out : _ = known.narrow-out.ensures.ok _ known.in_ok-out.is in
+    let moved : known.args.self.cash + o.surplus - known.in_ok-out.field-0
+        ≡ known.args.self.cash - known.in_ok-out.field-0 + o.surplus = omega covered in
+    rw (sym (ap (λ x. x.0) both), sym (ap (λ x. x.1) both), left, cash, room, sym moved)
+      (redeem_runs (specs.pool o known.args.self) known.args.staked known.args.shares known.args.least
+        known.in_ok-out.field-0 staked (out ∙ rw (product, known.exit_value.ensures.value o) refl) pos enough covered most)
+
+-- The bonus that is left
+
+pub ledger-impl-Weights-spare_bonus-returns {𝓁} : ledger-impl-Weights-spare_bonus-returns-goal {𝓁}
+unfolding spareBonus
+ledger-impl-Weights-spare_bonus-returns known =
+    let spare : known.spare.result
+        ≡ known.args.self.least_bonus
+          + ((BPS + known.args.self.least_bonus) * known.args.proceeds / known.args.costs - (BPS + known.args.self.least_bonus)) =
+      known.spare.is ∙ ap (λ n. known.args.self.least_bonus + n) (known.less.ensures.value
+        ∙ ap (λ n. n * known.args.proceeds / known.args.costs - n) known.whole.is) in
+    elim known.if-spare-bonus.branch [
+      | inl way ↦ omega (way.value-is, way.if-spare-bonus.is, spare)
+      | inr way ↦ omega (way.value-is, way.if-spare-bonus.is, spare)
+    ]

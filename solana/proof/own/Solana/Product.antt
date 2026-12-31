@@ -1,0 +1,105 @@
+-- The high half of a product, from four products of halves.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use wrap
+from RattleMini.Code use Code
+from RattleMiniProof.Machine.Placed use At, past
+from RattleMiniProof.Solana.Lines use
+    AreRegisters, CanDo, Hold, Line, OnlyThese, Values, after_lines, by, lines_code, lines_run, low,
+    on, simple_can
+from RattleMiniProof.Solana.Running use From, Goal, Linked, Runner, World
+from RattleMiniProof.Solana.Station use Changed
+use Solana.Isa as I
+from Solana.Isa use Reg
+from Solana.Evaluate use high_product, product_on
+from SolanaMachine.Machine use Core
+from native.Nat use mul-le-mul
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev lines : List Line
+lines = [
+  on I.mov 2 0, by I.rsh 2 32, on I.mov 3 1, by I.rsh 3 32, low 0 0, low 1 1,
+  on I.mov 4 0, on I.mul 4 1, by I.rsh 4 32,
+  on I.mul 1 2, on I.add 1 4,
+  on I.mul 0 3, low 4 1, on I.add 0 4,
+  by I.rsh 1 32, by I.rsh 0 32, on I.add 0 1, on I.mul 2 3, on I.add 0 2
+]
+
+below_square : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → a * b ≤ (2 ^ 32 - 1) * (2 ^ 32 - 1)
+below_square a b small also =
+    mul-le-mul {n₂ = 2 ^ 32 - 1} {m₂ = 2 ^ 32 - 1} (omega only small) (omega only also)
+
+-- `l` and `h` are the halves of one factor, and `m` and `k` those of the other.
+halves : (l h m k : ℕ)
+    → l < 2 ^ 32 → h < 2 ^ 32 → m < 2 ^ 32 → k < 2 ^ 32
+    → let mixed = wrap (wrap (m * h) + wrap (l * m) / 2 ^ 32) in
+      wrap (wrap (wrap (wrap (l * k) + mixed % 2 ^ 32) / 2 ^ 32 + mixed / 2 ^ 32) + wrap (h * k))
+      ≡ (l + 2 ^ 32 * h) * (m + 2 ^ 32 * k) / 2 ^ 64
+halves l h m k a b c d =
+    let whole : (l + 2 ^ 32 * h) * (m + 2 ^ 32 * k)
+        ≡ l * m + 2 ^ 32 * (m * h) + 2 ^ 32 * (l * k) + 2 ^ 64 * (h * k) =
+      grind_qf only in
+    omega only (whole, below_square l m a c, below_square m h c b, below_square l k a d,
+      below_square h k b d)
+
+product_is : (v : Values) → v 0 < 2 ^ 64 → v 1 < 2 ^ 64 → after_lines lines v 0 ≡ v 0 * v 1 / 2 ^ 64
+product_is v a b =
+    let first : v 0 % 2 ^ 32 + 2 ^ 32 * (v 0 / 2 ^ 32) ≡ v 0 = omega only in
+    let second : v 1 % 2 ^ 32 + 2 ^ 32 * (v 1 / 2 ^ 32) ≡ v 1 = omega only in
+    halves (v 0 % 2 ^ 32) (v 0 / 2 ^ 32) (v 1 % 2 ^ 32) (v 1 / 2 ^ 32)
+      (omega only) (omega only a) (omega only) (omega only b)
+    ∙ λ i. first i * second i / 2 ^ 64
+
+-- ---- As code
+
+abbrev registers : (a : Reg) → ℕ → Reg
+registers a k = a + k
+
+are_five : (a : Reg) → a ≤ 4 → AreRegisters (registers a) 5
+are_five _ is_low = record {
+  small = λ _ inside. omega only (is_low, inside);
+  differ = λ _ _ _ _ same. omega only same;
+}
+
+same_code : (a : Reg) → high_product a (suc a) ≡ lines_code (registers a) lines
+unfolding product_on
+same_code a =
+    let zero : a ≡ a + 0 = omega only in
+    let one : suc a ≡ a + 1 = omega only in
+    let two : suc (suc a) ≡ a + 2 = omega only in
+    let three : suc (suc (suc a)) ≡ a + 3 = omega only in
+    let four : suc (suc (suc (suc a))) ≡ a + 4 = omega only in
+    λ i. product_on (zero i) (one i) (two i) (three i) (four i)
+
+mod _ {linked : Linked} {runner : Runner linked} {goal : Goal runner} {w : World runner} where
+  pub product_runs : (pointer depth : ℕ) (a pc : ℕ) (s : Core)
+      → (0 < a) × (a ≤ 4)
+      → (s.register a < 2 ^ 64) × (s.register (suc a) < 2 ^ 64)
+      → At linked.text (high_product a (suc a)) pc
+      → ((t : Core)
+          → t.register a ≡ s.register a * s.register (suc a) / 2 ^ 64
+          → Changed pointer depth a s t
+          → From goal w (past (high_product a (suc a)) pc) t)
+      → From goal w pc s
+  product_runs pointer depth a pc s inside are_words at rest =
+      let v : Values = λ k. s.register (a + k) in
+      let zero : a + 0 ≡ a = omega only in
+      let one : a + 1 ≡ suc a = omega only in
+      let is = same_code a in
+      lines_run (are_five a inside.1) lines v pc s (subst (λ c. At linked.text c pc) is at)
+        (simple_can 5 lines v refl)
+        (λ _ _. refl)
+        λ t hold only.
+          subst (λ c. From goal w (past c pc) t) is
+            (rest t
+              (ap t.register (sym zero) ∙ hold 0 omega
+                ∙ product_is v (omega only (ap s.register zero, are_words))
+                    (omega only (ap s.register one, are_words))
+                ∙ λ i. s.register (zero i) * s.register (one i) / 2 ^ 64)
+              (record {
+                registers = λ other kept.
+                    only.others other λ k below same. omega only (kept, below, same, inside);
+                calls = only.calls;
+                bytes = λ address _ i. only.bytes i address;
+              }))

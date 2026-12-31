@@ -1,0 +1,460 @@
+-- Parts of this are Rattle's, from its compiler/backend/refinement/function/src/Simulation.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- A run of the machine that exits is explained by a run of MIR.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use Builtin, Invocation, BuiltinAnswer
+from RattleDenotation.Platform use Event
+use RattleDenotation.Program as Mir
+from RattleFunction.Agreement use IsPublic, IsWellFormed, MayBecome
+from RattleFunction.Cache use no_updates
+from RattleFunction.Operations use HasFaulted, IsRoutine, at_builtin, is_readable, is_writable, resumed, routine_result
+from RattleFunction.Processor use Access, reads, writes, Cpu, Rights, Routine, in_cache, overflow, panic, program_in
+from RattleInstances.Program use callee_of, enter, or_instance
+use RattleInstances.Thread as Declaring
+from RattleLanguage.Bytes use end_of, range
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value
+use RattleMachine.History
+from RattleMachine.Machine use Steps, faulted, first_step, halted, halts, no_steps, schedules
+from RattleMachine.Thread use
+    Caller, Computation, Thread, ThreadStep, at_node, calls, chooses, reserves, returns
+from RattleMachine.World use World
+from RattleMemory.Memory use perform_memory
+from RattleMemory.Result use done
+from RattleMiniProof.Sequential.Compose use WholeSimulation
+from RattleMiniProof.Sequential.Simulation use
+    IsCall, IsReturn, Reaches, State, aborts, after_instruction, after_step, arrives, assumes, by_finding, by_instruction,
+    by_memory, by_routine, by_step, faults, panics, plain_rights, synchronizes, the_cache
+from RattleMiniProof.Solana.Running use Allows, GoesOn, Linked, Registers, Runner, core_of, the_processor
+from RattleMiniProof.Host use Host, runner_of
+from RattleMiniProof.Whole.Formed use ArePlaced, SparesImage, outside_start, writable_is_low, writes_keep_form
+from RattleMiniProof.Whole.Keeping use keeps
+from RattleMiniProof.Whole.Stepping use IsReal, step_keeps
+from RattleMiniProof.Whole.Worlds use Faults, Performed, alone, does, finds, goes_on, is_at_fault, local_is_same, local_is_silent, follows_move, steps_then
+from RattleTrees.Node use choose, fault, op, ret
+from RattleTrees.Tree use root
+from SolanaMachine.Machine use
+    Core, Outcome, Step, SystemCall, access_of, asks, ends, fails, goes, other_call, outcome,
+    system_call_of, unknown
+use SolanaMachine.Machine as M
+from SolanaMachine.Runs use Asked, Exits, asked_by, exits_here, steps_on
+from native.Nat use mod-eq_of_lt
+from std.Bool use false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record Outside : Type 1 where
+  -- What MIR has done is what the machine has done, to these bytes.
+  pub Tells : List Event → List Asked → (bytes : ℕ → ℕ) → Type 0
+  pub looks_outside : (trace : List Event) (calls : List Asked) (before after : ℕ → ℕ)
+      → ((address : ℕ) → outside_start ≤ address → after address ≡ before address)
+      → Tells trace calls before
+      → Tells trace calls after
+
+mod _ {linked : Linked} (host : Host linked) (outside : Outside) where
+  abbrev pub runner : Runner linked
+  runner = runner_of host
+
+  abbrev pub Now : Type 0
+  Now = State (the_processor runner)
+
+  -- What holds all the time, beside the simulation's own invariant
+  pub record Holds (now : Now) (world : World) (calls : List Asked) : Type 0 where
+    pub formed : IsWellFormed runner.setting now.memory now.cpu.bytes
+    pub placed : ArePlaced runner.setting now.memory
+    pub spares : SparesImage runner.setting now.touched
+    pub is_real : IsReal (core_of now.cpu)
+    pub same_memory : world.memory ≡ now.memory
+    pub is_awake : world.sleepers ≡ []
+    pub tells : outside.Tells world.trace calls now.cpu.bytes
+
+  abbrev pub ExitsFrom : (steps : ℕ) → Now → List Asked → (result : ℕ) (last : Core) → Type 0
+  ExitsFrom steps now = Exits linked.text steps now.cpu.registers.counter (core_of now.cpu)
+
+  -- The run goes on from a later state that meets the goal.
+  pub record Arrived (program : Mir.Program) (Goal : Now → Type 0) (from : Now) (world : World)
+      (steps : ℕ) (all : List Asked) (result : ℕ) (last : Core) : Type 0 where
+    pub now : Now
+    pub world_now : World
+    pub past : List Asked
+    pub future : List Asked
+    pub steps_left : ℕ
+    pub meets : Goal now
+    pub holds : Holds now world_now past
+    pub same_calls : past ++ future ≡ all
+    pub mir : Steps program (alone from.thread world) (alone now.thread world_now)
+    pub exits : ExitsFrom steps_left now future result last
+    pub counts : now.instructions + steps_left ≤ from.instructions + steps
+
+  -- What the linker answers for
+  pub record IsClosed : Type 0 where
+    pub has_no_locals : (id : StaticId) (size align : ℕ)
+        → runner.setting.image.thread_local_offset id size align ≡ none
+    pub has_no_cache : (address : ℕ) → in_cache runner.setting.image address ≡ false
+    pub ends_in_failure : (routine : Routine) (pc steps : ℕ) (s : Core) (calls : List Asked)
+        (result : ℕ) (last : Core)
+        → (routine ≡ overflow) ⊎ (routine ≡ panic)
+        → runner.setting.image.entry routine ≡ some pc
+        → ¬ (Exits linked.text steps pc s calls result last)
+    pub serves : {o : Builtin} (next : BuiltinAnswer o → Computation) (callers : List Caller)
+        (routine : Routine) (arguments : List Value) (now : Now) (world : World)
+        (past future : List Asked) (steps result : ℕ) (last : Core)
+        → now.thread ≡ at_builtin o next callers
+        → IsRoutine o routine arguments
+        → IsCall (the_processor runner) runner.setting routine arguments now
+        → Holds now world past
+        → ExitsFrom steps now future result last
+        → Faults runner.setting.program (alone now.thread world)
+          ⊎ Arrived runner.setting.program
+              (λ after. (answer : BuiltinAnswer o) × (later : Now)
+                × IsReturn (the_processor runner) runner.setting routine arguments now
+                    (routine_result o answer) later
+                × (after
+                    ≡ record
+                        (after_step (the_processor runner) runner.setting now (resumed (next answer) callers)
+                          later.memory)
+                        { cpu = later.cpu; tables = later.tables; touched = [] }))
+              now world steps (past ++ future) result last
+
+  mod _ (closed : IsClosed) where
+    abbrev pub program : Mir.Program
+    program = runner.setting.program
+
+    abbrev pub the_goal : (Goal : Now → Type 0) (from : Now) (world : World) (steps : ℕ) (all : List Asked)
+        (result : ℕ) (last : Core) → Type 0
+    the_goal Goal from world steps all result last =
+        Faults program (alone from.thread world) ⊎ Arrived program Goal from world steps all result last
+
+    -- Both have moved, and then the rest goes well.
+    after_moving : {Goal : Now → Type 0} {from next : Now} {world later : World} {steps left : ℕ}
+        {all : List Asked} {result : ℕ} {last : Core}
+        → Steps program (alone from.thread world) (alone next.thread later)
+        → next.instructions + left ≤ from.instructions + steps
+        → the_goal Goal next later left all result last
+        → the_goal Goal from world steps all result last
+    after_moving moved _ (inl (later, goes_there, is_wrong)) = inl (later, steps_then moved goes_there, is_wrong)
+    after_moving moved low (inr it) = inr (record {
+      now = it.now;
+      world_now = it.world_now;
+      past = it.past;
+      future = it.future;
+      steps_left = it.steps_left;
+      meets = it.meets;
+      holds = it.holds;
+      same_calls = it.same_calls;
+      mir = steps_then moved it.mir;
+      exits = it.exits;
+      counts = omega only (it.counts, low);
+    })
+
+    same_entry : (invocation : Invocation)
+        → enter (program_in runner.setting) invocation ≡ RattleDenotation.Program.enter program invocation
+    same_entry invocation =
+        ap (λ all. or_instance (program_in runner.setting) all invocation)
+          (host.has_no_instances (callee_of invocation))
+
+    asks_nothing : (rights : Rights) (s after : Core) (access : Option Access) (it : Outcome)
+        → GoesOn rights s access it
+        → asked_by it s after ≡ []
+    asks_nothing _ _ _ _ (goes _ _) _ = refl
+    asks_nothing rights s after _ (asks hash _) may = quiet (system_call_of hash) may
+      where
+        quiet : (call : SystemCall)
+            → (elim call as (λ _. Type 0) [
+              | M.moves_bytes ↦
+                  Allows rights (some (reads (range (s.register 2) (s.register 3))))
+                  × Allows rights (some (writes (range (s.register 1) (s.register 3))))
+              | M.fills_bytes ↦ Allows rights (some (writes (range (s.register 1) (s.register 3))))
+              | _ ↦ ⊥
+            ])
+            → (elim call as (λ _. List Asked) [
+              | other_call _ ↦ [ record { hash = hash; before = s; after = after } ]
+              | _ ↦ []
+            ])
+              ≡ []
+        quiet M.aborts never = absurd never
+        quiet M.moves_bytes _ = refl
+        quiet M.fills_bytes _ = refl
+        quiet (other_call _) never = absurd never
+    asks_nothing _ _ _ _ (ends _) never = absurd never
+    asks_nothing _ _ _ _ fails never = absurd never
+    asks_nothing _ _ _ _ unknown never = absurd never
+
+    -- The processor's registers for a real core
+    abbrev shown : (pc : ℕ) → Core → Cpu Registers
+    shown pc s = record {
+      registers = record { counter = pc; register = s.register; calls = s.calls };
+      bytes = s.bytes;
+    }
+
+    is_shown : (pc : ℕ) (s : Core) → IsReal s → core_of (shown pc s) ≡ s
+    is_shown pc s real = λ i. record {
+      register = λ r. mod-eq_of_lt (real.registers r) i;
+      calls = s.calls;
+      bytes = s.bytes;
+    }
+
+    stack_is_low : end_of runner.setting.stack ≤ outside_start
+    stack_is_low = rw host.has_stack (omega only)
+
+    pub plain_step : {before after : Thread}
+        → Declaring.ThreadStep (program_in runner.setting) before after
+        → ThreadStep program before after
+    plain_step (Declaring.chooses arity next callers choice) = chooses arity next callers choice
+    plain_step (Declaring.reserves room next callers) = reserves room next callers
+    plain_step (Declaring.calls invocation next callers) =
+        subst
+          (λ tree.
+            ThreadStep program (at_node (op (inr invocation) next) callers)
+              (at_node (root tree) (next ∷ callers)))
+          (sym (same_entry invocation)) (calls invocation next callers)
+    plain_step (Declaring.returns value caller callers) = returns value caller callers
+
+    has_fault : (thread : Thread) (world : World)
+        → world.sleepers ≡ []
+        → HasFaulted thread
+        → Faults program (alone thread world)
+    has_fault (at_node fault callers) world is_awake _ =
+        (halted faulted world.trace,
+          first_step
+            (schedules [ at_node fault callers ] world 0 (at_node fault callers) refl (rw is_awake refl)
+              (halts (at_node fault callers) faulted refl))
+            (no_steps _), refl)
+    has_fault (at_node (ret _) _) _ _ never = absurd never
+    has_fault (at_node (op _ _) _) _ _ never = absurd never
+    has_fault (at_node (choose _ _) _) _ _ never = absurd never
+
+    -- What holds after a step of the machine
+    one_instruction : (now : Now) (world : World) (past : List Asked) (pc : ℕ) (after : Core)
+        → Holds now world past
+        → GoesOn (plain_rights (the_processor runner) runner.setting now) (core_of now.cpu)
+            (access_of linked.text now.cpu.registers.counter (core_of now.cpu))
+            (outcome linked.text now.cpu.registers.counter (core_of now.cpu))
+        → Step linked.text (now.cpu.registers.counter, core_of now.cpu) (pc, after)
+        → IsReal after
+          × Holds (after_instruction (the_processor runner) runner.setting now (shown pc after)) world past
+    one_instruction now world past pc after holds safe step =
+        let setting = runner.setting in
+        let can_write = is_writable setting now.memory now.touched in
+        let can_read = λ (address : ℕ).
+          is_readable setting now.memory now.touched address
+          || in_cache setting.image address
+            && (the_cache (the_processor runner) setting).is_fixed now.tables address in
+        let (real, changes) =
+          step_keeps can_read can_write linked.text now.cpu.registers.counter pc (core_of now.cpu) after
+            holds.is_real safe step in
+        (real, record {
+          formed =
+              writes_keep_form setting now.memory now.cpu.bytes holds.formed holds.placed stack_is_low
+                now.touched after.bytes holds.spares real.bytes changes;
+          placed = holds.placed;
+          spares = holds.spares;
+          is_real = rw (is_shown pc after real) real;
+          same_memory = holds.same_memory;
+          is_awake = holds.is_awake;
+          tells =
+              outside.looks_outside world.trace past now.cpu.bytes after.bytes
+                (λ address high. elim (changes address) [
+                  | inl same ↦ same
+                  | inr writes_it ↦
+                      absurd (false≢true (
+                        sym (writable_is_low setting now.memory now.cpu.bytes holds.formed holds.placed
+                          stack_is_low now.touched address high)
+                        ∙ writes_it))
+                ])
+                holds.tells;
+        })
+
+    -- Nobody else changes memory.
+    stays : {now : Now} → MayBecome runner.setting (λ _. true) now.memory now.cpu.bytes now.memory now.cpu.bytes
+    stays = record {
+      same_addresses = λ _ block there _. (block, there, refl, refl);
+      same_stack_blocks = λ _. refl;
+      same_private_bytes = λ _ _ _. refl;
+    }
+
+    same_holds : {now next : Now} {world : World} {past : List Asked}
+        → Holds now world past
+        → next.memory ≡ now.memory
+        → next.touched ≡ now.touched
+        → next.cpu ≡ now.cpu
+        → Holds next world past
+    same_holds holds memory touched cpu = record {
+      formed = rw (memory, cpu) holds.formed;
+      placed = rw memory holds.placed;
+      spares = rw touched holds.spares;
+      is_real = rw cpu holds.is_real;
+      same_memory = holds.same_memory ∙ sym memory;
+      is_awake = holds.is_awake;
+      tells = rw cpu holds.tells;
+    }
+
+    pub follow : {Goal : Now → Type 0} {now : Now}
+        → Reaches (the_processor runner) runner.setting Goal now
+        → (world : World) (past future : List Asked) (steps result : ℕ) (last : Core)
+        → Holds now world past
+        → ExitsFrom steps now future result last
+        → the_goal Goal now world steps (past ++ future) result last
+    follow {now = now} (arrives meets) world past future steps _ _ holds exits = inr (record {
+      now = now;
+      world_now = world;
+      past = past;
+      future = future;
+      steps_left = steps;
+      meets = meets;
+      holds = holds;
+      same_calls = refl;
+      mir = no_steps _;
+      exits = exits;
+      counts = omega;
+    })
+    follow (faults has_faulted) world past future steps result last holds exits =
+        inl (has_fault _ world holds.is_awake has_faulted)
+    follow (panics is_at _) world past future steps result last holds exits =
+        absurd (closed.ends_in_failure panic _ steps _ future result last (inr refl) is_at exits)
+    follow (aborts is_at _) world past future steps result last holds exits =
+        absurd (closed.ends_in_failure overflow _ steps _ future result last (inl refl) is_at exits)
+    follow (assumes next) world past future steps result last holds exits =
+        follow (next (holds.formed, no_updates, λ address inside.
+              absurd (false≢true (sym (closed.has_no_cache address) ∙ inside)))) world past future steps result
+          last holds exits
+    follow (by_instruction safe next) world past _ _ result last holds (exits_here is_end) =
+        absurd (rw is_end at safe)
+    follow {Goal = Goal} {now = now} (by_instruction safe next) world past _ _ result last holds
+        (steps_on {steps = left} {next = pc} {t = after} {later = later} step rest) =
+        let (real, holds_after) = one_instruction now world past pc after holds safe step in
+        let same = is_shown pc after real in
+        let quiet =
+          asks_nothing (plain_rights (the_processor runner) runner.setting now) (core_of now.cpu) after
+            (access_of linked.text now.cpu.registers.counter (core_of now.cpu))
+            (outcome linked.text now.cpu.registers.counter (core_of now.cpu)) safe in
+        subst (λ calls. the_goal Goal now world (suc left) (past ++ (calls ++ later)) result last) (sym quiet) (
+          after_moving (no_steps _) omega
+            (follow (next (shown pc after) (rw same step)) world past later left result last holds_after
+              (rw same rest)))
+    follow (by_step move next) world past future steps result last holds exits =
+        after_moving (follows_move world holds.is_awake (plain_step move)) omega
+          (follow next world past future steps result last (same_holds holds refl refl refl) exits)
+    follow {now = now} (by_memory {o = o} {next = continue} {callers = callers} is_at choice is_local
+          possible next) world past future steps result last holds exits =
+        let local_now = rw (sym holds.same_memory) at is_local in
+        let gone =
+          does host.is_for_x86 runner.setting world holds.is_awake o choice continue callers
+            (perform_memory x86_64 o choice world.memory) refl
+            (λ never. possible 0 (
+              local_is_same runner.setting now.memory o choice is_local
+              ∙ ap (perform_memory x86_64 o choice) (sym holds.same_memory)
+              ∙ never))
+            (λ answer. local_is_silent runner.setting now.memory o choice answer world.trace is_local) in
+        elim gone [
+          | is_at_fault at_fault ↦ inl (rw is_at at_fault)
+          | goes_on answer memory made performed ↦
+              let made_now : perform_memory x86_64 o choice now.memory ≡ done (answer, memory) =
+                ap (perform_memory x86_64 o choice) (sym holds.same_memory) ∙ made in
+              let kept =
+                keeps runner.setting now.memory now.cpu.bytes holds.formed holds.placed stack_is_low
+                  now.touched holds.spares o choice answer memory is_local made_now in
+              after_moving (rw is_at performed.steps) omega
+                (follow
+                  (next 0 answer memory
+                    (local_is_same runner.setting now.memory o choice is_local ∙ made_now))
+                  performed.world_after past future steps result last
+                  (record {
+                    formed = kept.is_formed;
+                    placed = kept.are_placed;
+                    spares = kept.spares_image;
+                    is_real = holds.is_real;
+                    same_memory = performed.memory_is;
+                    is_awake = performed.is_awake;
+                    tells = rw performed.same_trace holds.tells;
+                  })
+                  exits)
+        ]
+    follow {now = now} (by_finding {address = address} is_at in_sync next) world past future steps result last holds exits =
+        let placed = subst (ArePlaced runner.setting) (sym holds.same_memory) holds.placed in
+        let it = finds host.is_for_x86 runner.setting world holds.is_awake placed closed.has_no_locals is_at in
+        let Described = (the_cache (the_processor runner) runner.setting).Describes now.tables in
+        let there =
+          subst (λ memory. IsPublic Described memory it.provenance) holds.same_memory
+            (it.is_public Described) in
+        let synced =
+          synchronizes (stays {now = now}) no_updates in_sync
+            (holds.formed, no_updates, λ address inside.
+              absurd (false≢true (sym (closed.has_no_cache address) ∙ inside))) in
+        after_moving it.performed.steps omega
+          (follow (next (record now { touched = [] }) it.provenance synced there)
+            it.performed.world_after past future steps result last
+            (record {
+              formed = holds.formed;
+              placed = holds.placed;
+              spares = λ _ never. absurd (false≢true never);
+              is_real = holds.is_real;
+              same_memory = it.performed.memory_is ∙ holds.same_memory;
+              is_awake = it.performed.is_awake;
+              tells = rw it.performed.same_trace holds.tells;
+            })
+            exits)
+    follow {Goal = Goal} {now = now} (by_routine {next = continue} {callers = callers} {routine = routine} {arguments = arguments}
+          is_at is_routine is_call next) world past future steps result last holds exits =
+        elim (closed.serves continue callers routine arguments now world past future steps result last is_at
+          is_routine is_call holds exits) [
+          | inl at_fault ↦ inl at_fault
+          | inr it ↦
+              let (answer, later, returned, same) = it.meets in
+              let holds_after = subst (λ after. Holds after it.world_now it.past) same it.holds in
+              let exits_after = subst (λ after. ExitsFrom it.steps_left after it.future result last) same it.exits in
+              let moved = subst (λ (after : Now). Steps program (alone now.thread world) (alone after.thread it.world_now)) same it.mir in
+              let counts = subst (λ (after : Now). after.instructions + it.steps_left ≤ now.instructions + steps) same it.counts in
+              subst (λ all. the_goal Goal now world steps all result last) it.same_calls (
+                after_moving moved counts
+                  (follow (next answer later returned) it.world_now it.past it.future it.steps_left result
+                    last holds_after exits_after))
+        ]
+
+    -- A loop of stretches ends, since each takes a step of a run that does.
+    mod _ {start : Now} {Done : Now → Type 0}
+        (whole : WholeSimulation (the_processor runner) runner.setting start Done) where
+      stretches : (fuel : ℕ) (now : Now) (world : World) (past future : List Asked) (steps result : ℕ)
+          (last : Core)
+          → steps < fuel
+          → whole.Invariant now
+          → Holds now world past
+          → ExitsFrom steps now future result last
+          → the_goal Done now world steps (past ++ future) result last
+      stretches zero _ _ _ _ _ _ _ never _ _ _ = absurd (omega only never)
+      stretches (suc fuel) now world past future steps result last enough inside holds exits =
+          elim (follow (whole.is_kept now inside) world past future steps result last holds exits) [
+            | inl at_fault ↦ inl at_fault
+            | inr it ↦ elim it.meets [
+              | inl is_done ↦ inr (record {
+                now = it.now;
+                world_now = it.world_now;
+                past = it.past;
+                future = it.future;
+                steps_left = it.steps_left;
+                meets = is_done;
+                holds = it.holds;
+                same_calls = it.same_calls;
+                mir = it.mir;
+                exits = it.exits;
+                counts = it.counts;
+              })
+              | inr (moved, again) ↦
+                  subst (λ all. the_goal Done now world steps all result last) it.same_calls (
+                    after_moving it.mir it.counts
+                      (stretches fuel it.now it.world_now it.past it.future it.steps_left result last
+                        (omega only (moved.1, it.counts, enough)) again it.holds it.exits))
+            ]
+          ]
+
+      pub runs_to_the_end : (world : World) (past future : List Asked) (steps result : ℕ) (last : Core)
+          → Holds start world past
+          → ExitsFrom steps start future result last
+          → the_goal Done start world steps (past ++ future) result last
+      runs_to_the_end world past future steps result last holds exits =
+          stretches (suc steps) start world past future steps result last (omega only) whole.at_start
+            holds exits

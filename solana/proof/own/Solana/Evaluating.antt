@@ -1,0 +1,471 @@
+-- Parts of this are Rattle's, from its bootstrap/proof/src/Machine/X64/Theorem.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- A word's code computes its value.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Width
+from Rattle.assembler.specs.Machine use byte_count, load as read, wrap
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Proofs.Options use bind_found
+from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMini.Words use
+    Binary, Half, Word, above, address_of, below, binary, choose, compare_bytes, load, long_quotient,
+    long_remainder, number, thread_pointer, unary
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, apply, compared, value
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of, size_of-join
+from RattleMiniProof.Machine.Words use value_is_word
+from RattleMiniProof.Solana.Comparison use comparison_runs
+from RattleMiniProof.Solana.Instructions use jump_size_is, step_alu, step_alu_reg, step_if, step_jump, step_number
+from RattleMiniProof.Solana.Operators use
+    is_displacement, is_small_number, test_is_right, unary_runs, with_number_runs
+from RattleMiniProof.Solana.Parts use
+    divides_gives, frame_address_is, item_gives, load_gives, on_registers_gives, worth_of
+from RattleMiniProof.Solana.Running use From, Goal, Linked, Runner, World, same_address
+from RattleMiniProof.Solana.Saving use Computes, apart_runs, placed_runs
+from RattleMiniProof.Solana.Station use
+    Changed, IsAt, Runs, Station, changed_then, has_set, keeps, sets, still_at, then_sets
+use Solana.Isa as I
+from Solana.Isa use Reg, over
+from Solana.Evaluate use
+    Target, based, comparison, direct, displacement, frame_address, highest, image_start, in_half, into,
+    jump_if_zero, long_division, on_registers, separate, small_number, test_of, unless_with, with_number,
+    word_code
+from SolanaMachine.Machine use Core, set_register
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) {w : World runner}
+    (station : Station runner w) (bytes : ℕ → ℕ) where
+  abbrev Can : Word → Type 0
+  Can = CanCompute station.frame station.rights bytes
+
+  abbrev worth : Word → ℕ
+  worth = value station.frame bytes
+
+  abbrev pointer : ℕ
+  pointer = station.frame.pointer
+
+  abbrev code_of : Word → Target
+  code_of = into station.frame.places
+
+  abbrev ComputesWord : Word → Type 0
+  ComputesWord word = Can word → Computes goal station bytes 8 (worth word) (code_of word)
+
+  is_word : (word : Word) → Can word → worth word < 2 ^ 64
+  is_word word can = value_is_word {rights = station.rights} station.fits word can
+
+  -- ---- Loads
+
+  -- The register and the displacement make up this address.
+  abbrev Bases : (n : ℕ) → Reg → (depth : ℕ) → Code × ℕ → Type 0
+  Bases n r depth it =
+      (from : ℕ) (s : Core)
+      → (0 < r) × (r ≤ 8)
+      → At linked.text it.0 from
+      → IsAt station.frame bytes s
+      → Runs goal w it.0 from s λ t.
+        (wrap (t.register r + it.1) ≡ n) × Changed pointer depth r s t
+
+  loads_based : (r : Reg) (width : Width) (n depth from : ℕ) (s : Core) (it : Code × ℕ)
+      → Bases n r depth it
+      → AllIn station.rights.may_read n (byte_count width)
+      → (0 < r) × (r ≤ 8)
+      → let code = it.0 ++ I.load width r (over r it.1) in
+        At linked.text code from
+        → IsAt station.frame bytes s
+        → Runs goal w code from s λ t.
+          (t.register r ≡ read (byte_count width) n bytes) × Changed pointer depth r s t
+  loads_based r width n depth from s it bases can inside code at rest =
+      bases from s inside (first_of code) at λ t (is, changed).
+        load_gives station bytes goal depth r width (over r it.1) n (omega only inside)
+          (still_at at changed) is can (rest_of code) λ u (has, more).
+            same_address (past-join _ _ from)
+              (rest u (has, changed_then {deeper = depth} {higher = r} (omega only) changed more))
+
+  loading : (width : Width) (address : Word)
+      → ComputesWord address
+      → ((r : Reg) (depth : ℕ) (it : Code × ℕ)
+          → Can address
+          → based station.frame.places address r depth ≡ some it
+          → Bases (worth address) r depth it)
+      → ComputesWord (load width address)
+  unfolding into CanCompute value
+  loading width address plain with_base can r depth from s inside code at rest =
+      by_frame (frame_address address) refl
+    where
+      by_base :
+          frame_address address ≡ none
+          → (found : Option (Code × ℕ)) → based station.frame.places address r depth ≡ found
+          → From goal w from s
+      by_base not_frame (some it) is_based =
+          loads_based r width _ depth from s it (with_base r depth it can.0 is_based) can.1 inside
+            (rw (not_frame, is_based) at code) at
+            λ t holds. same_address (rw (not_frame, is_based) refl) (rest t holds)
+      by_base not_frame none is_based =
+          loads_based r width _ depth from s (code_of address r depth, 0)
+            (λ start first fits placed there next.
+              plain can.0 r depth start first fits placed there λ t (has, changed).
+                next t (omega only (has, is_word address can.0), changed))
+            can.1 inside (rw (not_frame, is_based) at code) at
+            λ t holds. same_address (rw (not_frame, is_based) refl) (rest t holds)
+
+      by_frame : (found : Option I.Address) → frame_address address ≡ found → From goal w from s
+      by_frame (some it) is_frame =
+          let (is, base) = frame_address_is station bytes address it s is_frame can.0 at.pointer in
+          load_gives station bytes goal depth r width it _ (omega only inside, omega only base) at is can.1
+            (rw is_frame at code)
+            λ t holds. same_address (rw is_frame refl) (rest t holds)
+      by_frame none is_frame = by_base is_frame _ refl
+
+  basing : (op : Binary) (a b : Word) (r : Reg) (depth : ℕ) (it : Code × ℕ)
+      → ComputesWord a
+      → Can (binary op a b)
+      → based station.frame.places (binary op a b) r depth ≡ some it
+      → Bases (worth (binary op a b)) r depth it
+  unfolding based CanCompute value
+  basing op a b r depth it first can found =
+      let (n, adds, same) = bind_found (displacement op b) _ found in
+      let (is_add, is_number, small) = is_displacement op b n adds in
+      let is_sum : worth (binary op a b) ≡ wrap (worth a + wrap n) =
+        λ i. worth (binary (is_add i) a (is_number i)) in
+      subst (Bases (worth (binary op a b)) r depth) (some-injective _ _ same)
+        λ from s inside code at rest.
+          first can.0 r depth from s inside code at λ t (has, changed).
+            rest t (omega only (has, is_sum, small), changed)
+
+  -- ---- Operators
+
+  applying : (op : Binary) (a b : Word)
+      → ComputesWord a → ComputesWord b → ComputesWord (binary op a b)
+  unfolding into CanCompute value direct
+  applying op a b first second can r depth from s inside code at rest = by_kind (direct op b r) refl
+    where
+      by_kind : (found : Option Code) → direct op b r ≡ found → From goal w from s
+      by_kind (some own) is_direct =
+          let placed = rw is_direct at code in
+          let (n, is_small, is_own) = bind_found (small_number b) _ is_direct in
+          let (is_number, small) = is_small_number b n is_small in
+          first can.0 r depth from s inside (first_of placed) at λ t (has, changed).
+            let is_n : worth b ≡ n = ap worth is_number ∙ omega only small in
+            with_number_runs goal t op r n own (omega only inside) is_own (rest_of placed)
+              (same_address (rw is_direct (past-join _ _ from)) (
+                rest _ (has_set r _ t ∙ (λ i. apply op (has i) (sym is_n i)),
+                  then_sets r _ changed (omega only inside))))
+      by_kind none is_direct =
+          placed_runs goal station bytes _
+            (λ at_reg d. code_of a at_reg d ++ (code_of b (suc at_reg) d ++ on_registers op at_reg (suc at_reg)))
+            (λ q d start x low placed there next.
+              first can.0 q d start x (omega only low) (first_of placed) there λ t (is_a, one).
+                second can.1 (suc q) d _ t (omega only low) (first_of (rest_of placed)) (still_at there one)
+                  λ u (is_b, two).
+                    let still_a : u.register q ≡ worth a = two.registers q (inl (omega only low)) ∙ is_a in
+                    on_registers_gives station bytes goal d q op (omega only low)
+                      (omega only (still_a, is_word a can.0), omega only (is_b, is_word b can.1))
+                      (subst (RattleMiniProof.Machine.Meaning.CanApply op) (sym is_b) can.2)
+                      (rest_of (rest_of placed))
+                      λ v (is, three).
+                        same_address (past-join _ _ start ∙ past-join _ _ _) (
+                          next v (is ∙ (λ i. apply op (still_a i) (is_b i)),
+                            changed_then {deeper = d} {higher = q} (omega only)
+                              (changed_then {deeper = d} {higher = suc q} (omega only) one two) three)))
+            r depth from s inside (rw is_direct at code) at
+            λ t holds. same_address (rw is_direct refl) (rest t holds)
+
+  -- ---- Jumping past what follows if a word is zero
+
+  abbrev Skips : (n : ℕ) → Code → (distance depth r from : ℕ) → Core → Type 0
+  Skips n code distance depth r from s =
+      (n ≡ 0 → (t : Core) → Changed pointer depth r s t → From goal w (past code from + distance) t)
+      → (¬ (n ≡ 0) → (t : Core) → Changed pointer depth r s t → From goal w (past code from) t)
+      → From goal w from s
+
+  skips_plain : (n : ℕ) (whole : Target) (r depth distance from : ℕ) (s : Core)
+      → Computes goal station bytes 8 n whole
+      → (0 < r) × (r ≤ 4)
+      → let code = whole r depth ++ I.jump_if I.eq r (I.num 0) distance in
+        At linked.text code from
+        → IsAt station.frame bytes s
+        → Skips n code distance depth r from s
+  skips_plain n whole r depth distance from s runs inside code at taken not_taken =
+      let end = past-join (whole r depth) (I.jump_if I.eq r (I.num 0) distance) from in
+      runs r depth from s (omega only inside) (first_of code) at λ t (is, changed).
+        step_if I.eq r (I.num 0) distance _ (rest_of code) (omega only inside, tt) (omega only end)
+          (λ holds. taken (grind_qf only (holds, is)) t changed)
+          λ fails. same_address end (not_taken (grind_qf only (fails, is)) t changed)
+
+  abbrev tested : (a b : Word) → I.Test → Reg → (depth distance : ℕ) → Code
+  tested a b test r depth distance = elim (small_number b) [
+    | some n ↦ code_of a r depth ++ I.jump_if test r (I.num n) distance
+    | none ↦ code_of a r depth ++ (code_of b (suc r) depth ++ I.jump_if test r (I.reg (suc r)) distance)
+  ]
+
+  skips_test : (op : Binary) (a b : Word) (r depth distance from : ℕ) (s : Core) (test : I.Test × I.Test)
+      → ComputesWord a → ComputesWord b
+      → Can (binary op a b)
+      → test_of op ≡ some test
+      → (0 < r) × (r ≤ 4)
+      → let code = tested a b test.1 r depth distance in
+        At linked.text code from
+        → IsAt station.frame bytes s
+        → Skips (worth (binary op a b)) code distance depth r from s
+  unfolding CanCompute value
+  skips_test op a b r depth distance from s test first second can is_test inside code at taken not_taken =
+      by_kind (small_number b) refl
+    where
+      right : (x y : ℕ) → SolanaMachine.Machine.holds (RattleMiniProof.Solana.Instructions.test_for test.1) x y ≡ eqb (apply op x y) 0
+      right x y = (test_is_right op test x y is_test).1
+
+      by_kind : (found : Option ℕ) → small_number b ≡ found → From goal w from s
+      by_kind (some n) is_small =
+          let placed = rw is_small at code in
+          let (is_number, small) = is_small_number b n is_small in
+          let end = past-join (code_of a r depth) (I.jump_if test.1 r (I.num n) distance) from in
+          first can.0 r depth from s (omega only inside) (first_of placed) at λ t (has, changed).
+            let is_n : worth b ≡ n = ap worth is_number ∙ omega only small in
+            let known = right (t.register r) n ∙ (λ i. eqb (apply op (has i) (sym is_n i)) 0) in
+            step_if test.1 r (I.num n) distance _ (rest_of placed) (omega only inside, tt) refl
+              (λ holds. same_address (rw is_small (ap (◌+ distance) end)) (taken (grind_qf only (holds, known)) t changed))
+              λ fails. same_address (rw is_small end) (not_taken (grind_qf only (fails, known)) t changed)
+      by_kind none is_small =
+          let placed = rw is_small at code in
+          let jump = I.jump_if test.1 r (I.reg (suc r)) distance in
+          let end = past-join (code_of a r depth) (code_of b (suc r) depth ++ jump) from ∙ past-join _ jump _ in
+          first can.0 r depth from s (omega only inside) (first_of placed) at λ t (is_a, one).
+            second can.1 (suc r) depth _ t (omega only inside) (first_of (rest_of placed)) (still_at at one)
+              λ u (is_b, two).
+                let still_a : u.register r ≡ worth a = two.registers r (inl (omega only inside)) ∙ is_a in
+                let known = right (u.register r) (u.register (suc r))
+                  ∙ λ i. eqb (apply op (still_a i) (is_b i)) 0 in
+                let changed : Changed pointer depth r s u =
+                  changed_then {deeper = depth} {higher = suc r} (omega only) one two in
+                step_if test.1 r (I.reg (suc r)) distance _ (rest_of (rest_of placed)) (omega only inside, omega only inside) refl
+                  (λ holds. same_address (rw is_small (ap (◌+ distance) end)) (taken (grind_qf only (holds, known)) u changed))
+                  λ fails. same_address (rw is_small end) (not_taken (grind_qf only (fails, known)) u changed)
+
+  abbrev SkipsWord : Word → Type 0
+  SkipsWord word =
+      (r depth distance from : ℕ) (s : Core)
+      → Can word
+      → (0 < r) × (r ≤ 4)
+      → let code = unless_with station.frame.places word (code_of word) r depth distance in
+        At linked.text code from
+        → IsAt station.frame bytes s
+        → Skips (worth word) code distance depth r from s
+
+  skipping : (op : Binary) (a b : Word)
+      → ComputesWord a → ComputesWord b → ComputesWord (binary op a b) → SkipsWord (binary op a b)
+  unfolding unless_with
+  skipping op a b first second plain r depth distance from s can inside code at taken not_taken =
+      by_test_of (test_of op) refl
+    where
+      by_test_of : (found : Option (I.Test × I.Test)) → test_of op ≡ found → From goal w from s
+      by_test_of (some test) is_test =
+          skips_test op a b r depth distance from s test first second can is_test inside (rw is_test at code) at
+            (λ is_zero t changed. same_address (rw is_test refl) (taken is_zero t changed))
+            λ not_zero t changed. same_address (rw is_test refl) (not_taken not_zero t changed)
+      by_test_of none is_test =
+          skips_plain _ (code_of (binary op a b)) r depth distance from s (plain can) inside (rw is_test at code) at
+            (λ is_zero t changed. same_address (rw is_test refl) (taken is_zero t changed))
+            λ not_zero t changed. same_address (rw is_test refl) (not_taken not_zero t changed)
+
+  choosing : (test a b : Word)
+      → SkipsWord test → ComputesWord a → ComputesWord b → ComputesWord (choose test a b)
+  unfolding into CanCompute value
+  choosing test a b skips first second can =
+      placed_runs goal station bytes _
+        (λ q d.
+          let one = code_of a q d in
+          let two = code_of b q d in
+          unless_with station.frame.places test (code_of test) q d (size_of one + I.jump_size)
+          ++ (one ++ (I.jump (size_of two) ++ two)))
+        λ q d from s inside code at rest.
+          let one = code_of a q d in
+          let two = code_of b q d in
+          let over_two = I.jump (size_of two) in
+          let after_test = rest_of code in
+          let after_one = rest_of after_test in
+          let sized = jump_size_is _ (first_of after_one) in
+          let sizes = size_of-join one (over_two ++ two) in
+          let end = past-join (unless_with station.frame.places test (code_of test) q d (size_of one + I.jump_size))
+              (one ++ (over_two ++ two)) from
+            ∙ past-join one (over_two ++ two) _ ∙ past-join over_two two _ in
+          skips q d _ from s can.0 inside (first_of code) at
+            (λ is_zero t changed. same_address (omega only sized) (
+              second (can.2 is_zero) q d _ t (omega only inside) (rest_of after_one) (still_at at changed)
+                λ u (has, late). same_address end (
+                  rest u (has ∙ grind_qf only is_zero,
+                    changed_then {deeper = d} {higher = q} (omega only) changed late))))
+            λ not_zero t changed.
+              first (can.1 not_zero) q d _ t (omega only inside) (first_of after_test) (still_at at changed)
+                λ u (has, late).
+                  step_jump (size_of two) _ (first_of after_one) end (
+                    rest u (has ∙ grind_qf only not_zero,
+                      changed_then {deeper = d} {higher = q} (omega only) changed late))
+
+  -- ---- Comparing bytes
+
+  comparing : (left right count : Word)
+      → ComputesWord left → ComputesWord right → ComputesWord count
+      → ComputesWord (compare_bytes left right count)
+  unfolding into CanCompute value
+  comparing left right count first second third can =
+      placed_runs goal station bytes _
+        (λ q d.
+          code_of left q d ++ (code_of right (suc q) d ++ (code_of count (suc (suc q)) d
+          ++ comparison q (suc q) (suc (suc q)))))
+        λ q d from s inside code at rest.
+          let in_right = rest_of code in
+          let in_count = rest_of in_right in
+          first can.0 q d from s (omega only inside) (first_of code) at λ t (is_left, one).
+            second can.1 (suc q) d _ t (omega only inside) (first_of in_right) (still_at at one)
+              λ u (is_right, two).
+                let to_u : Changed pointer d q s u = changed_then {deeper = d} {higher = suc q} (omega only) one two in
+                third can.2 (suc (suc q)) d _ u (omega only inside) (first_of in_count) (still_at at to_u)
+                  λ v (is_count, three).
+                    let to_v : Changed pointer d q s v =
+                      changed_then {deeper = d} {higher = suc (suc q)} (omega only) to_u three in
+                    let there = still_at at to_v in
+                    let still_right : v.register (suc q) ≡ worth right =
+                      three.registers (suc q) (inl (omega only)) ∙ is_right in
+                    let still_left : v.register q ≡ worth left =
+                      three.registers q (inl (omega only inside)) ∙ two.registers q (inl (omega only inside)) ∙ is_left in
+                    comparison_runs goal pointer d q inside (rest_of in_count) bytes
+                      (worth count) (worth left) (worth right) v
+                      (still_left, still_right, is_count) (is_word count can.2)
+                      (λ k low high. (station.reads k (can.3 k low high)).0,
+                        λ k low high. (station.reads k (can.4 k low high)).0)
+                      (λ k low high. there.has_bytes k (station.reads k (can.3 k low high)).1,
+                        λ k low high. there.has_bytes k (station.reads k (can.4 k low high)).1)
+                      λ x (is, four).
+                        same_address (past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _) (
+                          rest x (is, changed_then {deeper = d} {higher = q} (omega only) to_v four))
+
+  -- ---- Long divisions
+
+  separate_runs : (n : ℕ) (code : (depth : ℕ) → Code)
+      → ((depth from : ℕ) (s : Core)
+          → At linked.text (code depth) from
+          → IsAt station.frame bytes s
+          → Runs goal w (code depth) from s λ t. (t.register 1 ≡ n) × Changed pointer depth 1 s t)
+      → Computes goal station bytes 8 n (λ r. separate r code)
+  unfolding separate
+  separate_runs _ _ _ zero _ _ _ inside = absurd (omega only inside)
+  separate_runs _ _ runs (suc zero) depth from s _ = runs depth from s
+  separate_runs n code runs (suc (suc less)) depth from s inside =
+      apart_runs goal station bytes (suc less) n code depth from s (omega only inside) runs
+
+  dividing : (quotient : Bool) (half : Half) (a b c d : Word)
+      → ComputesWord a → ComputesWord b → ComputesWord c → ComputesWord d
+      → (Can a × Can b × Can c × Can d)
+      → 0 < RattleMiniProof.Machine.Meaning.joined (worth c) (worth d)
+      → Computes goal station bytes 8
+          (worth_of quotient half (worth a) (worth b) (worth c) (worth d))
+          (λ r. separate r
+            (long_division station.frame.places (in_half quotient half) (code_of a) (code_of b) (code_of c) (code_of d)))
+  unfolding long_division
+  dividing quotient half a b c d first second third fourth can positive =
+      separate_runs _
+        (long_division station.frame.places (in_half quotient half) (code_of a) (code_of b) (code_of c) (code_of d))
+        λ depth from s code at rest.
+          let in_b = rest_of code in
+          let in_c = rest_of in_b in
+          let in_d = rest_of in_c in
+          first can.0 1 depth from s omega (first_of code) at λ s1 (is_a, one).
+            second can.1 2 depth _ s1 omega (first_of in_b) (still_at at one) λ s2 (is_b, two).
+              let to2 : Changed pointer depth 1 s s2 = changed_then {deeper = depth} {higher = 2} (omega only) one two in
+              third can.2 3 depth _ s2 omega (first_of in_c) (still_at at to2) λ s3 (is_c, three).
+                let to3 : Changed pointer depth 1 s s3 = changed_then {deeper = depth} {higher = 3} (omega only) to2 three in
+                fourth can.3 4 depth _ s3 omega (first_of in_d) (still_at at to3) λ s4 (is_d, four).
+                  let to4 : Changed pointer depth 1 s s4 = changed_then {deeper = depth} {higher = 4} (omega only) to3 four in
+                  let has_a : s4.register 1 ≡ worth a =
+                    four.registers 1 (inl omega) ∙ three.registers 1 (inl omega) ∙ two.registers 1 (inl omega) ∙ is_a in
+                  let has_b : s4.register 2 ≡ worth b =
+                    four.registers 2 (inl omega) ∙ three.registers 2 (inl omega) ∙ is_b in
+                  let has_c : s4.register 3 ≡ worth c = four.registers 3 (inl omega) ∙ is_c in
+                  divides_gives goal station bytes quotient half depth _ s4
+                    (omega only (has_a, is_word a can.0), omega only (has_b, is_word b can.1),
+                      omega only (has_c, is_word c can.2), omega only (is_d, is_word d can.3))
+                    (omega only (positive, has_c, is_d))
+                    (rest_of in_d)
+                    λ t (gives, five).
+                      same_address (past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _ ∙ past-join _ _ _) (
+                        rest t (gives ∙ (λ i. worth_of quotient half (has_a i) (has_b i) (has_c i) (is_d i)),
+                          changed_then {deeper = depth} {higher = 1} (omega only) to4 five))
+
+  -- ---- All words
+
+  mutual
+    unfolding into based unless_with CanCompute value
+
+    pub into_runs : (word : Word) → ComputesWord word
+    into_runs (number n) = λ _ r _ _ s inside code _ rest.
+        step_number r (n % 2 ^ 64) code (omega only inside) (omega only)
+          (rest _ (has_set r _ s, sets r _ s (omega only inside)))
+    into_runs (below offset) = λ can r _ from s inside code at rest.
+        step_alu_reg I.mov r 9 (first_of code) (omega only inside, omega) refl (
+          step_alu I.sub r offset (rest_of code) (omega only inside) refl (
+            same_address (past-join _ _ from) (
+              rest _
+                (has_set r _ (set_register r (s.register 9) s) ∙ omega only (can, at.pointer, station.fits.pointer, has_set r (s.register 9) s),
+                  then_sets r _ (sets r _ s (omega only inside)) (omega only inside)))))
+    into_runs (above offset) = λ can r _ from s inside code at rest.
+        step_alu_reg I.mov r 9 (first_of code) (omega only inside, omega) refl (
+          step_alu I.add r offset (rest_of code) (omega only inside) refl (
+            same_address (past-join _ _ from) (
+              rest _
+                (has_set r _ (set_register r (s.register 9) s) ∙ omega only (can, at.pointer, station.fits.pointer, has_set r (s.register 9) s),
+                  then_sets r _ (sets r _ s (omega only inside)) (omega only inside)))))
+    into_runs (address_of item) = λ _ r depth _ _ inside code _.
+        item_gives station bytes goal depth r r item (inr (omega only inside)) code
+    into_runs thread_pointer = λ _ _ _ _ _ _ code _ _. absurd (RattleMiniProof.Machine.Placed.not_invalid code)
+    into_runs (load width address) = loading width address (into_runs address) (based_runs address)
+    into_runs (unary op a) = λ can r depth from s inside code at rest.
+        into_runs a can r depth from s inside (first_of code) at λ t (has, changed).
+          unary_runs goal t op r (omega only inside) (omega only (has, is_word a can)) (rest_of code) (
+            same_address (past-join _ _ from) (
+              rest _ (has_set r _ t ∙ rw has refl, then_sets r _ changed (omega only inside))))
+    into_runs (binary op a b) = applying op a b (into_runs a) (into_runs b)
+    into_runs (choose test a b) = choosing test a b (skips_runs test (into_runs test)) (into_runs a) (into_runs b)
+    into_runs (long_quotient half a b c d) = λ can.
+        dividing true half a b c d (into_runs a) (into_runs b) (into_runs c) (into_runs d)
+          (can.0, can.1, can.2, can.3) can.4
+    into_runs (long_remainder half a b c d) = λ can.
+        dividing false half a b c d (into_runs a) (into_runs b) (into_runs c) (into_runs d)
+          (can.0, can.1, can.2, can.3) can.4
+    into_runs (compare_bytes left right count) =
+        comparing left right count (into_runs left) (into_runs right) (into_runs count)
+
+    pub based_runs : (word : Word) (r : Reg) (depth : ℕ) (it : Code × ℕ)
+        → Can word
+        → based station.frame.places word r depth ≡ some it
+        → Bases (worth word) r depth it
+    based_runs (binary op a b) r depth it can found = basing op a b r depth it (into_runs a) can found
+    based_runs _ _ _ _ _ found = absurd (cc only found)
+
+    pub skips_runs : (word : Word) → ComputesWord word → SkipsWord word
+    skips_runs (binary op a b) = skipping op a b (into_runs a) (into_runs b)
+    skips_runs (number n) = λ plain r depth distance from s can inside.
+        skips_plain _ (code_of (number n)) r depth distance from s (plain can) inside
+    skips_runs (below n) = λ plain r depth distance from s can inside.
+        skips_plain _ (code_of (below n)) r depth distance from s (plain can) inside
+    skips_runs (above n) = λ plain r depth distance from s can inside.
+        skips_plain _ (code_of (above n)) r depth distance from s (plain can) inside
+    skips_runs (address_of i) = λ plain r depth distance from s can inside.
+        skips_plain _ (code_of (address_of i)) r depth distance from s (plain can) inside
+    skips_runs (load w a) = λ plain r depth distance from s can inside.
+        skips_plain _ (code_of (load w a)) r depth distance from s (plain can) inside
+    skips_runs (unary o a) = λ plain r depth distance from s can inside.
+        skips_plain _ (code_of (unary o a)) r depth distance from s (plain can) inside
+    skips_runs (choose t a b) = λ plain r depth distance from s can inside.
+        skips_plain _ (code_of (choose t a b)) r depth distance from s (plain can) inside
+    skips_runs (long_quotient h a b c d) = λ plain r depth distance from s can inside.
+        skips_plain _ (code_of (long_quotient h a b c d)) r depth distance from s (plain can) inside
+    skips_runs (long_remainder h a b c d) = λ plain r depth distance from s can inside.
+        skips_plain _ (code_of (long_remainder h a b c d)) r depth distance from s (plain can) inside
+    skips_runs (compare_bytes a b c) = λ plain r depth distance from s can inside.
+        skips_plain _ (code_of (compare_bytes a b c)) r depth distance from s (plain can) inside
+    skips_runs thread_pointer = λ plain r depth distance from s can inside.
+        skips_plain _ (code_of thread_pointer) r depth distance from s (plain can) inside

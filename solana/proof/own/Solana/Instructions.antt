@@ -1,0 +1,413 @@
+-- What each instruction of `Solana.Isa` does.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Loaded use Text, sign_extend
+from Rattle.assembler.specs.Machine use byte_count, load, wrap
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Code use Code, given, size_of, ◌++◌
+from RattleMiniProof.Machine.Meaning use AllIn
+from RattleMiniProof.Machine.Placed use 
+    At, ends_low, first_of, given_code, past, past-join, rest_of, was_given
+from RattleMiniProof.Solana.Running use
+    From, Goal, Linked, Runner, World, after_an_instruction, forget_instruction, may_read,
+    same_address
+from RattleMiniProof.Solana.Slots use size_of_slot, slot_is
+from RattleMiniProof.Solana.Steps use may_write, step, step_counted
+use Solana.Isa as I
+from Solana.Isa use Reg
+use SolanaMachine.Machine as M
+from SolanaMachine.Machine use
+    Alu, Core, Operation, alu_word, goes, is_division, operation_of, set_bytes, set_register,
+    slot_at
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Numbers in an instruction
+
+pub small_is : (n : ℕ) → n < 2 ^ 31 → sign_extend 32 (n % 2 ^ 32) ≡ n
+unfolding sign_extend
+small_is _ small = grind_qf only small
+
+pub ahead_is : (n : ℕ) → n < 2 ^ 15 → sign_extend 16 (n % 2 ^ 16) ≡ n
+unfolding sign_extend
+ahead_is _ small = grind_qf only small
+
+pub behind_is : (n : ℕ) → n ≤ 2 ^ 15 → wrap (sign_extend 16 ((2 ^ 16 - n) % 2 ^ 16) + n) ≡ 0
+unfolding sign_extend
+behind_is _ small = grind_qf only small
+
+-- ---- Operations
+
+abbrev pub alu_of : I.Op → Alu
+alu_of I.add = M.add
+alu_of I.sub = M.subtract
+alu_of I.mul = M.multiply
+alu_of I.div = M.divide
+alu_of I.rem = M.remainder
+alu_of I.or = M.or
+alu_of I.and = M.and
+alu_of I.xor = M.xor
+alu_of I.lsh = M.shift_left
+alu_of I.rsh = M.shift_right
+alu_of I.arsh = M.shift_right_signed
+alu_of I.mov = M.move
+
+op_is : (op : I.Op)
+    → (I.op_code op + 8 < 256)
+      × (operation_of (I.op_code op) ≡ M.alu (alu_of op) false)
+      × (operation_of (I.op_code op + 8) ≡ M.alu (alu_of op) true)
+unfolding operation_of
+op_is I.add = (omega, refl, refl)
+op_is I.sub = (omega, refl, refl)
+op_is I.mul = (omega, refl, refl)
+op_is I.div = (omega, refl, refl)
+op_is I.rem = (omega, refl, refl)
+op_is I.or = (omega, refl, refl)
+op_is I.and = (omega, refl, refl)
+op_is I.xor = (omega, refl, refl)
+op_is I.lsh = (omega, refl, refl)
+op_is I.rsh = (omega, refl, refl)
+op_is I.arsh = (omega, refl, refl)
+op_is I.mov = (omega, refl, refl)
+
+width_is : (w : Width)
+    → (0x63 + I.width_code w < 256)
+      × (operation_of (0x61 + I.width_code w) ≡ M.loads w)
+      × (operation_of (0x62 + I.width_code w) ≡ M.stores_number w)
+      × (operation_of (0x63 + I.width_code w) ≡ M.stores w)
+unfolding operation_of
+width_is Bits8 = (omega, refl, refl, refl)
+width_is Bits16 = (omega, refl, refl, refl)
+width_is Bits32 = (omega, refl, refl, refl)
+width_is Bits64 = (omega, refl, refl, refl)
+
+abbrev pub test_for : I.Test → M.Test
+test_for I.eq = M.equal
+test_for I.ne = M.not_equal
+test_for I.lt = M.below
+test_for I.ge = M.above_or_equal
+test_for I.gt = M.above
+test_for I.slt = M.below_signed
+test_for I.sge = M.above_or_equal_signed
+
+test_is : (test : I.Test)
+    → (I.test_code test + 8 < 256)
+      × (operation_of (I.test_code test) ≡ M.jumps_if (test_for test) false)
+      × (operation_of (I.test_code test + 8) ≡ M.jumps_if (test_for test) true)
+unfolding operation_of
+test_is I.eq = (omega, refl, refl)
+test_is I.ne = (omega, refl, refl)
+test_is I.lt = (omega, refl, refl)
+test_is I.ge = (omega, refl, refl)
+test_is I.gt = (omega, refl, refl)
+test_is I.slt = (omega, refl, refl)
+test_is I.sge = (omega, refl, refl)
+
+pub others_are :
+    (operation_of 0x05 ≡ M.jumps) × (operation_of 0xBC ≡ M.move_low)
+      × (operation_of 0x18 ≡ M.load_long) × (operation_of 0x8D ≡ M.calls_register)
+      × (operation_of 0x85 ≡ M.calls_number) × (operation_of 0x95 ≡ M.leaves)
+unfolding operation_of
+others_are = (refl, refl, refl, refl, refl, refl)
+
+-- ---- Addresses
+
+abbrev pub base_of : I.Address → Reg
+base_of (I.over r _) = r
+base_of (I.under r _) = r
+
+abbrev pub address_at : I.Address → Core → ℕ
+address_at (I.over r n) s = wrap (s.register r + n)
+address_at (I.under r n) s = wrap (s.register r + (2 ^ 64 - n))
+
+abbrev pub operand_of : I.Operand → Core → ℕ
+operand_of (I.reg r) s = s.register r
+operand_of (I.num n) _ = n
+
+abbrev pub IsReg : I.Operand → Type 0
+IsReg (I.reg r) = r < 16
+IsReg (I.num _) = Unit
+
+mod _ {linked : Linked} {pc : ℕ} where
+  offset_is : (at : I.Address) (code : Reg → (offset : ℕ) → Code)
+      → At linked.text (I.with_offset at code) pc
+      → (offset : ℕ) × (I.with_offset at code ≡ code (base_of at) offset)
+        × ((s : Core)
+            → wrap (s.register (base_of at) + sign_extend 16 (offset % 2 ^ 16)) ≡ address_at at s)
+  unfolding I.with_offset
+  offset_is (I.over r n) code at =
+      let (test, same) = was_given _ _ at in
+      (n, same, λ s. ap (λ m. wrap (s.register r + m)) (ahead_is n (grind_qf only test)))
+  offset_is (I.under r n) code at =
+      let (test, same) = was_given _ _ at in
+      let small : n ≤ 2 ^ 15 = grind_qf only test in
+      let behind = behind_is n small in
+      (2 ^ 16 - n, same, λ s. omega only (behind, small))
+
+-- What is in memory has its full size.
+mod _ {text : Text} {pc : ℕ} where
+  pub plain_size : (op : I.Op) (r n : ℕ) → At text (I.alu op r n) pc → size_of (I.alu op r n) ≡ 8
+  unfolding I.alu
+  plain_size op r n at = ap size_of (was_given _ _ at).1 ∙ size_of_slot (I.op_code op) r 0 0 n
+
+  pub jump_size_is : (distance : ℕ) → At text (I.jump distance) pc → size_of (I.jump distance) ≡ 8
+  unfolding I.jump
+  jump_size_is distance at = ap size_of (was_given _ _ at).1 ∙ size_of_slot 0x05 0 0 (distance / 8) 0
+
+  reaching_size : (distance : ℕ) (code : Code) (n : ℕ)
+      → At text (I.reaches distance code) pc
+      → (At text code pc → size_of code ≡ n)
+      → size_of (I.reaches distance code) ≡ n
+  reaching_size distance code n at sized = ap size_of (was_given _ _ at).1 ∙ sized (given_code _ _ at)
+
+  pub back_size_is : (distance : ℕ)
+      → At text (I.jump_back distance) pc → size_of (I.jump_back distance) ≡ 8
+  unfolding I.jump_back
+  back_size_is distance at =
+      reaching_size distance _ 8 at λ _. size_of_slot 0x05 0 0 (2 ^ 16 - distance / 8) 0
+
+  pub if_size_is : (test : I.Test) (a : Reg) (b : I.Operand) (distance : ℕ)
+      → At text (I.jump_if test a b distance) pc
+      → size_of (I.jump_if test a b distance) ≡ 8
+  unfolding I.jump_if
+  if_size_is test a (I.reg b) distance at =
+      reaching_size distance _ 8 at λ _. size_of_slot (I.test_code test + 8) a b (distance / 8) 0
+  if_size_is test a (I.num n) distance at =
+      reaching_size distance _ 8 at λ there.
+        ap size_of (was_given _ _ there).1 ∙ size_of_slot (I.test_code test) a 0 (distance / 8) n
+
+  pub load_size_is : (width : Width) (to : ℕ) (from : I.Address)
+      → At text (I.load width to from) pc
+      → size_of (I.load width to from) ≡ 8
+  unfolding I.load I.with_offset
+  load_size_is width to (I.over r n) at =
+      ap size_of (was_given _ _ at).1 ∙ size_of_slot (0x61 + I.width_code width) to r n 0
+  load_size_is width to (I.under r n) at =
+      ap size_of (was_given _ _ at).1 ∙ size_of_slot (0x61 + I.width_code width) to r (2 ^ 16 - n) 0
+
+mod _ {linked : Linked} {runner : Runner linked} {goal : Goal runner} {w : World runner}
+    {pc : ℕ} {s : Core} where
+  pub step_alu : (op : I.Op) (r n : ℕ)
+      → At linked.text (I.alu op r n) pc
+      → r < 16
+      → is_division (alu_of op) && eqb n 0 ≡ false
+      → From goal w (past (I.alu op r n) pc)
+          (set_register r (alu_word (alu_of op) (s.register r) n) s)
+      → From goal w pc s
+  unfolding I.alu
+  step_alu op r n at small can rest =
+      let (test, same) = was_given _ _ at in
+      let (code_small, is_op, _) = op_is op in
+      let is_n = small_is n (grind_qf only test) in
+      step (I.op_code op) r 0 0 n _ (given_code _ _ at) (omega only code_small, small, omega) is_op
+        (rw (is_n, can) refl) tt
+        (same_address (ap (λ c. pc + size_of c) same ∙ ap (pc +◌) (size_of_slot _ _ _ _ _)) rest)
+
+  pub step_alu_reg : (op : I.Op) (to from : ℕ)
+      → At linked.text (I.alu_reg op to from) pc
+      → (to < 16) × (from < 16)
+      → is_division (alu_of op) && eqb (s.register from) 0 ≡ false
+      → From goal w (past (I.alu_reg op to from) pc)
+          (set_register to (alu_word (alu_of op) (s.register to) (s.register from)) s)
+      → From goal w pc s
+  unfolding I.alu_reg
+  step_alu_reg op to from at small can rest =
+      let (code_small, _, is_op) = op_is op in
+      step (I.op_code op + 8) to from 0 0 _ at (code_small, small.0, small.1) is_op
+        (rw can refl) tt (same_address (ap (pc +◌) (size_of_slot _ _ _ _ _)) rest)
+
+  pub step_mov32 : (to from : ℕ)
+      → At linked.text (I.mov32 to from) pc
+      → (to < 16) × (from < 16)
+      → From goal w (past (I.mov32 to from) pc)
+          (set_register to (s.register from % 2 ^ 32) s)
+      → From goal w pc s
+  unfolding I.mov32
+  step_mov32 to from at small rest =
+      step 0xBC to from 0 0 _ at (omega, small.0, small.1) others_are.1 refl tt
+        (same_address (ap (pc +◌) (size_of_slot _ _ _ _ _)) rest)
+
+  pub step_load : (width : Width) (to : ℕ) (from : I.Address)
+      → At linked.text (I.load width to from) pc
+      → (to < 16) × (base_of from < 16)
+      → AllIn (may_read w) (address_at from s) (byte_count width)
+      → From goal w (past (I.load width to from) pc)
+          (set_register to (load (byte_count width) (address_at from s) s.bytes) s)
+      → From goal w pc s
+  unfolding I.load
+  step_load width to from at small can rest =
+      let (offset, same, is) = offset_is {linked = linked} from _ at in
+      let (code_small, is_load, _, _) = width_is width in
+      step (0x61 + I.width_code width) to (base_of from) offset 0 _ (subst (λ c. At linked.text c pc) same at)
+        (omega only code_small, small.0, small.1) is_load refl
+        (subst (λ a. AllIn (may_read w) a (byte_count width)) (sym (is s)) can)
+        (subst (λ a. From goal w (pc + 8) (set_register to (load (byte_count width) a s.bytes) s))
+          (sym (is s))
+          (same_address (ap (λ c. pc + size_of c) same ∙ ap (pc +◌) (size_of_slot _ _ _ _ _)) rest))
+
+  pub step_store : (width : Width) (to : I.Address) (from : ℕ)
+      → At linked.text (I.store width to from) pc
+      → (base_of to < 16) × (from < 16)
+      → AllIn (may_write w) (address_at to s) (byte_count width)
+      → From goal w (past (I.store width to from) pc)
+          (set_bytes (byte_count width) (address_at to s) (s.register from) s)
+      → From goal w pc s
+  unfolding I.store
+  step_store width to from at small can rest =
+      let (offset, same, is) = offset_is {linked = linked} to _ at in
+      let (code_small, _, _, is_store) = width_is width in
+      step (0x63 + I.width_code width) (base_of to) from offset 0 _ (subst (λ c. At linked.text c pc) same at)
+        (code_small, small.0, small.1) is_store refl
+        (subst (λ a. AllIn (may_write w) a (byte_count width)) (sym (is s)) can)
+        (subst (λ a. From goal w (pc + 8) (set_bytes (byte_count width) a (s.register from) s))
+          (sym (is s))
+          (same_address (ap (λ c. pc + size_of c) same ∙ ap (pc +◌) (size_of_slot _ _ _ _ _)) rest))
+
+  pub step_store_number : (width : Width) (to : I.Address) (n : ℕ)
+      → At linked.text (I.store_number width to n) pc
+      → base_of to < 16
+      → AllIn (may_write w) (address_at to s) (byte_count width)
+      → From goal w (past (I.store_number width to n) pc)
+          (set_bytes (byte_count width) (address_at to s) n s)
+      → From goal w pc s
+  unfolding I.store_number
+  step_store_number width to n at small can rest =
+      let (offset, same, is) = offset_is {linked = linked} to _ at in
+      let there = subst (λ c. At linked.text c pc) same at in
+      let (test, whole) = was_given _ _ there in
+      let is_n = small_is n (grind_qf only test) in
+      let (code_small, _, is_store, _) = width_is width in
+      step (0x62 + I.width_code width) (base_of to) 0 offset n _ (given_code _ _ there)
+        (omega only code_small, small, omega) is_store (rw is_n refl)
+        (subst (λ a. AllIn (may_write w) a (byte_count width)) (sym (is s)) can)
+        (subst (λ a. From goal w (pc + 8) (set_bytes (byte_count width) a n s)) (sym (is s))
+          (same_address
+            (ap (λ c. pc + size_of c) (same ∙ whole) ∙ ap (pc +◌) (size_of_slot _ _ _ _ _)) rest))
+
+  -- ---- Jumps
+
+  reaching : (distance : ℕ) (code : Code)
+      → At linked.text (I.reaches distance code) pc
+      → (distance < 2 ^ 18) × (distance % 8 ≡ 0) × (I.reaches distance code ≡ code)
+  reaching distance code at =
+      let (test, same) = was_given _ _ at in (grind_qf only test, grind_qf only test, same)
+
+  pub step_jump : (distance to : ℕ)
+      → At linked.text (I.jump distance) pc
+      → to ≡ past (I.jump distance) pc + distance
+      → From goal w to s
+      → From goal w pc s
+  unfolding I.jump
+  step_jump distance to at lands rest =
+      let (near, whole, same) = reaching distance _ at in
+      let sized = ap size_of same ∙ size_of_slot 0x05 0 0 (distance / 8) 0 in
+      let low = ends_low at in
+      let ahead = ahead_is (distance / 8) (omega only near) in
+      step 0x05 0 0 (distance / 8) 0 _ (given_code _ _ at) omega others_are.0 refl tt
+        (same_address (omega only (lands, sized, near, whole, low, ahead)) rest)
+
+  pub step_back_counted : (distance to : ℕ)
+      → At linked.text (I.jump_back distance) pc
+      → to + distance ≡ past (I.jump_back distance) pc
+      → From (after_an_instruction goal) w to s
+      → From goal w pc s
+  unfolding I.jump_back
+  step_back_counted distance to at lands rest =
+      let (near, whole, same) = reaching distance _ at in
+      let sized = ap size_of same ∙ size_of_slot 0x05 0 0 (2 ^ 16 - distance / 8) 0 in
+      let low = ends_low at in
+      let behind = behind_is (distance / 8) (omega only near) in
+      step_counted 0x05 0 0 (2 ^ 16 - distance / 8) 0 _ (given_code _ _ at) omega others_are.0 refl tt
+        (same_address (omega only (lands, sized, near, whole, low, behind)) rest)
+
+  pub step_back : (distance to : ℕ)
+      → At linked.text (I.jump_back distance) pc
+      → to + distance ≡ past (I.jump_back distance) pc
+      → From goal w to s
+      → From goal w pc s
+  step_back distance to at lands rest = step_back_counted distance to at lands (forget_instruction rest)
+
+  branches : (test : M.Test) (a b taken not_taken : ℕ)
+      → (M.holds test a b ≡ true → From goal w taken s)
+      → (M.holds test a b ≡ false → From goal w not_taken s)
+      → From goal w (cond (M.holds test a b) taken not_taken) s
+  branches test a b taken not_taken yes_way no_way =
+      by_test (M.holds test a b) (λ holds. rw holds (yes_way holds)) λ fails. rw fails (no_way fails)
+
+  pub step_if : (test : I.Test) (a : Reg) (b : I.Operand) (distance to : ℕ)
+      → At linked.text (I.jump_if test a b distance) pc
+      → (a < 16) × IsReg b
+      → to ≡ past (I.jump_if test a b distance) pc + distance
+      → (M.holds (test_for test) (s.register a) (operand_of b s) ≡ true → From goal w to s)
+      → (M.holds (test_for test) (s.register a) (operand_of b s) ≡ false
+          → From goal w (past (I.jump_if test a b distance) pc) s)
+      → From goal w pc s
+  unfolding I.jump_if
+  step_if test a (I.reg b) distance to at small lands taken not_taken =
+      let (near, whole, same) = reaching distance _ at in
+      let sized = ap size_of same ∙ size_of_slot (I.test_code test + 8) a b (distance / 8) 0 in
+      let low = ends_low at in
+      let ahead = ahead_is (distance / 8) (omega only near) in
+      let (code_small, _, is_test) = test_is test in
+      step (I.test_code test + 8) a b (distance / 8) 0 _ (given_code _ _ at)
+        (code_small, small.0, small.1) is_test refl tt
+        (branches (test_for test) _ _ _ _
+          (λ holds. same_address (omega only (lands, sized, near, whole, low, ahead)) (taken holds))
+          λ fails. same_address (omega only sized) (not_taken fails))
+  step_if test a (I.num n) distance to at small lands taken not_taken =
+      let (near, whole, same) = reaching distance _ at in
+      let there = given_code _ _ at in
+      let (fits, plain) = was_given _ _ there in
+      let is_n = small_is n (grind_qf only fits) in
+      let sized = ap size_of (same ∙ plain) ∙ size_of_slot (I.test_code test) a 0 (distance / 8) n in
+      let low = ends_low at in
+      let ahead = ahead_is (distance / 8) (omega only near) in
+      let (code_small, is_test, _) = test_is test in
+      step (I.test_code test) a 0 (distance / 8) n _ (given_code _ _ there)
+        (omega only code_small, small.0, omega) is_test
+        (ap (λ m.
+              let after = wrap (pc + 8 + 8 * sign_extend 16 (distance / 8 % 2 ^ 16)) in
+              goes (cond (M.holds (test_for test) (s.register a) m) after (pc + 8)) s) is_n)
+        tt
+        (branches (test_for test) _ _ _ _
+          (λ holds. same_address (omega only (lands, sized, near, whole, low, ahead)) (taken holds))
+          λ fails. same_address (omega only sized) (not_taken fails))
+
+  -- ---- Numbers of two slots
+
+  pub step_load_long : (r n : ℕ)
+      → let code = I.slot 0x18 r 0 0 n ++ I.slot 0 0 0 0 (n / 2 ^ 32) in
+        At linked.text code pc
+        → r < 16
+        → n < 2 ^ 64
+        → From goal w (past code pc) (set_register r n s)
+        → From goal w pc s
+  step_load_long r n at small fits rest =
+      let sized = size_of_slot 0x18 r 0 0 n in
+      let second = slot_is 0 0 0 0 (n / 2 ^ 32) (rest_of at) omega in
+      let more : (slot_at linked.text (pc + 8)).number ≡ n / 2 ^ 32 % 2 ^ 32 =
+        ap (λ a. (slot_at linked.text (pc + a)).number) (sym sized) ∙ ap (λ (it : M.Slot). it.number) second in
+      let whole : n % 2 ^ 32 + 2 ^ 32 * (n / 2 ^ 32 % 2 ^ 32) ≡ n = omega only fits in
+      step 0x18 r 0 0 n _ (first_of at) (omega, small, omega) others_are.2
+        (ap (λ m. goes (pc + 8 + 8) (set_register r (n % 2 ^ 32 + 2 ^ 32 * m) s)) more
+          ∙ ap (λ m. goes (pc + 8 + 8) (set_register r m s)) whole)
+        tt
+        (same_address
+          (past-join _ _ pc ∙ omega only (sized, size_of_slot 0 0 0 0 (n / 2 ^ 32))) rest)
+
+  pub step_number : (r n : ℕ)
+      → At linked.text (I.load_number r n) pc
+      → r < 16
+      → n < 2 ^ 64
+      → From goal w (past (I.load_number r n) pc) (set_register r n s)
+      → From goal w pc s
+  unfolding I.load_number
+  step_number r n at small fits rest =
+      by_test (ltb n (2 ^ 31))
+        (λ short.
+          step_alu I.mov r n (rw short at at) small refl
+            (same_address (rw short refl) rest))
+        λ long.
+          step_load_long r n (rw long at at) small fits (same_address (rw long refl) rest)

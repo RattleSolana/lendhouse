@@ -1,0 +1,159 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The state in which a callee starts, on Solana's machine.
+--
+-- Partly copied from Rattle's `RattleMiniProof.Control.Arguments.Starting` (Apache-2.0).
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use load
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Signature, by_address, in_word, type_of, type_size, word_passing
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleMemory.Memory use Memory
+from RattleMiniProof.Activation.Changes use IsHome, is_ordered, is_unreachable
+from RattleMiniProof.Control.Arguments.Laying use SameAbove, StandsBy, StandsFor, still_stands
+from RattleMiniProof.Control.Passing use passing_of
+from RattleMiniProof.Invariant use
+    Activation, IsFrame, Scope, encoding_in, entry_core, frame_pointer, stack_pointer
+from RattleMiniProof.Objects.Layouts use is_type_size
+from RattleMiniProof.Solana.Convention use
+    HasArgument, HasArguments, IsStart, arguments_end, in_registers
+from RattleMiniProof.Solana.Running use Linked
+from Solana.Frames use Home
+from SolanaMachine.Machine use Core, Saved
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+abbrev pub signature_with : List Value → (result : Passing) → Signature
+signature_with values result = record {
+  parameters = map (λ value. word_passing (type_of value)) values;
+  result = result;
+}
+
+pub length-cons :
+    {A : Type 0} (first : A) (rest : List A) → length (first ∷ rest) ≡ suc (length rest)
+length-cons _ _ = refl
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev pub slot : Core → (index : ℕ) → ℕ
+  slot s index =
+      cond (ltb index in_registers) (s.register (suc index))
+        (load 8 (stack_pointer this + 8 * (index - in_registers)) s.bytes)
+
+  -- What the machine keeps while the callee runs
+  pub record IsCaller (back : ℕ) (last : Saved) : Type 0 where
+    pub returns_to : last.back ≡ back
+    pub pointer : last.register 9 ≡ stack_pointer this
+
+  mod _ (scope : Scope this) (locals : Locals) (memory : Memory) where
+    abbrev pub HaveArrived : Core → (index : ℕ) → List Value → Type 0
+    HaveArrived _ _ [] = Unit
+    HaveArrived s index (value ∷ rest) =
+        StandsFor this scope memory s.bytes value (slot s index) × HaveArrived s (suc index) rest
+
+    pub record HasCalled (values : List Value) (result : Home) (back : ℕ) (s : Core) : Type 0 where
+      pub pointer : s.register 9 ≡ stack_pointer this
+      pub was_called :
+          (last : Saved) × IsCaller back last × (s.calls ≡ last ∷ (entry_core this).calls)
+      pub has_place : s.register 7 ≡ frame_pointer this - result.depth
+      pub frame : IsFrame this scope locals memory s.bytes
+      pub has_room : this.plan.limit + 8 * (length values - in_registers) ≤ this.plan.size
+      pub arguments : HaveArrived s 0 values
+
+-- `called` is about a core, and a state of the machine shows the same one.
+pub called_as :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {memory : Memory} {values : List Value} {result : Home} {back : ℕ} {s : Core}
+    → HasCalled this scope locals memory values result back s
+    → (t : Core)
+    → t.register ≡ s.register
+    → t.calls ≡ s.calls
+    → t.bytes ≡ s.bytes
+    → HasCalled this scope locals memory values result back t
+called_as {this} {scope} {locals} {memory} {values} {result} {back} called t registers calls bytes =
+    subst⁻¹ (HasCalled this scope locals memory values result back)
+      (λ i. record { register = registers i; calls = calls i; bytes = bytes i }) called
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {memory : Memory} {values : List Value} {result : Home} {back : ℕ} {s : Core}
+    (called : HasCalled this scope locals memory values result back s) where
+  pub has_top :
+      let end = arguments_end this.host.setting s values in
+      (stack_pointer this ≤ end) × (end + this.plan.limit ≤ frame_pointer this)
+  has_top =
+      let order = is_ordered this in
+      omega only (called.pointer, called.has_room, order.has_frame)
+
+  mod _ {other : ℕ → ℕ} (well_formed : IsWellFormed this.host.setting memory other) where
+    abbrev is_private_here : (address : ℕ) → Bool
+    is_private_here = is_private this.host.setting memory
+
+    has_argument : (is_word : Bool) (value : Value) (index : ℕ)
+        → StandsBy this scope memory is_word s.bytes value (slot this s index)
+        → HasArgument this.host.setting s (encoding_in this memory) is_private_here values
+            (cond is_word in_word by_address) value index
+    has_argument true _ _ it = rw (called.pointer, ← this.same_declarations) it
+    has_argument false value index it =
+        let order = is_ordered this in
+        let sized : type_size this.host.setting.program.declarations (type_of value)
+            ≡ type_size this.context.declarations (type_of value) =
+          rw this.same_declarations in
+        rw called.pointer
+          (record {
+            is_above = omega only (has_top, it.is_inside, sized, order.has_return, order.is_inside);
+            each = λ address inside.
+                is_unreachable called.frame.is_laid_out well_formed address
+                  (it.is_ours address (grind_qf only inside) (grind_qf only (inside, sized)));
+          },
+            rw (← this.same_declarations) it.holds)
+
+    has_arguments : (rest : List Value) (index : ℕ)
+        → HaveArrived this scope locals memory s index rest
+        → HasArguments this.host.setting s (encoding_in this memory) is_private_here values
+            (map (λ value. word_passing (type_of value)) rest) rest index
+    has_arguments [] _ _ = tt
+    has_arguments (value ∷ rest) index (first, others) =
+        (rw (passing_of (type_of value)) (has_argument _ value index first),
+          has_arguments rest (suc index) others)
+
+    pub is_start : (passing : Passing) (ty : Concrete)
+        → IsHome this result
+        → (passing ≡ in_word) ⊎ ((passing ≡ by_address) × (ty ≡ result.type))
+        → IsStart this.host.setting s (encoding_in this memory) is_private_here values
+            (signature_with values passing) ty
+    is_start passing ty facts is_passing =
+        let order = is_ordered this in
+        let (last, _, calls) = called.was_called in
+        record {
+          has_arguments = has_arguments values 0 called.arguments;
+          has_result_place = elim is_passing [
+            | inl is_word ↦ rw is_word (record {
+              is_above = omega only (has_top, order.has_return, order.is_inside);
+              each = λ _ inside. absurd (grind_qf only inside);
+            })
+            | inr (is_address, is_type) ↦
+                let sized : type_size this.host.setting.program.declarations ty ≡ result.size =
+                  rw (is_type, ← this.same_declarations)
+                    (is_type_size this.context.declarations result.type result.size facts.has_size) in
+                rw is_address (record {
+                  is_above = omega only (has_top, called.has_place, sized, facts.is_inside,
+                      order.has_plan, order.has_return, order.is_inside);
+                  each = λ address inside.
+                      is_unreachable called.frame.is_laid_out well_formed address (
+                        inl (inl (grind_qf only (inside, called.has_place, sized, facts.is_inside))));
+                })
+          ];
+          has_reserve = omega only (called.pointer, order.has_reserve);
+          is_aligned = omega only (called.pointer, order.has_frame,
+              this.is_entry.is_call.passes.is_aligned, this.is_planned.is_ordered);
+          was_called = (last, (entry_core this).calls, calls);
+        }

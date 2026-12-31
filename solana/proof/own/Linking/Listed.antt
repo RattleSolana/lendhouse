@@ -1,0 +1,84 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a search finds is listed.
+--
+-- Partly copied from Rattle's `RattleMiniProof.Link.Directory` (Apache-2.0).
+
+from Prim.Native.Nat use ℕ
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLemmas.Proofs.Quantifiers use Contains-cons, Contains-head
+from RattleLemmas.Quantifiers use Contains
+from RattleMini.Item use Item
+from RattleMini.Linker.Directory use
+    Entries, Entry, compare_items, entries_before, entry, hash, no_entries, same_item, search_entries
+from Solana.Linker use Layout, look_up, places, tree_for
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, some-injective
+from std.Path use refl, subst, ◌≡◌
+
+decided :
+    {A : Type 0} (it : Dec A) → (elim it as (λ _. Bool) [ yes _ ↦ true | no _ ↦ false ]) ≡ true → A
+decided (yes holds) _ = holds
+decided (no _) never = absurd (cc only never)
+
+pub same_item-eq : (a b : Item) → same_item a b ≡ true → a ≡ b
+unfolding same_item
+same_item-eq a b = decided (compare_items a b)
+
+keeps_entry : (tree : Entries) (rest : List Entry) (it : Entry)
+    → Contains rest it
+    → Contains (entries_before tree rest) it
+keeps_entry no_entries _ _ listed = listed
+keeps_entry (entry left _ here right) rest it listed =
+    keeps_entry left _ it (Contains-cons here _ it (keeps_entry right rest it listed))
+
+mod _ (by : (key offset : ℕ) → ℕ) (wanted : ℕ) where
+  finds_entry : (tree : Entries) (rest : List Entry) (it : Entry)
+      → search_entries by wanted tree ≡ some it
+      → Contains (entries_before tree rest) it
+  finds_entry no_entries _ _ = λ never. absurd (cc only never)
+  finds_entry (entry left key here right) rest it =
+      by_tests (finds_entry left _ it) (finds_entry right rest it) (ltb wanted (by key here.offset))
+        (eqb wanted (by key here.offset))
+    where
+      by_tests :
+          (search_entries by wanted left ≡ some it
+            → Contains (entries_before left (here ∷ entries_before right rest)) it)
+          → (search_entries by wanted right ≡ some it → Contains (entries_before right rest) it)
+          → (below same : Bool)
+          → (elim below as (λ _. Option Entry) [
+            | true ↦ search_entries by wanted left
+            | false ↦ elim same as (λ _. Option Entry) [
+              | true ↦ some here
+              | false ↦ search_entries by wanted right
+            ]
+          ])
+            ≡ some it
+          → Contains (entries_before left (here ∷ entries_before right rest)) it
+      by_tests on_left _ true _ found = on_left found
+      by_tests _ _ false true found = keeps_entry left _ it (
+          subst (Contains (here ∷ entries_before right rest)) (some-injective here it found)
+            (Contains-head here _))
+      by_tests _ on_right false false found =
+          keeps_entry left _ it (Contains-cons here _ it (on_right found))
+
+pub placed_is_listed : (layout : Layout) (item : Item) (offset : ℕ)
+    → places layout item ≡ some offset
+    → Contains (entries_before (tree_for layout item) []) (record { item = item; offset = offset })
+unfolding places look_up
+placed_is_listed layout item offset placed =
+    let (it, found, same) = bind_found (look_up layout item) _ placed in
+    let (other, is_other, checked) =
+      bind_found (search_entries (λ key _. key) (hash item) (tree_for layout item)) _ found in
+    let (passes, is_it) = only_if_found (same_item other.item item) other checked in
+    let is_item : it.item ≡ item =
+      subst (λ (at : Entry). at.item ≡ item) is_it (same_item-eq other.item item passes) in
+    let listed =
+      subst (Contains (entries_before (tree_for layout item) [])) is_it
+        (finds_entry (λ key _. key) (hash item) (tree_for layout item) [] other is_other) in
+    let is_offset = some-injective it.offset offset same in
+    subst (Contains (entries_before (tree_for layout item) []))
+      (λ i. record { item = is_item i; offset = is_offset i }) listed

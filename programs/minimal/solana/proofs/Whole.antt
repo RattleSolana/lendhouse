@@ -1,0 +1,126 @@
+-- What the parts of the program say together, for the state that it starts in
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+use Rattle.minimal.specs as circle
+from Rattle.minimal_solana.specs use
+    Agrees, Did, TOKENS, answered, asks_address, asks_first, creates, finish, now
+from Rattle.accounts.types use transfer-Transfer, view-View
+from Rattle.onchain.specs.Calls use CLOCK, IsAddress, Placed, clock_words
+from Rattle.onchain.specs.Input use Head, accounts, count, heads, instruction, program, program_at, there, view_to, views_to
+from Rattle.onchain.specs.Paying use Settles, pays, writes
+from Rattle.onchain.specs.Shown use Based, shown
+from Rattle.onchain.specs.Steps use Answers, asking
+from Rattle.onchain.specs.World use HEAP, State, World, number, put, read
+from Rattle.onchain.types use input-Head
+from RattleGenerated.Prelude use Option, Some
+from lendhouse.Lists use map_back, some_injective
+from minimal.Accounts use Accepted
+from native.Bool use eqb
+from native.List use get_elem?, length
+from solana.Bytes use field
+from solana.Chain use Derivation, Key, TOKEN, View
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+longer : {A : Type 0} (xs : List A) (x : A) → length (xs ++ [ x ]) ≡ length xs + 1
+longer [] x = refl
+longer (y ∷ xs) x = omega (longer xs x)
+
+-- One account is written, the first.
+abbrev only : List ℕ → ℕ → std.Option.Option (List ℕ)
+only new i = cond (eqb i 0) (some new) none
+
+only_first : (hs : List Head) (new : List ℕ) (n : ℕ) (w : World)
+    → 0 < n
+    → put ((there hs 0).place.start + 88) new w ≡ writes hs (only new) n w
+only_first hs new zero w some_there = absurd (omega some_there)
+only_first hs new (suc zero) w _ = refl
+only_first hs new (suc (suc n)) w _ =
+    let no : eqb (suc n) 0 ≡ false = grind_qf in
+    let before : World = writes hs (only new) (suc n) w in
+    only_first hs new (suc n) w omega
+      ∙ λ i. elim (cond (sym no i) (some new) none) [ none ↦ before | some xs ↦ put ((there hs (suc n)).place.start + 88) xs before ]
+
+asked_for : (c : Bool) (r k : List ℕ) → some k ≡ cond c (some r) none → (c ≡ true) × (r ≡ k)
+asked_for true r k is = (refl, sym (some_injective is))
+asked_for false r k is = absurd (grind_qf is)
+
+-- Everything that the parts said, of the state `s` that the program starts in
+pub record Told (hs : List input-Head) (ix key : List ℕ) (at seconds : ℕ) (authority : Option Key) (accts : List view-View)
+    (moved : Option transfer-Transfer) (answers : Answers) (s : State) : Type 0 where
+  pub counted : length hs ≡ count s.world
+  pub heads : map shown hs ≡ Rattle.onchain.specs.Input.heads s.world (length hs)
+  pub is_ix : ix ≡ instruction s.world
+  pub is_at : at ≡ program_at s.world
+  pub is_key : key ≡ read s.world 32 at
+  pub views : circle.views accts ≡ map (view_to 1384 s.world) (map shown hs)
+  pub time : seconds ≡ now answers s
+  pub answer : circle.maybe (λ k. k) authority ≡ answered ix answers (asking CLOCK clock_words answers s)
+  pub based : Based hs
+  pub reached : IsAddress at
+  pub first :
+      let before = asks_first (map shown hs) ix at answers s in
+      let t = circle.maybe circle.move moved in
+      Settles (map shown hs) TOKENS t before.world (pays (map shown hs) TOKENS t answers before).world
+
+mod _ {hs : List input-Head} {ix key : List ℕ} {at seconds : ℕ} {authority : Option Key} {accts : List view-View}
+    {moved : Option transfer-Transfer} {answers : Answers} {s : State}
+    (told : Told hs ix key at seconds authority accts moved answers s) (new : List ℕ) where
+  are_heads : map shown hs ≡ accounts s.world
+  are_heads = told.heads ∙ ap (heads s.world) told.counted
+
+  -- The state after the program, in the terms of its parts
+  pub finishes : 0 < length hs
+      → (let last = pays (map shown hs) TOKENS (circle.maybe circle.move moved) answers (asks_first (map shown hs) ix at answers s) in
+        record last { world = put ((there (map shown hs) 0).place.start + 88) new last.world })
+      ≡ finish (circle.effects moved new) answers s
+  finishes some_there =
+      let last : State =
+        pays (map shown hs) TOKENS (circle.maybe circle.move moved) answers (asks_first (map shown hs) ix at answers s) in
+      (λ i. record last { world = only_first (map shown hs) new (length hs) last.world some_there i })
+      ∙ (λ i.
+        let hs' = are_heads i in
+        let last =
+          pays hs' TOKENS (circle.maybe circle.move moved) answers (asks_first hs' (told.is_ix i) (told.is_at i) answers s) in
+        record last { world = writes hs' (only new) (told.counted i) last.world })
+
+  -- What it heard of the address is what the chain derives.
+  heard : (derive : Derivation) → Agrees derive (map shown hs) ix answers s → circle.Answers derive (circle.views accts) ix authority
+  heard derive agrees v k at is =
+      let (does, address) =
+        asked_for (creates ix) _ k (ap (circle.maybe (λ (k : Key). k)) (sym is) ∙ told.answer) in
+      let (h, at', same) =
+        map_back (view_to 1384 s.world) (map shown hs) 0 v (subst (λ (vs : List View). get_elem? vs 0 ≡ some v) told.views at) in
+      let key : h.key ≡ v.key = ap (λ (v : View). v.key) same in
+      ap (λ of. derive of (field 1 105 ix)) (sym key)
+        ∙ agrees h at' does
+        ∙ ap some (ap (λ n. read (answers n) 32 (HEAP + 96)) (sym (longer s.asked _)) ∙ address)
+
+  pub did :
+      ((derive : Derivation)
+        → circle.Answers derive (circle.views accts) ix authority
+        → Accepted key TOKEN derive (circle.views accts) ix seconds (circle.effects moved new))
+      → Did (circle.effects moved new) answers s
+  did accepted =
+      let is_key : key ≡ program s.world = told.is_key ∙ ap (read s.world 32) told.is_at in
+      let are_views : circle.views accts ≡ views_to 1384 s.world = told.views ∙ ap (map (view_to 1384 s.world)) are_heads in
+      record {
+        accepted = λ derive agrees.
+          subst (λ T. T)
+            (λ i. Accepted (is_key i) TOKEN derive (are_views i) (told.is_ix i) (told.time i) (circle.effects moved new))
+            (accepted derive (heard derive
+              (subst (λ T. T) (λ i. Agrees derive (sym are_heads i) (sym told.is_ix i) answers s) agrees)));
+        first =
+          subst (λ T. T)
+            (λ i.
+              let before = asks_first (are_heads i) (told.is_ix i) (told.is_at i) answers s in
+              let t = circle.maybe circle.move moved in
+              Settles (are_heads i) TOKENS t before.world (pays (are_heads i) TOKENS t answers before).world)
+            told.first;
+        second = tt;
+        placed = λ i h at.
+          let (h', at', is) = map_back shown hs i h (subst (λ hs. get_elem? hs i ≡ some h) (sym are_heads) at) in
+          subst (λ h. Placed h.place) is (told.based i h' at');
+        reached = subst IsAddress told.is_at told.reached;
+      }

@@ -1,0 +1,270 @@
+-- Parts of this are Rattle's, from its bootstrap/backend/src/X64.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- Code for words. A word comes into the register that is asked for, and may use the registers above that
+-- one, up to `r8`, and `r0`. What needs more room starts again at `r1`, with the registers saved in the
+-- frame's temporaries.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8
+from Rattle.object.types use symbol-Runtime as Runtime
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleMini.Code use Code, given, invalid, mention, nothing, size_of, ◌++◌
+from RattleMini.Item use Item, Places, routine_item
+from RattleMini.Words use
+    Binary, Half, Unary, Word, above, add, address_of, and, below, binary, choose, compare_bytes, high,
+    is_below, is_equal, is_less, load, long_quotient, long_remainder, low, multiply, multiply_high,
+    divide, number, or, remainder, shift_left, shift_right, shift_right_signed, sign_extend_from,
+    subtract, thread_pointer, unary, xor, zero_extend
+from Solana.Frames use temporaries_depth
+use Solana.Isa as I
+from Solana.Isa use
+    Address, Operand, Reg, Test, alu, alu_reg, call_reg, concat, frame, jump, jump_back, jump_if,
+    jump_size, load_number, mov32, num, over, reg, under
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Addresses
+
+unfoldable pub small_number : Word → Option ℕ
+small_number (number n) = only_if (ltb n (2 ^ 31)) n
+small_number _ = none
+
+unfoldable pub displacement : Binary → Word → Option ℕ
+displacement add b = bind (small_number b) λ n. only_if (ltb n (2 ^ 15)) n
+displacement _ _ = none
+
+unfoldable pub frame_address : Word → Option Address
+frame_address (below offset) = only_if (leb offset (2 ^ 15)) (under frame offset)
+frame_address (above offset) = only_if (ltb offset (2 ^ 15)) (over frame offset)
+frame_address (binary op (below offset) b) =
+    bind (displacement op b) λ n.
+      only_if (leb n offset && leb offset (2 ^ 15)) (under frame (offset - n))
+frame_address _ = none
+
+-- A word and what to add to it
+unfoldable pub displaced : Word → Word × ℕ
+displaced (binary op a b) = elim (displacement op b) [ some n ↦ (a, n) | none ↦ (binary op a b, 0) ]
+displaced word = (word, 0)
+
+-- ---- Operators
+
+abbrev pub shifts : I.Op → Reg → (bits : ℕ) → Code
+shifts way r bits = alu I.lsh r bits ++ alu way r bits
+
+unfoldable pub unary_code : Unary → Reg → Code
+unary_code (zero_extend Bits8) r = alu I.and r 0xFF
+unary_code (zero_extend Bits16) r = alu I.and r 0xFFFF
+unary_code (zero_extend Bits32) r = mov32 r r
+unary_code (zero_extend Bits64) r = nothing
+unary_code (sign_extend_from Bits8) r = shifts I.arsh r 56
+unary_code (sign_extend_from Bits16) r = shifts I.arsh r 48
+unary_code (sign_extend_from Bits32) r = shifts I.arsh r 32
+unary_code (sign_extend_from Bits64) r = nothing
+unary_code _ _ = invalid
+
+unfoldable pub plain : Binary → Option I.Op
+plain add = some I.add
+plain subtract = some I.sub
+plain multiply = some I.mul
+plain and = some I.and
+plain or = some I.or
+plain xor = some I.xor
+plain shift_left = some I.lsh
+plain shift_right = some I.rsh
+plain shift_right_signed = some I.arsh
+plain _ = none
+
+-- The test that holds if the word isn't zero, and the one that holds if it is
+unfoldable pub test_of : Binary → Option (Test × Test)
+test_of is_equal = some (I.eq, I.ne)
+test_of is_below = some (I.lt, I.ge)
+test_of is_less = some (I.slt, I.sge)
+test_of _ = none
+
+unfoldable pub set_if : Test → Reg → Operand → Code
+set_if test r b =
+    jump_if test r b (2 * jump_size)
+    ++ (alu I.mov r 0 ++ (jump jump_size ++ alu I.mov r 1))
+
+-- The high half of a product comes into `a`. The other registers are only used.
+unfoldable pub product_on : (a b x y z : Reg) → Code
+product_on a b x y z = concat [
+  alu_reg I.mov x a, alu I.rsh x 32, alu_reg I.mov y b, alu I.rsh y 32, mov32 a a, mov32 b b,
+  alu_reg I.mov z a, alu_reg I.mul z b, alu I.rsh z 32,
+  alu_reg I.mul b x, alu_reg I.add b z,
+  alu_reg I.mul a y, mov32 z b, alu_reg I.add a z,
+  alu I.rsh b 32, alu I.rsh a 32, alu_reg I.add a b, alu_reg I.mul x y, alu_reg I.add a x
+]
+
+abbrev pub high_product : (a b : Reg) → Code
+high_product a b = product_on a b (suc b) (suc (suc b)) (suc (suc (suc b)))
+
+unfoldable pub on_registers : Binary → (a b : Reg) → Code
+on_registers multiply_high a b = high_product a b
+on_registers divide a b = alu_reg I.div a b
+on_registers remainder a b = alu_reg I.rem a b
+on_registers op a b = elim (plain op) [
+  | some it ↦ alu_reg it a b
+  | none ↦ elim (test_of op) [ some it ↦ set_if it.0 a (reg b) | none ↦ invalid ]
+]
+
+-- For a second operand that is a small number
+unfoldable pub with_number : Binary → Reg → ℕ → Option Code
+with_number shift_left r n = some (alu I.lsh r (n % 64))
+with_number shift_right r n = some (alu I.rsh r (n % 64))
+with_number shift_right_signed r n = some (alu I.arsh r (n % 64))
+with_number divide r zero = none
+with_number divide r (suc n) = some (alu I.div r (suc n))
+with_number remainder r zero = none
+with_number remainder r (suc n) = some (alu I.rem r (suc n))
+with_number op r n = elim (plain op) [
+  | some it ↦ some (alu it r n)
+  | none ↦ bind (test_of op) λ it. some (set_if it.0 r (num n))
+]
+
+unfoldable pub direct : Binary → (b : Word) → Reg → Option Code
+direct op b r = bind (small_number b) λ n. with_number op r n
+
+-- ---- Comparing bytes: `count` bytes at `a` and at `b`
+
+unfoldable pub comparison : (a b count : Reg) → Code
+comparison a b count = let x = suc count in
+    let next = concat [ alu I.add a 1, alu I.add b 1, alu I.sub count 1 ] in
+    let differs = concat [ alu I.mov a 1, jump_if I.gt x (reg 0) 16, alu I.mov a 0, alu I.sub a 1 ] in
+    let check = jump_if I.ne x (reg 0) (size_of next + jump_size) in
+    let step = I.load Bits8 x (over a 0) ++ (I.load Bits8 0 (over b 0) ++ (check ++ next)) in
+    let ends = alu I.mov a 0 ++ jump (size_of step + jump_size + size_of differs) in
+    let start = jump_if I.ne count (num 0) (size_of ends) ++ ends in
+    start ++ (step ++ (jump_back (size_of start + size_of step + jump_size) ++ differs))
+
+-- ---- Words
+
+unfoldable pub is_chain : Word → Bool
+is_chain (load _ address) = is_chain address
+is_chain (unary _ a) = is_chain a
+is_chain (binary op a b) = is_some (direct op b 1) && is_chain a
+is_chain (choose _ _ _) = false
+is_chain (long_quotient _ _ _ _ _) = false
+is_chain (long_remainder _ _ _ _ _) = false
+is_chain (compare_bytes _ _ _) = false
+is_chain _ = true
+
+-- A word that isn't a chain is made in one of these.
+abbrev pub highest : Reg
+highest = 4
+
+abbrev pub temporary : (depth : ℕ) → Address
+temporary depth = under frame (temporaries_depth + 8 * depth + 8)
+
+unfoldable pub save : (count depth : ℕ) → Code
+save zero _ = nothing
+save (suc count) depth = given (ltb depth 32) (I.store Bits64 (temporary depth) (suc count)) ++ save count (suc depth)
+
+unfoldable pub restore : (count depth : ℕ) → Code
+restore zero _ = nothing
+restore (suc count) depth = I.load Bits64 (suc count) (temporary depth) ++ restore count (suc depth)
+
+abbrev pub Target : Type 0
+Target = Reg → (depth : ℕ) → Code
+
+-- With the registers below `r` out of the way
+unfoldable pub apart : (below_it : ℕ) → (at_one : (depth : ℕ) → Code) → Target
+apart count at_one r depth =
+    save count depth ++ (at_one (depth + count) ++ (alu_reg I.mov 0 1 ++ (restore count depth ++ alu_reg I.mov r 0)))
+
+unfoldable pub placed : (chain : Bool) → Target → Target
+placed true code r depth = code r depth
+placed false code zero depth = invalid
+placed false code (suc less) depth = elim (leb (suc less) highest) [
+  | true ↦ code (suc less) depth
+  | false ↦ apart less (code 1) (suc less) depth
+]
+
+abbrev pub in_half : (quotient : Bool) → Half → ℕ
+in_half true low = 0
+in_half true high = 1
+in_half false low = 2
+in_half false high = 3
+
+-- For code that needs all registers
+unfoldable pub separate : Reg → ((depth : ℕ) → Code) → (depth : ℕ) → Code
+separate zero _ _ = invalid
+separate (suc zero) code depth = code depth
+separate (suc (suc less)) code depth = apart (suc less) code (suc (suc less)) depth
+
+-- `a` and `b` give the operands. `b_word` is the second one.
+abbrev pub binary_with : Binary → (b_word : Word) → (a b : Target) → Target
+binary_with op b_word a b r depth = elim (direct op b_word r) [
+  | some code ↦ a r depth ++ code
+  | none ↦ placed false (λ at d. a at d ++ (b (suc at) d ++ on_registers op at (suc at))) r depth
+]
+
+-- Where the program's constants start. The first page stays free, since no reference may point there.
+abbrev pub image_start : ℕ
+image_start = 4096
+
+mod _ (places : Places) where
+  unfoldable pub item_address : Reg → Item → Code
+  item_address r item = mention item ++ elim (places item) [
+    | some offset ↦
+        let at = image_start + offset in I.slot 0x18 r 0 0 at ++ I.slot 0 0 0 0 (at / 2 ^ 32)
+    | none ↦ invalid
+  ]
+
+  -- The routine takes `r1` to `r4`, and which word of its results to give in `r0`.
+  unfoldable pub long_division : (which : ℕ) → (a b c d : Target) → (depth : ℕ) → Code
+  long_division which a b c d depth =
+      a 1 depth ++ (b 2 depth ++ (c 3 depth ++ (d 4 depth
+      ++ (alu I.mov 5 which ++ (item_address 0 (routine_item Runtime.Wait) ++ (call_reg 0 ++ alu_reg I.mov 1 0))))))
+
+  unfoldable mutual
+    pub into : Word → Target
+    into (number n) r _ = load_number r (n % 2 ^ 64)
+    into (below offset) r _ = alu_reg I.mov r frame ++ alu I.sub r offset
+    into (above offset) r _ = alu_reg I.mov r frame ++ alu I.add r offset
+    into (address_of item) r _ = item_address r item
+    into thread_pointer r _ = invalid
+    into (load w address) r depth = elim (frame_address address) [
+      | some it ↦ I.load w r it
+      | none ↦ elim (based address r depth) [
+        | some it ↦ it.0 ++ I.load w r (over r it.1)
+        | none ↦ into address r depth ++ I.load w r (over r 0)
+      ]
+    ]
+    into (unary op a) r depth = into a r depth ++ unary_code op r
+    into (binary op a b) r depth = binary_with op b (into a) (into b) r depth
+    into (choose test a b) r depth = placed false (λ at d.
+        let first = into a at d in
+        let second = into b at d in
+        unless_with test (into test) at d (size_of first + jump_size) ++ (first ++ (jump (size_of second) ++ second))) r depth
+    into (long_quotient half a b c d) r depth =
+        separate r (long_division (in_half true half) (into a) (into b) (into c) (into d)) depth
+    into (long_remainder half a b c d) r depth =
+        separate r (long_division (in_half false half) (into a) (into b) (into c) (into d)) depth
+    into (compare_bytes a b count) r depth = placed false (λ at d.
+        into a at d ++ (into b (suc at) d ++ (into count (suc (suc at)) d
+        ++ comparison at (suc at) (suc (suc at))))) r depth
+
+    pub based : Word → Reg → (depth : ℕ) → Option (Code × ℕ)
+    based (binary op a b) r depth = bind (displacement op b) λ n. some (into a r depth, n)
+    based _ _ _ = none
+
+    -- Jumps this far past its end if the word is zero. `whole` gives the word.
+    pub unless_with : Word → (whole : Target) → Reg → (depth distance : ℕ) → Code
+    unless_with (binary op a b) whole r depth distance = elim (test_of op) [
+      | some test ↦ elim (small_number b) [
+        | some n ↦ into a r depth ++ jump_if test.1 r (num n) distance
+        | none ↦ into a r depth ++ (into b (suc r) depth ++ jump_if test.1 r (reg (suc r)) distance)
+      ]
+      | none ↦ whole r depth ++ jump_if I.eq r (num 0) distance
+    ]
+    unless_with _ whole r depth distance = whole r depth ++ jump_if I.eq r (num 0) distance
+
+  -- The word comes into `r1`.
+  unfoldable pub word_code : Word → (depth : ℕ) → Code
+  word_code word depth = into word 1 depth
+
+  unfoldable pub jump_if_zero : Word → (depth distance : ℕ) → Code
+  jump_if_zero word depth distance = unless_with word (into word) 1 depth distance

@@ -1,0 +1,61 @@
+//! Writes the time into the first 8 bytes of the first account, which has to be writable. It is there to try
+//! the whole way from a contract to a program on Solana. `specs/` says which calls it may make, and what it has done if
+//! it exits with 0. That it does so whenever it could isn't promised.
+//!
+//! On Solana, `pread64` and `pwrite64` read and write at an address, and `write` makes the call with this hash.
+
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use std::os::linux;
+
+/// Nothing here allocates.
+#[global_allocator]
+static HEAP: heapless::Nothing = heapless::Nothing;
+
+/// Where Solana puts the accounts
+const INPUT: usize = 0x4_0000_0000;
+/// The first account's flags and the length of its data end here.
+const HEAD: usize = 96;
+/// Where the clock goes: the heap, after the words that ask for it
+const CLOCK: usize = 0x3_0000_0028;
+const CLOCK_SIZE: usize = 40;
+const GET_CLOCK: u32 = 3_580_583_913;
+/// `CLOCK`, and four words that this call doesn't have
+const ASK: [u8; 40] = [
+    0x28, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0,
+];
+
+#[never_panics]
+fn main() -> u8
+    always io { specs.Own specs.Stamping io.log }
+    ensures io { specs.Exits result (specs.all_calls io.log) }
+{
+    let mut head = [0; HEAD];
+    if linux::pread64(0, &mut head, INPUT) != 96 {
+        return 1;
+    }
+    if !may_stamp(&head) {
+        return 2;
+    }
+    if linux::write(GET_CLOCK, &ASK) != 40 {
+        return 3;
+    }
+    let mut clock = [0; CLOCK_SIZE];
+    if linux::pread64(0, &mut clock, CLOCK) != 40 {
+        return 4;
+    }
+    if linux::pwrite64(0, &clock[32..], INPUT + HEAD) != 8 {
+        return 5;
+    }
+    0
+}
+
+/// There is an account, it is the first with its key, it can be written, and it has at least 8 bytes.
+/// This looks at the lowest byte of its length only, so it refuses some that have more.
+fn may_stamp(head: &[u8; 96]) -> bool
+    ensures { result ≡ specs.may_stamp head.now }
+{
+    head[0] != 0 && head[8] == 255 && head[10] != 0 && head[88] >= 8
+}

@@ -1,0 +1,43 @@
+//! What a program has the token program move, and whether that has moved it
+
+ghost { from Prim.Native.Nat use ◌+◌, ℕ };
+ghost { from std.Path use ◌≡◌ };
+
+/// The token program moved another amount.
+pub const TRANSFER: u64 = 23;
+
+/// Tokens to move between two accounts, which stand at these places in the instruction
+#[derive(Clone, Copy)]
+pub struct Transfer {
+    pub from: usize,
+    pub to: usize,
+    pub authority: usize,
+    /// The place and the bump of the account whose vault pays, and nothing if the actor pays
+    pub asset: Option<(usize, u8)>,
+    pub amount: u64,
+}
+
+/// Whether a transfer moved what it should, from the token accounts' balances before and after it
+pub fn settled(transfer: Transfer, before: (u64, u64), after: (u64, u64)) -> Result<(), u64>
+    ensures {
+        result ≡ Ok tt
+        → (after.0 + transfer.amount ≡ before.0) × (after.1 ≡ before.1 + transfer.amount)
+    }
+    ensures err {
+        (e : ℕ)
+        → result ≡ Err e
+        → after.0 + transfer.amount ≡ before.0
+        → after.1 ≡ before.1 + transfer.amount
+        → ⊥
+    }
+{
+    if after.0 <= before.0
+        && before.0 - after.0 == transfer.amount
+        && before.1 <= after.1
+        && after.1 - before.1 == transfer.amount
+    {
+        Ok(())
+    } else {
+        Err(TRANSFER)
+    }
+}

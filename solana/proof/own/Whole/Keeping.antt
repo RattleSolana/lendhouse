@@ -1,0 +1,114 @@
+-- Each operation of MIR's that the code's proof takes keeps memory well formed.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleFunction.Agreement use IsWellFormed, is_outside_mir
+from RattleFunction.Operations use IsLocal, touched_after
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Moves use from_done, mapped_done
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, store, unmap_pages
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Pointer
+use RattleMachine.History
+from RattleMachine.World use access_at, plain_access
+from RattleMemory.Memory use
+    Memory, MemoryChoice, block_id, deallocate, find_block, holds_static, is_stack, load_bytes, perform_memory, store_bytes
+from RattleMemory.Result use done, required
+from RattleMiniProof.Whole.Formed use
+    ArePlaced, SparesImage, allocate_keeps_form, expose_keeps_form, free_keeps_form, outside_start, store_keeps_form
+from std.Bool use false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌≡◌
+
+mod _ (setting : Setting) (memory : Memory) (bytes : ℕ → ℕ)
+    (formed : IsWellFormed setting memory bytes) (placed : ArePlaced setting memory)
+    (stack_is_low : end_of setting.stack ≤ outside_start) (touched : List History.Access)
+    (spares : SparesImage setting touched) where
+  pub record Keeps (o : MemoryOp) (answer : MemoryAnswer o) (after : Memory) : Type 0 where
+    pub is_formed : IsWellFormed setting after bytes
+    pub are_placed : ArePlaced setting after
+    pub spares_image : SparesImage setting (touched_after (plain_access o answer) touched)
+
+  wrote : (pointer : Pointer) (size : ℕ)
+      → ((address : ℕ)
+          → in_range (range pointer.address size) address ≡ true
+          → is_outside_mir setting address ≡ false)
+      → SparesImage setting (touched_after (access_at pointer size true false) touched)
+  wrote pointer size spared address passes = by_id (block_id pointer) refl
+    where
+      by_id : (id : Option ℕ) → block_id pointer ≡ id → is_outside_mir setting address ≡ false
+      by_id none is_id = spares address (rw is_id at passes)
+      by_id (some id) is_id =
+          by_test (in_range (range pointer.address size) address) (spared address)
+            λ elsewhere. spares address (grind_qf only (rw is_id at passes, elsewhere))
+
+  only_read : (pointer : Pointer) (size : ℕ)
+      → SparesImage setting (touched_after (access_at pointer size false false) touched)
+  only_read pointer size address passes = by_id (block_id pointer) refl
+    where
+      by_id : (id : Option ℕ) → block_id pointer ≡ id → is_outside_mir setting address ≡ false
+      by_id none is_id = spares address (rw is_id at passes)
+      by_id (some id) is_id = spares address (rw is_id at passes)
+
+  pub keeps : (o : MemoryOp) (choice : MemoryChoice o) (answer : MemoryAnswer o) (after : Memory)
+      → IsLocal setting memory o choice
+      → perform_memory x86_64 o choice memory ≡ done (answer, after)
+      → Keeps o answer after
+  keeps (load pointer size align) _ answer after _ went =
+      let (_, _, same) = mapped_done (load_bytes memory pointer size align) _ _ went in
+      record {
+        is_formed = subst (λ it. IsWellFormed setting it bytes) (ap (λ (it : _ × Memory). it.1) same) formed;
+        are_placed = subst (ArePlaced setting) (ap (λ (it : _ × Memory). it.1) same) placed;
+        spares_image = only_read pointer size;
+      }
+  keeps (store pointer size align new) _ answer after _ went =
+      let (changed, stored, same) = mapped_done (store_bytes memory pointer size align new) _ _ went in
+      let (kept, still_placed, spared) =
+        store_keeps_form setting memory bytes formed placed stack_is_low pointer size align new changed stored in
+      record {
+        is_formed = subst (λ it. IsWellFormed setting it bytes) (ap (λ (it : _ × Memory). it.1) same) kept;
+        are_placed = subst (ArePlaced setting) (ap (λ (it : _ × Memory). it.1) same) still_placed;
+        spares_image = wrote pointer size spared;
+      }
+  keeps (allocate_stack size align) address answer after lies went =
+      let (kept, still_placed, same, spared) =
+        allocate_keeps_form setting memory bytes formed placed stack_is_low address size align answer after
+          lies went in
+      record {
+        is_formed = kept;
+        are_placed = still_placed;
+        spares_image = wrote answer size (rw same spared);
+      }
+  keeps (free_stack pointer size) _ answer after _ went =
+      let (changed, freed, same) = mapped_done (deallocate memory pointer size is_stack) _ _ went in
+      let (kept, still_placed, spared) =
+        free_keeps_form setting memory bytes formed placed stack_is_low pointer size changed freed in
+      record {
+        is_formed = subst (λ it. IsWellFormed setting it bytes) (ap (λ (it : _ × Memory). it.1) same) kept;
+        are_placed = subst (ArePlaced setting) (ap (λ (it : _ × Memory). it.1) same) still_placed;
+        spares_image = wrote pointer size spared;
+      }
+  keeps (expose pointer) _ answer after is_shared went =
+      let same = ap (λ (it : _ × Memory). it.1) (from_done _ (answer, after) went) in
+      let (kept, still_placed) =
+        expose_keeps_form setting memory bytes formed placed stack_is_low pointer is_shared in
+      record {
+        is_formed = subst (λ it. IsWellFormed setting it bytes) same kept;
+        are_placed = subst (ArePlaced setting) same still_placed;
+        spares_image = spares;
+      }
+  keeps (find_static id) _ answer after _ went =
+      let (_, _, same) = mapped_done (required (find_block (holds_static id) 0 memory)) _ _ went in
+      record {
+        is_formed = subst (λ it. IsWellFormed setting it bytes) (ap (λ (it : _ × Memory). it.1) same) formed;
+        are_placed = subst (ArePlaced setting) (ap (λ (it : _ × Memory). it.1) same) placed;
+        spares_image = spares;
+      }
+  keeps (free_thread_local _ _) _ _ _ never _ = absurd never
+  keeps (map_pages _) _ _ _ never _ = absurd never
+  keeps (unmap_pages _ _) _ _ _ never _ = absurd never
+  keeps (find_exposed _) _ _ _ never _ = absurd never

@@ -1,0 +1,198 @@
+-- The linker's program is what the code of its functions assumes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use Each, each_weaken
+from RattleBehavior.Locals use layout_of_local
+from RattleFunction.Processor use Image, Routine, Setting, function, overflow, panic, system_call
+from RattleLanguage.Bytes use range
+from RattleLanguage.Layout use Layout as TypeLayout
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee
+from RattleMini.Code use is_valid
+from RattleMini.Data use descriptor_datum, static_datum, table_datum
+from RattleMini.Item use
+    Item, Places, descriptor_item, function_item, local_item, routine_item, static_item, table_item
+from RattleMini.Linker.Directory use Entry, compare_items, same_item
+from RattleMini.Program use is_among, program_of
+from RattleMini.Source use Source
+from RattleMiniProof.Data.Given use Defines, Holds, IsGiven, address_in
+from RattleMiniProof.Data.Tables use has_tables
+from RattleMiniProof.Host use Host, IsAt, item_for
+from RattleMiniProof.Linking.Checks use IsKept, statics_are_kept, statics_are_listed
+from RattleMiniProof.Linking.Listed use placed_is_listed
+from RattleMiniProof.Linking.Pieces use IsLinked, Pieces
+from RattleMiniProof.Linking.Placed use has_code, has_data, image_bytes, program
+from RattleMiniProof.Machine.Placed use At
+from RattleMiniProof.Solana.Running use Linked
+from Solana.Control use compiled
+from Solana.Division use division
+from Solana.Linker use Layout, code_of, datum_of, image_start, is_code, places
+from Solana.Platform use routine_code
+from SolanaMachine.Loading use text_of
+from std.Bool use false, true
+from std.List use List, []
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub is_routines : (routine : Routine) (item : Item) → item_for routine ≡ some item → is_code item ≡ true
+is_routines (function callee _ (suc zero)) item same =
+    ap is_code (sym (some-injective (function_item callee) item same))
+is_routines overflow item same = ap is_code (sym (some-injective _ item same))
+is_routines panic item same = ap is_code (sym (some-injective _ item same))
+is_routines (system_call _) item same = ap is_code (sym (some-injective _ item same))
+is_routines _ _ never = absurd (cc only never)
+
+pub wait_divides : routine_code Runtime.Wait ≡ some division
+unfolding routine_code same_item compare_items
+wait_divides = refl
+
+mod _ (source : Source) (ids : List StaticId) (layout : Layout) (pieces : Pieces)
+    (linked : IsLinked source ids layout pieces)
+    (is_for_x86 : source.declarations.target ≡ x86_64) where
+  abbrev known : Places
+  known = places layout
+
+  abbrev pub bytes : (address : ℕ) → Option ℕ
+  bytes = image_bytes source ids layout pieces linked
+
+  abbrev pub image : Image
+  image = record {
+    bytes = bytes;
+    code = range (2 ^ 32) 0;
+    entry = λ routine.
+        bind (item_for routine) λ item. bind (known item) λ offset. some (image_start + offset);
+    static_address = λ id. address_in image_start known (static_item id);
+    thread_local_offset = λ _ _ _. none;
+    cache_words = range 0 0;
+    table_space = range 0 0;
+    instance = λ _. [];
+  }
+
+  abbrev pub setting : Setting
+  setting = record {
+    program = program_of source ids;
+    image = image;
+    stack = range (2 ^ 33) (2 ^ 18);
+    thread_pointer = 0;
+  }
+
+  -- The code is in the machine's memory, and constants are in the image.
+  abbrev pub in_memory : Linked
+  in_memory = record {
+    text = text_of (program source ids layout pieces linked);
+    start = image_start;
+  }
+
+  pub item_is_low : (item : Item) (offset : ℕ) → known item ≡ some offset → offset < 2 ^ 33 - 2 ^ 20
+  item_is_low item offset placed =
+      elim (is_code item) as (λ test. is_code item ≡ test → offset < 2 ^ 33 - 2 ^ 20) [
+        | true ↦ λ is_one.
+            let listed = rw is_one at (placed_is_listed layout item offset placed) in
+            let lies = linked.functions_laid.each (record { item = item; offset = offset }) listed in
+            omega only (lies.is_before, linked.code_fits)
+        | false ↦ λ is_other.
+            omega only (has_data source ids layout pieces linked item offset is_other placed).is_there
+      ]
+        refl
+
+  pub has_datum : (item : Item) (offset : ℕ)
+      → is_code item ≡ false
+      → known item ≡ some offset
+      → Defines bytes image_start known offset (datum_of source ids known item)
+  has_datum item offset is_other placed =
+      let it = has_data source ids layout pieces linked item offset is_other placed in
+      record { datum = it.datum; is_defined = it.is_datum; holds = it.holds }
+
+  tables_differ : (a b : Concrete) (offset : ℕ)
+      → known (table_item a) ≡ some offset
+      → known (table_item b) ≡ some offset
+      → a ≡ b
+  tables_differ a b offset first second =
+      let same =
+        linked.constants_laid.are_apart (record { item = table_item a; offset = offset })
+          (record { item = table_item b; offset = offset })
+          (placed_is_listed layout (table_item a) offset first)
+          (placed_is_listed layout (table_item b) offset second) refl in
+      cc only same
+
+  statics_differ : (a b : StaticId) (offset : ℕ)
+      → known (static_item a) ≡ some offset
+      → known (static_item b) ≡ some offset
+      → a ≡ b
+  statics_differ a b offset first second =
+      let same =
+        linked.constants_laid.are_apart (record { item = static_item a; offset = offset })
+          (record { item = static_item b; offset = offset })
+          (placed_is_listed layout (static_item a) offset first)
+          (placed_is_listed layout (static_item b) offset second) refl in
+      cc only same
+
+  pub is_given : IsGiven bytes image_start known (program_of source ids) (is_among ids)
+  unfolding datum_of
+  is_given = record {
+    is_for_x86 = is_for_x86;
+    is_above_null = omega;
+    is_there = λ item offset placed. omega only (item_is_low item offset placed);
+    descriptor = λ callee offset placed.
+        let it = has_datum (descriptor_item callee) offset refl placed in
+        subst (Holds bytes image_start known offset) (sym (some-injective _ _ it.is_defined)) it.holds;
+    table = λ it offset placed. has_datum (table_item it) offset refl placed;
+    tables_differ = tables_differ;
+    statics_differ = statics_differ;
+    statics =
+        each_weaken _ _
+          (λ item kept.
+            let it = has_datum (static_item item.id) kept.offset refl kept.is_placed in
+            (kept.offset, kept.is_placed,
+              record {
+                datum = it.datum;
+                is_defined =
+                    let (_, _, found) = bind_found (only_if (is_among ids item.id) tt) _ it.is_defined in
+                    rw kept.is_found at found;
+                holds = it.holds;
+              }))
+          _ (statics_are_kept source ids known linked.is_complete);
+    are_listed = statics_are_listed source ids known linked.is_complete;
+  }
+
+  unfoldable pub host : Host in_memory
+  unfolding code_of datum_of
+  host = record {
+    places = known;
+    setting = setting;
+    is_for_x86 = is_for_x86;
+    is_not_null = omega;
+    starts = refl;
+    places_fit = λ item offset placed. omega only (item_is_low item offset placed);
+    has_no_instances = λ _. refl;
+    entry = λ routine item address same (offset, placed, is_at). rw (same, placed, is_at) refl;
+    is_aligned = λ routine item offset same placed.
+        (has_code source ids layout pieces linked item offset (is_routines routine item same) placed).is_aligned;
+    has_division = λ offset placed.
+        let it = has_code source ids layout pieces linked (routine_item Runtime.Wait) offset refl placed in
+        let made = rw wait_divides at it.is_code in
+        (it.is_aligned,
+          subst (λ code. At in_memory.text code (image_start + offset))
+            (sym (only_if_found (is_valid division) division made).1) it.is_there);
+    static_address = λ id address (offset, placed, is_at). rw (placed, is_at) refl;
+    local_offset = λ id _ _ (offset, placed, _) _.
+        absurd (cc only (has_datum (local_item id) offset refl placed).is_defined);
+    has_tables = has_tables image image_start is_given;
+    has_stack = refl;
+  }
+
+  -- Each function that has a place is there.
+  pub has_function : (callee : Callee) (offset : ℕ)
+      → known (function_item callee) ≡ some offset
+      → At in_memory.text (compiled source.declarations known (source.functions callee.id) callee)
+          (image_start + offset)
+  unfolding code_of
+  has_function callee offset placed =
+      let it = has_code source ids layout pieces linked (function_item callee) offset refl placed in
+      subst (λ code. At in_memory.text code (image_start + offset))
+        (sym (only_if_found _ _ it.is_code).1) it.is_there

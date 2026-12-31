@@ -1,0 +1,211 @@
+-- Code without jumps that works in a few registers, as a list of lines.
+--
+-- What the lines leave in the registers computes, so that only arithmetic is left to prove.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Code use Code, nothing, ◌++◌
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of, size_of-nothing
+from RattleMiniProof.Solana.Instructions use alu_of, step_alu, step_alu_reg, step_mov32
+from RattleMiniProof.Solana.Running use From, Goal, Linked, Runner, World, same_address
+use Solana.Isa as I
+from Solana.Isa use Reg, concat
+from SolanaMachine.Machine use Core, alu_word, is_division, set_register
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Registers are counted from 0. `register` in what follows says which ones they are.
+pub data Line : Type 0 where
+  on : I.Op → (to from : ℕ) → Line
+  by : I.Op → (to number : ℕ) → Line
+  low : (to from : ℕ) → Line
+
+abbrev pub Values : Type 0
+Values = (index : ℕ) → ℕ
+
+abbrev pub put_at : (index n : ℕ) → Values → Values
+put_at index n v k = cond (eqb k index) n (v k)
+
+abbrev pub after_line : Line → Values → Values
+after_line (on op to from) v = put_at to (alu_word (alu_of op) (v to) (v from)) v
+after_line (by op to n) v = put_at to (alu_word (alu_of op) (v to) n) v
+after_line (low to from) v = put_at to (v from % 2 ^ 32) v
+
+abbrev pub after_lines : List Line → Values → Values
+after_lines [] v = v
+after_lines (first ∷ rest) v = after_lines rest (after_line first v)
+
+abbrev pub is_within : (count : ℕ) → Line → Bool
+is_within count (on _ to from) = ltb to count && ltb from count
+is_within count (by _ to _) = ltb to count
+is_within count (low to from) = ltb to count && ltb from count
+
+-- The registers exist, and nothing divides by zero.
+abbrev pub CanDo : (count : ℕ) → List Line → Values → Type 0
+CanDo _ [] _ = Unit
+CanDo count (on op to from ∷ rest) v =
+    (is_within count (on op to from) ≡ true)
+    × (is_division (alu_of op) && eqb (v from) 0 ≡ false)
+    × CanDo count rest (after_line (on op to from) v)
+CanDo count (by op to n ∷ rest) v =
+    (is_within count (by op to n) ≡ true)
+    × (is_division (alu_of op) && eqb n 0 ≡ false)
+    × CanDo count rest (after_line (by op to n) v)
+CanDo count (low to from ∷ rest) v =
+    (is_within count (low to from) ≡ true)
+    × CanDo count rest (after_line (low to from) v)
+
+-- Nothing divides by a register at all.
+abbrev pub is_simple : (count : ℕ) → List Line → Bool
+is_simple _ [] = true
+is_simple count (on op to from ∷ rest) =
+    not (is_division (alu_of op)) && (is_within count (on op to from) && is_simple count rest)
+is_simple count (by op to n ∷ rest) =
+    not (is_division (alu_of op)) && (is_within count (by op to n) && is_simple count rest)
+is_simple count (low to from ∷ rest) = is_within count (low to from) && is_simple count rest
+
+pub simple_can : (count : ℕ) (lines : List Line) (v : Values)
+    → is_simple count lines ≡ true
+    → CanDo count lines v
+simple_can _ [] _ _ = tt
+simple_can count (on op to from ∷ rest) v simple =
+    (grind_qf only simple, grind_qf only simple, simple_can count rest _ (grind_qf only simple))
+simple_can count (by op to n ∷ rest) v simple =
+    (grind_qf only simple, grind_qf only simple, simple_can count rest _ (grind_qf only simple))
+simple_can count (low to from ∷ rest) v simple =
+    (grind_qf only simple, simple_can count rest _ (grind_qf only simple))
+
+-- Or else only by this register, which stays as it is.
+abbrev pub is_safe : (count by_this : ℕ) → List Line → Bool
+is_safe _ _ [] = true
+is_safe count d (on op to from ∷ rest) =
+    (not (is_division (alu_of op)) || eqb from d)
+    && (not (eqb to d) && (is_within count (on op to from) && is_safe count d rest))
+is_safe count d (by op to n ∷ rest) =
+    not (is_division (alu_of op))
+    && (not (eqb to d) && (is_within count (by op to n) && is_safe count d rest))
+is_safe count d (low to from ∷ rest) =
+    not (eqb to d) && (is_within count (low to from) && is_safe count d rest)
+
+still_not_zero : (to d n : ℕ) (v : Values)
+    → not (eqb to d) ≡ true → ¬ (v d ≡ 0) → ¬ (put_at to n v d ≡ 0)
+still_not_zero to d n v apart not_zero =
+    let differs : eqb d to ≡ false = grind_qf only apart in rw differs not_zero
+
+pub safe_can : (count d : ℕ) (lines : List Line) (v : Values)
+    → is_safe count d lines ≡ true
+    → ¬ (v d ≡ 0)
+    → CanDo count lines v
+safe_can _ _ [] _ _ _ = tt
+safe_can count d (on op to from ∷ rest) v safe not_zero =
+    (grind_qf only safe,
+      by_test (is_division (alu_of op))
+        (λ divides.
+          let is_it : from ≡ d = grind_qf only (safe, divides) in
+          rw divides (subst (λ k. eqb (v k) 0 ≡ false) (sym is_it) (grind_qf only not_zero)))
+        λ other. rw other refl,
+      safe_can count d rest _ (grind_qf only safe)
+        (still_not_zero to d _ v (grind_qf only safe) not_zero))
+safe_can count d (by op to n ∷ rest) v safe not_zero =
+    (grind_qf only safe, grind_qf only safe,
+      safe_can count d rest _ (grind_qf only safe)
+        (still_not_zero to d _ v (grind_qf only safe) not_zero))
+safe_can count d (low to from ∷ rest) v safe not_zero =
+    (grind_qf only safe,
+      safe_can count d rest _ (grind_qf only safe)
+        (still_not_zero to d _ v (grind_qf only safe) not_zero))
+
+abbrev pub line_code : (register : ℕ → Reg) → Line → Code
+line_code register (on op to from) = I.alu_reg op (register to) (register from)
+line_code register (by op to n) = I.alu op (register to) n
+line_code register (low to from) = I.mov32 (register to) (register from)
+
+abbrev pub lines_code : (register : ℕ → Reg) → List Line → Code
+lines_code register [] = nothing
+lines_code register (first ∷ rest) = line_code register first ++ lines_code register rest
+
+pub record AreRegisters (register : ℕ → Reg) (count : ℕ) : Type 0 where
+  pub small : (k : ℕ) → k < count → register k < 16
+  pub differ : (j k : ℕ) → j < count → k < count → register j ≡ register k → j ≡ k
+
+abbrev pub Hold : (register : ℕ → Reg) (count : ℕ) → Values → Core → Type 0
+Hold register count v s = (k : ℕ) → k < count → s.register (register k) ≡ v k
+
+-- Only these registers may have changed.
+pub record OnlyThese (register : ℕ → Reg) (count : ℕ) (s t : Core) : Type 0 where
+  pub others : (other : ℕ)
+      → ((k : ℕ) → k < count → ¬ (other ≡ register k))
+      → t.register other ≡ s.register other
+  pub calls : t.calls ≡ s.calls
+  pub bytes : t.bytes ≡ s.bytes
+
+mod _ {register : ℕ → Reg} {count : ℕ} (are : AreRegisters register count) where
+  holds_put : {v : Values} (s : Core) (to n : ℕ)
+      → to < count
+      → Hold register count v s
+      → Hold register count (put_at to n v) (set_register (register to) n s)
+  holds_put s to n inside hold k below =
+      by_test (eqb k to)
+        (λ is.
+          let is_it : k ≡ to = grind_qf only is in
+          let same : eqb (register k) (register to) ≡ true = grind_qf only (ap register is_it) in
+          rw (is, same) refl)
+        λ is_not.
+          let differs : eqb (register k) (register to) ≡ false =
+            by_test (eqb (register k) (register to))
+              (λ equal.
+                let one : register k ≡ register to = grind_qf only equal in
+                absurd (grind_qf only (is_not, are.differ k to below inside one)))
+              λ other. other in
+          rw (is_not, differs) (hold k below)
+
+  only_put : {s t : Core} (to n : ℕ)
+      → to < count
+      → OnlyThese register count (set_register (register to) n s) t
+      → OnlyThese register count s t
+  only_put to n inside later = record {
+    others = λ other differs.
+        let is_not : eqb other (register to) ≡ false = grind_qf only (differs to inside) in
+        later.others other differs ∙ rw is_not refl;
+    calls = later.calls;
+    bytes = later.bytes;
+  }
+
+  mod _ {linked : Linked} {runner : Runner linked} {goal : Goal runner} {w : World runner} where
+    pub lines_run : (lines : List Line) (v : Values) (pc : ℕ) (s : Core)
+        → At linked.text (lines_code register lines) pc
+        → CanDo count lines v
+        → Hold register count v s
+        → ((t : Core)
+            → Hold register count (after_lines lines v) t
+            → OnlyThese register count s t
+            → From goal w (past (lines_code register lines) pc) t)
+        → From goal w pc s
+    lines_run [] v pc s _ _ hold rest =
+        same_address (omega only size_of-nothing)
+          (rest s hold (record { others = λ _ _. refl; calls = refl; bytes = refl }))
+    lines_run (on op to from ∷ more) v pc s at can hold rest =
+        let inside : (to < count) × (from < count) = grind_qf only can.0 in
+        let a = hold to inside.0 in
+        let b = hold from inside.1 in
+        step_alu_reg op _ _ (first_of at) (are.small to inside.0, are.small from inside.1)
+          (rw b can.1)
+          (rw (a, b)
+            (lines_run more _ _ _ (rest_of at) can.2 (holds_put s to _ inside.0 hold) λ t held only.
+              same_address (past-join _ _ pc) (rest t held (only_put to _ inside.0 only))))
+    lines_run (by op to n ∷ more) v pc s at can hold rest =
+        let inside : to < count = grind_qf only can.0 in
+        let a = hold to inside in
+        step_alu op _ n (first_of at) (are.small to inside) can.1
+          (rw a
+            (lines_run more _ _ _ (rest_of at) can.2 (holds_put s to _ inside hold) λ t held only.
+              same_address (past-join _ _ pc) (rest t held (only_put to _ inside only))))
+    lines_run (low to from ∷ more) v pc s at can hold rest =
+        let inside : (to < count) × (from < count) = grind_qf only can.0 in
+        let b = hold from inside.1 in
+        step_mov32 _ _ (first_of at) (are.small to inside.0, are.small from inside.1)
+          (rw b
+            (lines_run more _ _ _ (rest_of at) can.1 (holds_put s to _ inside.0 hold) λ t held only.
+              same_address (past-join _ _ pc) (rest t held (only_put to _ inside.0 only))))

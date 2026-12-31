@@ -1,0 +1,74 @@
+-- What the code has read, as ./Input.antt has it. A program's claim needs none of this.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.onchain.specs.Calls use Payment, Place, Placed
+from Rattle.onchain.specs.Input use Head, LIMIT, heads, size_to, there
+use Rattle.onchain.types
+from Rattle.onchain.specs.World use World, read
+from lendhouse.Lists use some_injective
+from native.List use get_elem?, take
+from std.List use List, [], map, ◌∷◌
+from std.Option use some
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- A `Place` and a `Head` of the code, as this has them
+abbrev pub shown_place : types.input-Place → Place
+shown_place p = record { start = p.start; long = p.long; signer = p.signer; writable = p.writable; runs = p.runs }
+
+abbrev pub shown : types.input-Head → Head
+shown h = record { place = shown_place h.place; key = h.key; owner = h.owner; lamports = h.lamports }
+
+-- The first `n` of these are the accounts of the input.
+abbrev pub IsHeads : World → List types.input-Head → ℕ → Type 0
+IsHeads w hs n = map shown (take n hs) ≡ heads w n
+
+-- They are at places where a call may point.
+abbrev pub ArePlaced : List types.input-Head → ℕ → Type 0
+ArePlaced hs n = (i : ℕ) (h : types.input-Head) → i < n → get_elem? hs i ≡ some h → Placed (shown h).place
+
+-- The data of the first `n` accounts is what `contents` starts with, at their places,
+-- as much of it as is shown.
+abbrev pub IsContentsTo : (limit : ℕ) → World → List types.input-Head → (contents : List (List ℕ)) → ℕ → Type 0
+IsContentsTo limit w hs contents n =
+    (i : ℕ) (h : types.input-Head)
+    → i < n
+    → get_elem? hs i ≡ some h
+    → (c : List ℕ) × (get_elem? contents i ≡ some c)
+      × (take (size_to limit h.place.long) c ≡ read w (size_to limit h.place.long) (h.place.start + 88))
+
+abbrev pub IsContents : World → List types.input-Head → (contents : List (List ℕ)) → ℕ → Type 0
+IsContents = IsContentsTo LIMIT
+
+-- What the code asks for with a `Payment`
+abbrev pub shown_payment : types.calls-Payment → Payment
+shown_payment p = record {
+  tokens = shown_place p.tokens;
+  from = shown_place p.from;
+  to = shown_place p.to;
+  authority = shown_place p.authority;
+  amount = p.amount;
+  signs = p.signs;
+  asset = p.asset;
+  bump = p.bump;
+}
+
+-- All of the accounts are at places where a call may point.
+abbrev pub Based : List types.input-Head → Type 0
+Based hs = (i : ℕ) (h : types.input-Head) → get_elem? hs i ≡ some h → Placed (shown h).place
+
+pub get_take : {A : Type 0} (xs : List A) (n i : ℕ) (x : A)
+    → get_elem? (take n xs) i ≡ some x
+    → (i < n) × (get_elem? xs i ≡ some x)
+get_take xs zero i x is = absurd grind
+get_take [] (suc n) i x is = absurd grind
+get_take (y ∷ ys) (suc n) zero x is = (omega, is)
+get_take (y ∷ ys) (suc n) (suc i) x is = let (low, there) = get_take ys n i x is in (omega only low, there)
+
+pub based_take : (hs all : List types.input-Head) (n : ℕ) → hs ≡ take n all → ArePlaced all n → Based hs
+based_take hs all n is placed i h at =
+    let (low, there) = get_take all n i h (subst (λ (l : List types.input-Head). get_elem? l i ≡ some h) is at) in
+    placed i h low there
+
+pub shown_there : (hs : List types.input-Head) (i : ℕ) (h : types.input-Head) → get_elem? hs i ≡ some h → there (map shown hs) i ≡ shown h
+shown_there [] i h is = absurd grind
+shown_there (x ∷ hs) zero h is = ap shown (some_injective is)
+shown_there (x ∷ hs) (suc i) h is = shown_there hs i h is

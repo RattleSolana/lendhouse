@@ -1,0 +1,12 @@
+[package]
+name = "lendhouse-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "Experimental rules of cross-margin lending: interest, shares, health, liquidation and losses. No dependencies."
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "kernel"
+
+[dependencies]

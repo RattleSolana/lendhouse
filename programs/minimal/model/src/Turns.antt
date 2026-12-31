@@ -1,0 +1,190 @@
+-- What a circle can do, as the kernel's own functions of what the account says. Who has to sign for it, and which tokens
+-- move, stand beside it. ./Accounts.antt says how accounts and transfers carry this out.
+--
+--     Data                                                    Signer
+--     0  create     settings, bump                            the owner to be, and the new account itself
+--     1  settings   settings                                  owner
+--     2  price      collateral low, high, cash low, high      owner
+--     3  join       the new member's key                      owner
+--     4  supply     seat, _, amount, least shares             member
+--     5  redeem     seat, _, shares, least atoms              member
+--     6  deposit    seat, _, amount                           member
+--     7  withdraw   seat, _, amount                           member
+--     8  borrow     seat, _, amount                           member
+--     9  repay      seat, _, limit                            member
+--    10  liquidate  seat, the other seat, limit, least        member
+--    11  flag       seat                                      anyone
+--    12  unflag     seat                                      anyone
+--
+-- The owner decides who joins, what the prices are and which settings hold, all at once and without notice. So members
+-- trust the owner with their tokens: no turn takes any but for a member who signs, or for a debt that the kernel lets
+-- others liquidate, but with a false price that is enough to take everything.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+
+from lendhouse.Health use ValidListing, ValidPool
+from lendhouse.Resets use reset-listing, reset-pool
+from lendhouse.Spec use Listing, PRICE-BOUND, Pool, accruePool, debtShares, update
+from lendhouse.Standing use
+    Standing, Trade, local-borrow, local-deposit, local-liquidate, local-mark, local-redeem, local-repay, local-supply,
+    local-withdraw
+from solana.Bytes use field, piece
+from solana.Chain use Key
+
+from minimal.Book use
+    Head, SEATS, Seat, accrued-if, first-pool, listing-at, no-quote, nothing-yet, owes, pool-at, portfolio-of, said, shown, u64
+
+-- Tokens that come in from the signer, or go out to them, and by which vault
+pub data Money : Type 0 where
+  stays : Money
+  brings : (vault : Key) (amount : ℕ) → Money
+  gives : (vault : Key) (amount : ℕ) → Money
+
+abbrev pub op : List ℕ → ℕ
+op ix = field 1 0 ix
+
+abbrev pub seat : List ℕ → ℕ
+seat ix = field 1 1 ix
+
+abbrev pub other : List ℕ → ℕ
+other ix = field 1 2 ix
+
+abbrev pub amount : List ℕ → ℕ
+amount ix = u64 3 ix
+
+abbrev pub least : List ℕ → ℕ
+least ix = u64 11 ix
+
+-- The settings that an instruction has, as those of a listing and a pool that have nothing yet
+abbrev pub asked-listing : List ℕ → Listing
+asked-listing ix = listing-at 1 ix no-quote 0
+
+abbrev pub asked-pool : ℕ → List ℕ → Pool
+asked-pool now ix = pool-at 1 ix no-quote (nothing-yet now)
+
+abbrev pub new-seat : Key → Seat
+new-seat who = record { who = who; held = 0; debt = 0; shares = 0; flag = false }
+
+pub record Formed (low high : ℕ) : Type 0 where
+  pub some-price : 0 < low
+  pub ordered : low ≤ high
+  pub bounded : high < PRICE-BOUND
+
+-- The kernel changes what a member holds and owes, and nothing else of the seat.
+pub record Same (s s' : Seat) : Type 0 where
+  pub who : s'.who ≡ s.who
+  pub shares : s'.shares ≡ s.shares
+
+-- `Turn now ix h seats who h' seats' money`: the instruction `ix`, signed by `who`, takes the circle from the first head and
+-- seats to the second, and moves `money`.
+abbrev pub asker : List ℕ → (ℕ → Seat) → Seat
+asker ix seats = seats (seat ix)
+
+pub data Turn (now : ℕ) (ix : List ℕ) (h : Head) (seats : ℕ → Seat) :
+    (who : Key) → Head → (ℕ → Seat) → Money → Type 0 where
+  resets :
+        op ix ≡ 1
+      → ValidListing (reset-listing h.listing (asked-listing ix))
+      → h.listing.total ≤ (asked-listing ix).cap
+      → ValidPool (reset-pool h.pool (asked-pool now ix))
+      → debtShares h.pool ≤ (asked-pool now ix).debtCap
+      → Turn now ix h seats h.owner
+        (record h {
+          listing = reset-listing h.listing (asked-listing ix);
+          pool = reset-pool (accruePool now h.pool) (asked-pool now ix);
+        })
+        seats Money.stays
+  prices :
+        op ix ≡ 2
+      → Formed (u64 1 ix) (u64 9 ix)
+      → Formed (u64 17 ix) (u64 25 ix)
+      → Turn now ix h seats h.owner
+        (record h {
+          listing = record h.listing { quote = said (u64 1 ix) (u64 9 ix) now };
+          pool = record h.pool { quote = said (u64 17 ix) (u64 25 ix) now };
+        })
+        seats Money.stays
+  joins :
+        op ix ≡ 3
+      → h.count < SEATS
+      → Turn now ix h seats h.owner (record h { count = h.count + 1 })
+        (update seats h.count (new-seat (piece 1 32 ix))) Money.stays
+  supplies : (minted : ℕ) (b : Pool)
+      → op ix ≡ 4
+      → seat ix < h.count
+      → local-supply (accruePool now h.pool) (amount ix) (least ix) ≡ some (b, minted)
+      → Turn now ix h seats (asker ix seats).who (record h { pool = b })
+          (update seats (seat ix) (record (asker ix seats) { shares = (asker ix seats).shares + minted }))
+          (Money.brings h.cash-vault (amount ix))
+  redeems : (atoms : ℕ) (b : Pool)
+      → op ix ≡ 5
+      → seat ix < h.count
+      → local-redeem (accruePool now h.pool) (asker ix seats).shares (amount ix) (least ix) ≡ some (b, atoms)
+      → Turn now ix h seats (asker ix seats).who (record h { pool = b })
+          (update seats (seat ix) (record (asker ix seats) { shares = (asker ix seats).shares - amount ix }))
+          (Money.gives h.cash-vault atoms)
+  deposits : (l : Listing) (s' : Seat)
+      → op ix ≡ 6
+      → seat ix < h.count
+      → local-deposit (portfolio-of (asker ix seats)) h.listing 0 0 (amount ix) ≡ some (portfolio-of s', l)
+      → Same (asker ix seats) s'
+      → Turn now ix h seats (asker ix seats).who (record h { listing = l }) (update seats (seat ix) s')
+        (Money.brings h.collateral-vault (amount ix))
+  -- A health check needs fresh prices, and the interest until now if there is a debt.
+  withdraws : (a : Standing) (s' : Seat)
+      → op ix ≡ 7
+      → seat ix < h.count
+      → local-withdraw (shown now h.listing (accrued-if (owes (asker ix seats)) now h.pool) (asker ix seats)) 0 (amount ix) ≡ some a
+      → a.portfolio ≡ portfolio-of s'
+      → Same (asker ix seats) s'
+      → Turn now ix h seats (asker ix seats).who
+        (record h {
+          listing = record h.listing { total = h.listing.total - amount ix; vault = h.listing.vault - amount ix };
+          pool = accrued-if (owes (asker ix seats)) now h.pool;
+        })
+        (update seats (seat ix) s') (Money.gives h.collateral-vault (amount ix))
+  borrows : (a : Standing) (b : Pool) (s' : Seat)
+      → op ix ≡ 8
+      → seat ix < h.count
+      → local-borrow (shown now h.listing (accruePool now h.pool) (asker ix seats)) 0 0 (amount ix) ≡ some a
+      → a.portfolio ≡ portfolio-of s'
+      → b ≡ first-pool a h.pool
+      → Same (asker ix seats) s'
+      → Turn now ix h seats (asker ix seats).who (record h { pool = b }) (update seats (seat ix) s')
+        (Money.gives h.cash-vault (amount ix))
+  repays : (cost : ℕ) (b : Pool) (s' : Seat)
+      → op ix ≡ 9
+      → seat ix < h.count
+      → local-repay (portfolio-of (asker ix seats)) (accruePool now h.pool) 0 (amount ix) ≡ some ((portfolio-of s', b), cost)
+      → Same (asker ix seats) s'
+      → Turn now ix h seats (asker ix seats).who (record h { pool = b }) (update seats (seat ix) s') (Money.brings h.cash-vault cost)
+  -- The collateral goes into the seat of the member who pays, so that only cash moves.
+  liquidates : (a : Standing) (t : Trade) (b : Pool) (l : Listing) (left got : Seat)
+      → op ix ≡ 10
+      → seat ix < h.count
+      → other ix < h.count
+      → eqb (other ix) (seat ix) ≡ false
+      → local-liquidate (shown now h.listing (accruePool now h.pool) (seats (other ix))) 0 0 (amount ix) (least ix) ≡ some (a, t)
+      → t.seized ≤ h.listing.total
+      → a.portfolio ≡ portfolio-of left
+      → b ≡ first-pool a h.pool
+      → Same (seats (other ix)) left
+      → local-deposit (portfolio-of (asker ix seats))
+          (record h.listing { total = h.listing.total - t.seized; vault = h.listing.vault - t.seized }) 0 0 t.seized
+        ≡ some (portfolio-of got, l)
+      → Same (asker ix seats) got
+      → Turn now ix h seats (asker ix seats).who (record h { listing = l; pool = b })
+        (update (update seats (other ix) left) (seat ix) got) (Money.brings h.cash-vault t.cost)
+  -- Whether a flag may come or go is for the kernel to say, so it doesn't matter who asks. No token moves.
+  marks : (to : Bool) (a : Standing) (b : Pool) (s' : Seat) {who : Key}
+      → op ix ≡ cond to 11 12
+      → seat ix < h.count
+      → local-mark (shown now h.listing (accrued-if (owes (asker ix seats)) now h.pool) (asker ix seats)) to ≡ some a
+      → a.portfolio ≡ portfolio-of s'
+      → b ≡ first-pool a h.pool
+      → Same (asker ix seats) s'
+      → Turn now ix h seats who (record h { pool = b }) (update seats (seat ix) s') Money.stays

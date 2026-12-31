@@ -1,0 +1,142 @@
+-- One more call: what it does to the memory, and that it is one of those that a program may make
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.onchain.specs.Calls use AllFine, Fine, asks, joined
+from Rattle.onchain.specs.Steps use Always, Answers, Leads, asking, puts, same
+from Rattle.onchain.specs.World use Honest, ReadsWell, State, World, begin, got, read, run, step
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use Appends, Gave, request
+from RattleDenotation.Platform use SystemRequest
+from RattleIntegers.Integer use pos, ℤ
+from RattleLinuxSignatures.Signatures use named
+from RattleSpecs.SystemCalls use IsAnswer
+from RattleGuarantees.Calls use is_named
+from native.List use get_or, length, take, take_of_length-le
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub run_more : (answers : Answers) (s : State) (old : List Exchange) (call : Exchange)
+    → run answers s (old ++ [ call ]) ≡ step answers (run answers s old) call
+run_more answers s [] call = refl
+run_more answers s (c ∷ cs) call = run_more answers (step answers s c) cs call
+
+pub honest_more : (answers : Answers) (s : State) (old : List Exchange) (call : Exchange)
+    → Honest answers s (old ++ [ call ])
+    → Honest answers s old × ReadsWell (run answers s old) call
+honest_more answers s [] call (well, _) = (tt, well)
+honest_more answers s (c ∷ cs) call (well, rest) =
+    let more = honest_more answers (step answers s c) cs call rest in
+    ((well, more.0), more.1)
+
+-- A call that does this to every state
+pub leads : {old new : List Exchange} {next : Answers → State → State} {Told : Answers → State → Type 0}
+    → (call : Exchange)
+    → old ++ [ call ] ≡ new
+    → ((answers : Answers) (s : State) → step answers s call ≡ next answers s)
+    → ((answers : Answers) (s : State) → ReadsWell s call → Told answers s)
+    → Leads old new next Told
+leads {old} {next} {Told} call is_next steps told =
+    subst (λ it. Leads old it next Told) is_next record {
+      shows = λ answers first honest.
+        let more = honest_more answers (begin first) old call honest in
+        let s = run answers (begin first) old in
+        (more.0, run_more answers (begin first) old call ∙ steps answers s, told answers s more.1);
+    }
+
+-- One after the other
+pub then : {a b c : List Exchange} {f g : Answers → State → State} {T U : Answers → State → Type 0}
+    → Leads a b f T
+    → Leads b c g U
+    → Leads a c (λ answers s. g answers (f answers s)) (λ answers s. T answers s × U answers (f answers s))
+then {g} {U} one two = record {
+  shows = λ answers first honest.
+    let (honest', is', told') = two.shows answers first honest in
+    let (honest'', is'', told'') = one.shows answers first honest' in
+    (honest'', is' ∙ ap (g answers) is'', (told'', subst (U answers) is'' told'));
+}
+
+pub so : {a b : List Exchange} {f : Answers → State → State} {T U : Answers → State → Type 0}
+    → Leads a b f T
+    → ((answers : Answers) (s : State) → T answers s → U answers s)
+    → Leads a b f U
+so it follows = record {
+  shows = λ answers first honest. let (a, b, told) = it.shows answers first honest in (a, b, follows _ _ told);
+}
+
+-- What was told may show that the state is another one's too.
+pub as_told : {a b : List Exchange} {f g : Answers → State → State} {T : Answers → State → Type 0}
+    → Leads a b f T
+    → ((answers : Answers) (s : State) → T answers s → f answers s ≡ g answers s)
+    → Leads a b g T
+as_told it same_state = record {
+  shows = λ answers first honest.
+    let (a, b, told) = it.shows answers first honest in
+    (a, b ∙ same_state _ _ told, told);
+}
+
+pub at_rest : {a : List Exchange} → Leads a a same Always
+at_rest = record { shows = λ answers first honest. (honest, refl, tt) }
+
+pub one_more : {new : List Exchange} (old : List Exchange) (call : Exchange)
+    → AllFine old
+    → Fine call
+    → old ++ [ call ] ≡ new
+    → AllFine new
+one_more old call before fine is_next = subst AllFine is_next (among old before)
+  where
+    among : (calls : List Exchange) → AllFine calls → AllFine (calls ++ [ call ])
+    among [] _ = (fine, tt)
+    among (_ ∷ calls) (first, rest) = (first, among calls rest)
+
+pub appended : {asked : SystemRequest} {old now : List Exchange}
+    → AllFine old
+    → ((call : Exchange) → call.request ≡ asked → Fine call)
+    → Appends asked old now
+    → AllFine now
+appended {old} before fine it = one_more old it.call before (fine it.call it.is_call.0) it.is_next
+
+-- ---- The three calls
+
+-- A buffer that was filled to its end is what the call gave.
+filled : (given new : List ℕ) (count : ℕ)
+    → take (length given) new ≡ given
+    → count ≤ length given
+    → length new ≡ count
+    → given ≡ new
+filled given new count starts enough full = sym starts ∙ take_of_length-le new (omega only (enough, full))
+
+pub has_read : {address size : ℕ} {old new : List ℕ} {before after : List Exchange} {result : ℤ}
+    → (it : Appends (request "pread64" [ 0, size, address ] []) before after) × Gave it.call [ (old, new) ] result
+    → result ≡ pos size
+    → length new ≡ size
+    → Leads before after same (λ _ s. new ≡ read s.world size address)
+has_read {address} {size} {new = new} (it, (is, ((_, starts), _))) all full =
+    let answer = subst (IsAnswer (named "pread64") it.call) (sym is ∙ all) it.is_call.1 in
+    let same_bytes : got it.call ≡ new = filled (got it.call) new size starts answer.0 full in
+    let asked = it.is_call.0 in
+    leads it.call it.is_next (λ answers s. steps answers s) λ answers s well.
+      sym same_bytes ∙ well (ap (λ (r : SystemRequest). is_named "pread64" r.name) asked)
+        ∙ ap (λ (r : SystemRequest). read s.world (get_or r.arguments 1 0) (get_or r.arguments 2 0)) asked
+  where
+    steps : (answers : Answers) (s : State) → step answers s it.call ≡ s
+    steps answers s = ap (λ (r : SystemRequest). step answers s (record it.call { request = r })) it.is_call.0
+
+pub has_written : {address : ℕ} {bytes : List ℕ} {before after : List Exchange}
+    → Appends (request "pwrite64" [ 0, length bytes, address ] [ bytes ]) before after
+    → Leads before after (puts address bytes) Always
+has_written it =
+    leads it.call it.is_next
+      (λ answers s. ap (λ (r : SystemRequest). step answers s (record it.call { request = r })) it.is_call.0)
+      (λ _ _ _. tt)
+
+pub has_asked : {hash : ℕ} {parts : List (List ℕ)} {before after : List Exchange}
+    → Appends (request "write" [ hash, length (joined parts) ] [ joined parts ]) before after
+    → Leads before after (asking hash parts) Always
+has_asked it =
+    leads it.call it.is_next
+      (λ answers s. ap (λ (r : SystemRequest). step answers s (record it.call { request = r })) it.is_call.0)
+      (λ _ _ _. tt)
+
+pub joined_append : (a b : List (List ℕ)) → joined (a ++ b) ≡ joined a ++ joined b
+joined_append [] b = refl
+joined_append (x ∷ xs) b = ap (λ l. x ++ l) (joined_append xs b) ∙ sym (append_assoc x (joined xs) (joined b))

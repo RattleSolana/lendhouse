@@ -1,0 +1,202 @@
+-- Collateral, debts and stakes are only ever of assets that an operation named: if `H` holds of each
+-- listing that anyone deposits into, and `D` of each pool that anyone borrows from or stakes in, then
+-- they hold of all that portfolios and stakes have.
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Lists use some_injective
+from lendhouse.Spec use
+    Entry, Op, Portfolio, World, borrow, borrows, clearAll, deposit, deposits, donate-listing, donate-pool,
+    emptyPortfolio, isEmpty, leave, liquidates, mark, marks, open-portfolio, open-stake, put, quote-listing,
+    quote-pool, redeem, redeems, reflag, repay, repays, settle, step, supplies, supply, tick, wantsFlag, withdraw,
+    withdraws, writeOff
+from lendhouse.Sums use Everywhere, everywhere_append, everywhere_set, get_set_same
+from lendhouse.Ops use bind_spec, guard_spec, liquidate_is, put_spec
+from lendhouse.Isolation use get_set_other
+
+-- That `P` holds of the asset of each entry that isn't free
+abbrev pub All : (ℕ → Type 0) → List Entry → Type 0
+All P es = (i : ℕ) (x : Entry) → get_elem? es i ≡ some x → 0 < x.amount → P x.asset
+
+pub record Among (H D : ℕ → Type 0) (p : Portfolio) : Type 0 where
+  pub held : All H p.held
+  pub debts : All D p.debts
+
+pub record Listed (H D : ℕ → Type 0) (w : World) : Type 0 where
+  pub portfolios : Everywhere (Among H D) w.portfolios
+  pub stakes : Everywhere (λ s. D s.pool) w.stakes
+
+-- What an operation names
+abbrev pub Names : (H D : ℕ → Type 0) → Op → Type 0
+Names H D (deposits _ _ k _) = H k
+Names H D (borrows _ _ k _) = D k
+Names H D (open-stake k) = D k
+Names H D _ = Unit
+
+all_set : {P : ℕ → Type 0} (es : List Entry) (slot : ℕ) (e new : Entry)
+    → All P es
+    → get_elem? es slot ≡ some e
+    → (0 < new.amount → P new.asset)
+    → All P (set es slot new)
+all_set {P} es slot e new A was here i x h pos = go (eqb slot i) refl
+  where
+    go : (c : Bool) → eqb slot i ≡ c → P x.asset
+    go true same =
+        let at : slot ≡ i = grind_qf in
+        let is : x ≡ new =
+          some_injective
+            (sym h ∙ subst (λ j. get_elem? (set es slot new) j ≡ some new) at (get_set_same es slot e new was)) in
+        rw is (here (subst (λ y. 0 < y.amount) is pos))
+    go false other =
+        A i x (sym (get_set_other es slot i new (λ s. grind_qf (some_injective s))) ∙ h) pos
+
+all_put : {P : ℕ → Type 0} (es es' : List Entry) (slot k a : ℕ)
+    → All P es
+    → P k
+    → put es slot k a ≡ some es'
+    → All P es'
+all_put {P} es es' slot k a A pk h =
+    let S = put_spec es slot k a h in
+    rw S.now-is (all_set es slot S.here _ A S.was-at (λ _. pk))
+
+all_leave : {P : ℕ → Type 0} (es : List Entry) (slot : ℕ) (e : Entry) (a : ℕ)
+    → All P es
+    → get_elem? es slot ≡ some e
+    → a ≤ e.amount
+    → All P (leave es slot e a)
+all_leave es slot e a A at le = all_set es slot e _ A at λ pos. A slot e at (omega (pos, le))
+
+all_clear : (P : ℕ → Type 0) (es : List Entry) → All P (clearAll es)
+all_clear P [] i x h pos = absurd grind
+all_clear P (e ∷ es) zero x h pos = absurd grind
+all_clear P (e ∷ es) (suc i) x h pos = all_clear P es i x h pos
+
+all_empty : (P : ℕ → Type 0) (es : List Entry) → isEmpty es ≡ true → All P es
+all_empty P [] e i x h pos = absurd grind
+all_empty P (y ∷ es) e zero x h pos = absurd grind
+all_empty P (y ∷ es) e (suc i) x h pos = all_empty P es grind i x h pos
+
+settle_among : {H D : ℕ → Type 0} (w : World) (i : ℕ) (p : Portfolio)
+    → Everywhere (Among H D) w.portfolios
+    → Among H D p
+    → Everywhere (Among H D) (settle w i p).portfolios
+unfolding settle writeOff reflag
+settle_among {H} {D} w i p all s = go (isEmpty p.held)
+  where
+    go : (c : Bool)
+        → Everywhere (Among H D) (cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).portfolios
+    go true = everywhere_set (Among H D) w.portfolios i _ all (record { held = s.held; debts = all_clear D p.debts })
+    go false = everywhere_set (Among H D) w.portfolios i _ all (record { held = s.held; debts = s.debts })
+
+settle_stakes : (w : World) (i : ℕ) (p : Portfolio) → (settle w i p).stakes ≡ w.stakes
+unfolding settle writeOff reflag
+settle_stakes w i p = go (isEmpty p.held)
+  where
+    go : (c : Bool) → (cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).stakes ≡ w.stakes
+    go true = refl
+    go false = refl
+
+pub step_listed : {H D : ℕ → Type 0} (op : Op) {w w' : World}
+    → Listed H D w
+    → Names H D op
+    → step op w ≡ some w'
+    → Listed H D w'
+unfolding step supply redeem deposit withdraw borrow repay mark reflag
+step_listed {H} {D} open-portfolio {w} K n h =
+    rw (sym (some_injective h)) (record {
+      portfolios =
+        everywhere_append (Among H D) w.portfolios emptyPortfolio K.portfolios
+          (record { held = all_empty H emptyPortfolio.held refl; debts = all_empty D emptyPortfolio.debts refl });
+      stakes = K.stakes;
+    })
+step_listed {H} {D} (open-stake k) {w} K n h =
+    rw (sym (some_injective h)) (record {
+      portfolios = K.portfolios;
+      stakes = everywhere_append (λ s. D s.pool) w.stakes _ K.stakes n;
+    })
+step_listed {H} {D} (supplies i a least) {w} K n h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    rw (sym (some_injective (guard_spec _ s.2).1)) (record {
+      portfolios = K.portfolios;
+      stakes = everywhere_set (λ s. D s.pool) w.stakes i _ K.stakes (K.stakes i s.0 s.1);
+    })
+step_listed {H} {D} (redeems i a least) {w} K n h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    rw (sym (some_injective (guard_spec _ s.2).1)) (record {
+      portfolios = K.portfolios;
+      stakes = everywhere_set (λ s. D s.pool) w.stakes i _ K.stakes (K.stakes i s.0 s.1);
+    })
+step_listed {H} {D} (deposits i slot k a) {w} K n h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot k a) _ p.2 in
+    let s = K.portfolios i p.0 p.1 in
+    rw (sym (some_injective (guard_spec _ held.2).1)) (record {
+      portfolios =
+        everywhere_set (Among H D) w.portfolios i _ K.portfolios
+          (record { held = all_put p.0.held _ slot k a s.held n held.1; debts = s.debts });
+      stakes = K.stakes;
+    })
+step_listed {H} {D} (borrows i slot k a) {w} K n h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let debts = bind_spec (put p.0.debts slot k _) _ p.2 in
+    let s = K.portfolios i p.0 p.1 in
+    rw (sym (some_injective (guard_spec _ debts.2).1)) (record {
+      portfolios =
+        everywhere_set (Among H D) w.portfolios i _ K.portfolios
+          (record { held = s.held; debts = all_put p.0.debts _ slot k _ s.debts n debts.1 });
+      stakes = K.stakes;
+    })
+step_listed {H} {D} (withdraws i slot a) {w} K n h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    let s = K.portfolios i p.0 p.1 in
+    rw (sym (some_injective (guard_spec _ e.2).1)) (record {
+      portfolios =
+        everywhere_set (Among H D) w.portfolios i _ K.portfolios
+          (record { held = all_leave p.0.held slot e.0 _ s.held e.1 omega; debts = s.debts });
+      stakes = K.stakes;
+    })
+step_listed {H} {D} (repays i slot limit) {w} K n h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    let s = K.portfolios i p.0 p.1 in
+    rw (sym (some_injective (guard_spec _ e.2).1)) (record {
+      portfolios =
+        everywhere_set (Among H D) w.portfolios i _ K.portfolios
+          (record { held = s.held; debts = all_leave p.0.debts slot e.0 _ s.debts e.1 omega });
+      stakes = K.stakes;
+    })
+step_listed {H} {D} (liquidates i dslot cslot limit least) {w} K n h =
+    let L = liquidate_is i dslot cslot limit least h in
+    let s = K.portfolios i L.p L.at-p in
+    rw L.result (record {
+      portfolios =
+        settle_among _ i _ K.portfolios
+          (record {
+            held = all_leave L.p.held cslot L.c _ s.held L.at-c omega;
+            debts = all_leave L.p.debts dslot L.d _ s.debts L.at-d omega;
+          });
+      stakes = rw (settle_stakes _ i _) K.stakes;
+    })
+step_listed {H} {D} (marks i fl) {w} K n h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let s = K.portfolios i p.0 p.1 in
+    rw (sym (some_injective (guard_spec _ p.2).1)) (record {
+      portfolios = everywhere_set (Among H D) w.portfolios i _ K.portfolios (record { held = s.held; debts = s.debts });
+      stakes = K.stakes;
+    })
+step_listed (quote-listing k q) K n h =
+    rw (sym (some_injective h)) (record { portfolios = K.portfolios; stakes = K.stakes })
+step_listed (quote-pool k q) K n h =
+    rw (sym (some_injective h)) (record { portfolios = K.portfolios; stakes = K.stakes })
+step_listed (donate-listing k a) K n h =
+    rw (sym (some_injective h)) (record { portfolios = K.portfolios; stakes = K.stakes })
+step_listed (donate-pool k a) K n h =
+    rw (sym (some_injective h)) (record { portfolios = K.portfolios; stakes = K.stakes })
+step_listed (tick t) K n h =
+    rw (sym (some_injective (guard_spec _ h).1)) (record { portfolios = K.portfolios; stakes = K.stakes })

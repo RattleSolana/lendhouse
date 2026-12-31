@@ -1,0 +1,87 @@
+-- The division of two numbers of 128 bits, which is a routine of its own.
+--
+-- It takes the dividend in `r1` and `r2`, low word first, and the divisor in `r3` and `r4`, which isn't
+-- zero. `r5` says which word goes in `r0`: 0 and 1 are the quotient's, 2 and 3 the remainder's. The machine
+-- keeps `r6` to `r9` over a call, so it may use the first three.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌
+from RattleMini.Code use Code, nothing, size_of, ◌++◌
+use Solana.Isa as I
+from Solana.Isa use
+    Operand, Reg, Test, alu, alu_reg, concat, jump, jump_back, jump_if, jump_size, leave,
+    load_number, mov32, num, reg
+from std.List use [], ◌∷◌
+
+abbrev pub move : (to from : Reg) → Code
+move = alu_reg I.mov
+
+abbrev pub either : Test → Reg → Operand → (holds other : Code) → Code
+either test a b holds other =
+    let first = other ++ jump (size_of holds) in
+    jump_if test a b (size_of first) ++ (first ++ holds)
+
+abbrev pub unless : Test → Reg → Operand → Code → Code
+unless test a b code = jump_if test a b (size_of code) ++ code
+
+-- From here on the quotient is in `r1` and `r2`, and the remainder in `r6` and `r7`.
+unfoldable pub answer : Code
+answer = concat [
+  move 0 1, unless I.ne 5 (num 0) leave,
+  move 0 2, unless I.ne 5 (num 1) leave,
+  move 0 6, unless I.ne 5 (num 2) leave,
+  move 0 7, leave
+]
+
+-- Both numbers fit in a word.
+unfoldable pub by_word : Code
+by_word = concat [ move 6 1, alu_reg I.rem 6 3, alu_reg I.div 1 3, alu I.mov 7 0 ]
+
+-- Takes the divisor from `r6` and `r7` once if it fits, and then sets the lowest bit of `r1`.
+unfoldable pub take_away : Code
+take_away =
+    let takes =
+      concat [ alu_reg I.sub 7 4 ]
+      ++ (unless I.ge 6 (reg 3) (concat [ alu I.sub 7 1 ]) ++ concat [ alu_reg I.sub 6 3, alu I.or 1 1 ]) in
+    either I.ne 7 (reg 4) (unless I.lt 7 (reg 4) takes) (unless I.lt 6 (reg 3) takes)
+
+-- The divisor has all 128 bits, so it fits at most once.
+unfoldable pub by_one : Code
+by_one = concat [ move 6 1, move 7 2, alu I.mov 1 0, alu I.mov 2 0 ] ++ take_away
+
+-- `r6` is below the divisor, which is below 2^32. Each half of `r1` is a digit.
+unfoldable pub by_halves : Code
+by_halves = concat [
+  move 0 1, alu I.rsh 0 32, alu I.lsh 6 32, alu_reg I.or 6 0,
+  move 8 6, alu_reg I.div 8 3, alu_reg I.rem 6 3,
+  mov32 0 1, alu I.lsh 6 32, alu_reg I.or 6 0,
+  move 1 6, alu_reg I.div 1 3, alu_reg I.rem 6 3,
+  alu I.lsh 8 32, alu_reg I.or 1 8
+]
+
+-- Moves the highest bit of `r1` into the remainder.
+unfoldable pub bring_down : Code
+bring_down = concat [
+  alu I.lsh 7 1, move 0 6, alu I.rsh 0 63, alu_reg I.or 7 0,
+  alu I.lsh 6 1, move 0 1, alu I.rsh 0 63, alu_reg I.or 6 0,
+  alu I.lsh 1 1
+]
+
+unfoldable pub by_bits : Code
+by_bits =
+    let turn = bring_down ++ (take_away ++ concat [ alu I.sub 8 1 ]) in
+    concat [ alu I.mov 8 64 ] ++ (turn ++ (jump_if I.eq 8 (num 0) jump_size ++ jump_back (size_of turn + 2 * jump_size)))
+
+-- The dividend's high word gives the quotient's, and what is left of it starts the remainder.
+unfoldable pub start : Code
+start =
+    concat [ alu I.mov 7 0 ] ++ either I.ne 4 (num 0)
+      (concat [ move 6 2, alu I.mov 2 0 ])
+      (concat [ move 6 2, alu_reg I.rem 6 3, alu_reg I.div 2 3 ])
+
+unfoldable pub division : Code
+division =
+    let wide = start ++ either I.ne 4 (num 0) by_bits
+      (concat [ alu I.mov 0 1, alu I.lsh 0 32 ] ++ either I.ge 3 (reg 0) by_bits by_halves) in
+    (concat [ move 0 2, alu_reg I.or 0 4 ]
+      ++ either I.eq 0 (num 0) by_word (either I.slt 4 (num 0) by_one wide))
+    ++ answer

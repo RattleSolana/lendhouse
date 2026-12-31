@@ -1,0 +1,72 @@
+-- Parts of this are Rattle's, from its bootstrap/proof/src/Data/Given.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- What the linker has to show of the data.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee
+from RattleMachine.Statics use position_of
+from RattleMini.Chunks use Datum, total
+from RattleMini.Data use descriptor_datum, static_datum, table_datum
+from RattleMini.Item use Item, Places, descriptor_item, static_item, table_item
+from RattleMiniProof.Data.Chunks use AllPlaced, byte_at
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use Each
+from std.Bool use Bool, false, true
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub address_in : (base : ℕ) → Places → Item → ℕ
+address_in base places item = elim (places item) [ some offset ↦ base + offset | none ↦ 0 ]
+
+mod _ (known : (address : ℕ) → Option ℕ) (base : ℕ) (places : Places) where
+  -- The item at this offset has these contents.
+  pub record Holds (offset : ℕ) (datum : Datum) : Type 0 where
+    pub is_constant : datum.is_writable ≡ false
+    pub has_align : 0 < datum.align
+    pub is_aligned : (base + offset) % datum.align ≡ 0
+    pub are_placed : AllPlaced places datum.chunks
+    pub is_low : base + offset + total datum.chunks ≤ 2 ^ 32
+    pub each : (i : ℕ)
+        → i < total datum.chunks
+        → known (base + offset + i) ≡ some (byte_at (address_in base places) datum.chunks i)
+
+    pub is_apart : (other : Item) (n : ℕ)
+        → places other ≡ some n
+        → offset < n
+        → offset + total datum.chunks ≤ n
+
+  pub record Defines (offset : ℕ) (wanted : Option Datum) : Type 0 where
+    pub datum : Datum
+    pub is_defined : wanted ≡ some datum
+    pub holds : Holds offset datum
+
+  pub record IsGiven (program : Program) (is_listed : StaticId → Bool) : Type 0 where
+    pub is_for_x86 : program.declarations.target ≡ x86_64
+    pub is_above_null : 0 < base
+    pub is_there : (item : Item) (offset : ℕ) → places item ≡ some offset → base + offset + 8 < 2 ^ 47
+    pub descriptor : (callee : Callee) (offset : ℕ)
+        → places (descriptor_item callee) ≡ some offset
+        → Holds offset (descriptor_datum callee)
+    pub table : (it : Concrete) (offset : ℕ)
+        → places (table_item it) ≡ some offset
+        → Defines offset (table_datum program.declarations it)
+    pub tables_differ : (a b : Concrete) (offset : ℕ)
+        → places (table_item a) ≡ some offset
+        → places (table_item b) ≡ some offset
+        → a ≡ b
+    pub statics_differ : (a b : StaticId) (offset : ℕ)
+        → places (static_item a) ≡ some offset
+        → places (static_item b) ≡ some offset
+        → a ≡ b
+    pub statics :
+        Each
+          (λ (item : Static).
+            (offset : ℕ) × (places (static_item item.id) ≡ some offset)
+            × Defines offset (static_datum program.declarations is_listed places item))
+          program.statics
+    pub are_listed :
+        (id : StaticId) → is_listed id ≡ true → is_some (position_of id program.statics) ≡ true

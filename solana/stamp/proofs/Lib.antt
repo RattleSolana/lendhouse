@@ -1,0 +1,49 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+from Rattle.stamp.crate.needs use main-pread64-2-always-goal, main-pwrite64-always-goal, main-returns-goal, main-write-always-goal
+from Rattle.std.specs.Lemmas.Claims use only_own
+from RattleStatements.Proofs.OwnCalls use own_steps
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.stamp.specs use AllDone
+from std.Path use ap, subst, sym, ◌∙◌
+pub mod Calls
+pub mod Guarantee
+from Rattle.stamp.crate.proofs.Calls use all_done, may_ask, may_read, may_write, was_read, whole
+
+pub main-write-always {𝓁} : main-write-always-goal {𝓁}
+unfolding native.List.replicate
+main-write-always known now given =
+    own_steps
+      (may_ask (was_read known.pread64.ensures.io known.if-pread64-ne96.is known.ranges-returned-head.head-length)
+        (sym known.may_stamp.ensures.value ∙ known.if-not-may_stamp.is))
+      now given
+
+pub main-pread64-2-always {𝓁} : main-pread64-2-always-goal {𝓁}
+unfolding native.List.replicate
+main-pread64-2-always known now given =
+    own_steps
+      (may_read (was_read known.pread64.ensures.io known.if-pread64-ne96.is known.ranges-returned-head.head-length)
+        (sym known.may_stamp.ensures.value ∙ known.if-not-may_stamp.is) known.write.ensures.io.0)
+      now given
+
+pub main-pwrite64-always {𝓁} : main-pwrite64-always-goal {𝓁}
+unfolding native.List.replicate
+main-pwrite64-always known now given =
+    own_steps
+      (may_write (was_read known.pread64.ensures.io known.if-pread64-ne96.is known.ranges-returned-head.head-length)
+        (sym known.may_stamp.ensures.value ∙ known.if-not-may_stamp.is) known.write.ensures.io.0
+        (was_read known.pread64-2.ensures.io known.if-pread64-ne40.is known.ranges-returned-clock.clock-length)
+        known.index.ensures.value (whole known.index.ensures.value known.ranges-returned-clock.clock-length))
+      now given
+
+pub main-returns {𝓁} : main-returns-goal {𝓁}
+unfolding native.List.replicate
+main-returns known _ ends =
+    record { plain = tt; io = λ _.
+      subst AllDone (sym (only_own ends)) (
+        all_done (was_read known.pread64.ensures.io known.if-pread64-ne96.is known.ranges-returned-head.head-length)
+          (sym known.may_stamp.ensures.value ∙ known.if-not-may_stamp.is) known.write.ensures.io.0
+          (was_read known.pread64-2.ensures.io known.if-pread64-ne40.is known.ranges-returned-clock.clock-length)
+          known.index.ensures.value (whole known.index.ensures.value known.ranges-returned-clock.clock-length)
+          known.pwrite64.ensures.io
+          known.if-pwrite64-ne8.is) }

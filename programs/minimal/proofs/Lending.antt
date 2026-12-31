@@ -1,0 +1,240 @@
+-- What the members do with cash, collateral and debts
+from RattleGenerated.Prelude use ThisTarget
+mod Lending ⦃this_target : ThisTarget⦄ where
+
+use Rattle.minimal.specs as specs
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.kernel.specs.Facts use checked, ok_same
+from Rattle.minimal.crate.needs use
+    program-borrow-returns-goal, program-deposit-returns-goal, program-redeem-overflow_sub-shares-goal,
+    program-mark-returns-goal, program-redeem-returns-goal, program-repay-returns-goal, program-set_flag-returns-goal,
+    program-supply-returns-goal, program-withdraw-returns-goal
+from Rattle.minimal.crate.proofs.Steps use
+    accrued_settings, by_number, deposited, finish, first_is, first_kept, kept_listing, kept_pool, kept_seat, opened,
+    redeemed, repaid, same_shown, stored_listing, stored_pool, supplied
+from lendhouse.Settings use keeps_borrow, keeps_mark, keeps_redeem, keeps_repay, keeps_supply, settings
+from lendhouse.Spec use Listing, Pool, accruePool, update
+from lendhouse.Standing use
+    local-borrow, local-deposit, local-mark, local-redeem, local-repay, local-supply, local-withdraw
+from lendhouse.Refusing use redeem_asks
+from minimal.Book use Head, Seat, accrued-if, head-in, owes, portfolio-of, quote-in, seat-in, shown
+from minimal.Shapes use borrow_slim, deposit_seated, mark_slim, repay_seated, withdraw_slim
+from minimal.Turns use
+    Money, Same, Turn, amount, asker, borrows, deposits, least, marks, op, redeems, repays, seat, supplies, withdraws
+from minimal.Writing use Rewrites, with-total
+from native.Bool use eqb, ltb
+from std.Bool use cond
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub program-supply-returns {𝓁} : program-supply-returns-goal {𝓁}
+program-supply-returns known flow is =
+    let now = known.args.now in
+    let ix = known.args.data.now in
+    let old = known.args.raw.old in
+    let O = opened known.byte-place.ensures.value (known.own_seat-seat.ensures.value _ known.in_ok-seat.is) (known.read_book-listing.ensures.value _ known.in_ok-listing.is) in
+    let q = quote-in 328 old in
+    let me = asker ix (seat-in old) in
+    let (b, minted) = known.in_ok-after.field-0 in
+    let runs : local-supply (accruePool now (head-in old).pool) (amount ix) (least ix) ≡ some (specs.pool q b, minted) =
+      rw (sym known.read_u64.ensures.value, sym known.read_u64-2.ensures.value)
+        (supplied q known.in_ok-until_now.field-0 b
+          ((known.until_now.ensures.value _ known.in_ok-until_now.is).1 q ∙ ap (accruePool now) O.pool)
+          (known.supply-after.ensures.value b minted (specs.outside q) known.in_ok-after.is)) in
+    let s' = record known.in_ok-seat.field-0 { shares = known.in-Some.field-0 } in
+    let is-s : record me { shares = me.shares + minted } ≡ specs.seat me.who s' =
+      λ i. record (sym O.asks i) {
+        who = me.who;
+        shares = (ap (λ (s : Seat). s.shares + minted) (sym O.asks) ∙ sym (checked known.checked_add.ensures.value known.in-Some.is)) i;
+      } in
+    subst (specs.Did now ix known.args.who.now old known.args.raw.new) (ok_same is)
+      (finish O known.in_ok-listing.field-0.0.total b (head-in old).listing (specs.pool q b) _
+        (kept_listing _ _ _ O.listing) (stored_pool q (head-in old).pool b (keeps_supply _ _ _ _ _ runs)) (by_number O s' (rw known.end-raw known.save.ensures.value))
+        (subst (λ s. Turn now ix (head-in old) (seat-in old) me.who (record (head-in old) { pool = specs.pool q b })
+              (update (seat-in old) (seat ix) s) (Money.brings (head-in old).cash-vault known.read_u64.result))
+          is-s
+          (rw known.read_u64.ensures.value (supplies minted (specs.pool q b) known.requires.2 O.there runs))))
+
+few_shares : (b b' : Pool) (staked n least out : ℕ) → local-redeem b staked n least ≡ some (b', out) → n ≤ staked
+few_shares b b' staked n least out runs = (redeem_asks b staked n least runs).0
+
+pub program-redeem-overflow_sub-shares {𝓁} : program-redeem-overflow_sub-shares-goal {𝓁}
+program-redeem-overflow_sub-shares known =
+    few_shares _ _ _ _ _ _ (known.redeem-after.ensures.value _ _ (specs.outside (quote-in 328 known.args.raw.old)) known.in_ok-after.is)
+
+pub program-redeem-returns {𝓁} : program-redeem-returns-goal {𝓁}
+program-redeem-returns known flow is =
+    let now = known.args.now in
+    let ix = known.args.data.now in
+    let old = known.args.raw.old in
+    let O = opened known.byte-place.ensures.value (known.own_seat-seat.ensures.value _ known.in_ok-seat.is) (known.read_book-listing.ensures.value _ known.in_ok-listing.is) in
+    let q = quote-in 328 old in
+    let me = asker ix (seat-in old) in
+    let (b, atoms) = known.in_ok-after.field-0 in
+    let runs : local-redeem (accruePool now (head-in old).pool) me.shares (amount ix) (least ix) ≡ some (specs.pool q b, atoms) =
+      rw (sym known.read_u64.ensures.value, sym known.read_u64-2.ensures.value)
+        (redeemed q known.in_ok-until_now.field-0 b
+          ((known.until_now.ensures.value _ known.in_ok-until_now.is).1 q ∙ ap (accruePool now) O.pool)
+          (ap (λ (s : Seat). s.shares) O.asks)
+          (known.redeem-after.ensures.value b atoms (specs.outside q) known.in_ok-after.is)) in
+    let s' = record known.in_ok-seat.field-0 { shares = known.in_ok-seat.field-0.shares - known.read_u64.result } in
+    let is-s : record me { shares = me.shares - known.read_u64.result } ≡ specs.seat me.who s' =
+      λ i. record (sym O.asks i) { who = me.who; shares = (sym O.asks i).shares - known.read_u64.result } in
+    subst (specs.Did now ix known.args.who.now old known.args.raw.new) (ok_same is)
+      (finish O known.in_ok-listing.field-0.0.total b (head-in old).listing (specs.pool q b) _
+        (kept_listing _ _ _ O.listing) (stored_pool q (head-in old).pool b (keeps_redeem _ _ _ _ _ _ runs)) (by_number O s' (rw known.end-raw known.save.ensures.value))
+        (subst (λ s. Turn now ix (head-in old) (seat-in old) me.who (record (head-in old) { pool = specs.pool q b })
+              (update (seat-in old) (seat ix) s) (Money.gives (head-in old).cash-vault atoms))
+          is-s
+          (rw known.read_u64.ensures.value (redeems atoms (specs.pool q b) known.requires.2 O.there runs))))
+
+pub program-deposit-returns {𝓁} : program-deposit-returns-goal {𝓁}
+program-deposit-returns known flow is =
+    let now = known.args.now in
+    let ix = known.args.data.now in
+    let old = known.args.raw.old in
+    let O = opened known.byte-place.ensures.value (known.own_seat-seat.ensures.value _ known.in_ok-seat.is) (known.read_book-listing.ensures.value _ known.in_ok-listing.is) in
+    let q = quote-in 304 old in
+    let me = asker ix (seat-in old) in
+    let l = known.in_ok-after.field-0 in
+    let p' = specs.portfolio known.borrow-deposit.new in
+    let runs : local-deposit (portfolio-of me) (head-in old).listing 0 0 known.read_u64-amount.result ≡ some (p', specs.listing q l) =
+      deposited q known.in_ok-listing.field-0.0 l (known.portfolio-portfolio.ensures.value known.args.who.now ∙ ap portfolio-of O.asks) O.listing
+        (known.deposit-after.ensures.value l (specs.outside q) known.in_ok-after.is) in
+    let (is-p, same) = kept_seat {s' = known.changed.result} O.asks (deposit_seated {s = me} _ runs) known.changed.ensures.value in
+    subst (specs.Did now ix known.args.who.now old known.args.raw.new) (ok_same is)
+      (finish O l.total known.in_ok-listing.field-0.1 (specs.listing q l) (head-in old).pool _
+        (stored_listing q l runs) (kept_pool _ _ _ O.pool) (by_number O known.changed.result (rw known.end-raw known.save.ensures.value))
+        (rw known.read_u64-amount.ensures.value
+          (deposits (specs.listing q l) (specs.seat me.who known.changed.result) known.requires.2 O.there
+            (rw (sym known.read_u64-amount.ensures.value) (runs ∙ ap (λ p. some (p, specs.listing q l)) is-p)) same)))
+
+pub program-withdraw-returns {𝓁} : program-withdraw-returns-goal {𝓁}
+program-withdraw-returns known flow is =
+    let now = known.args.now in
+    let ix = known.args.data.now in
+    let old = known.args.raw.old in
+    let O = opened known.byte-place.ensures.value (known.own_seat-seat.ensures.value _ known.in_ok-seat.is) (known.read_book-listing.ensures.value _ known.in_ok-listing.is) in
+    let q = quote-in 328 old in
+    let me = asker ix (seat-in old) in
+    let l = known.in_ok-listing.field-0.0 in
+    let b = known.in_ok-pool.field-0 in
+    let n = known.read_u64-amount.result in
+    let grown : specs.pool q b ≡ accrued-if (owes me) now (head-in old).pool =
+      (known.until_now-pool.ensures.value _ known.in_ok-pool.is).1 q ∙ (λ i. accrued-if (ltb 0 (O.asks i).debt) now (O.pool i)) in
+    let (asked, after, _) = known.withdraw-after.ensures.value _ (specs.lone q) known.in_ok-after.is in
+    let a = specs.standing (specs.lone q) known.borrow-withdraw.new in
+    let runs : local-withdraw (shown now (head-in old).listing (accrued-if (owes me) now (head-in old).pool) me) 0 n ≡ some a =
+      subst (λ x. local-withdraw x 0 n ≡ some a)
+        (known.standing-standing.ensures.value.1 known.args.who.now ∙ same_shown O.listing grown O.asks) asked in
+    let (is-p, same) = kept_seat {s' = known.changed.result} O.asks (withdraw_slim {s = me} n runs).0.seated known.changed.ensures.value in
+    subst (specs.Did now ix known.args.who.now old known.args.raw.new) (ok_same is)
+      (finish O known.in_ok-after.field-0.total b (record (head-in old).listing { total = (head-in old).listing.total - n; vault = (head-in old).listing.vault - n })
+        (accrued-if (owes me) now (head-in old).pool) _
+        (rw after (ap (with-total (l.total - n)) (sym O.listing) ∙ ap (λ (h : Listing). record h { total = h.total - n; vault = h.vault - n }) O.listing))
+        (stored_pool q (head-in old).pool b (ap settings grown ∙ accrued_settings (owes me) now _) ∙ grown) (by_number O known.changed.result (rw known.end-raw known.save.ensures.value))
+        (rw known.read_u64-amount.ensures.value
+          (withdraws a (specs.seat me.who known.changed.result) known.requires.2 O.there (rw (sym known.read_u64-amount.ensures.value) runs) is-p same)))
+
+pub program-borrow-returns {𝓁} : program-borrow-returns-goal {𝓁}
+program-borrow-returns known flow is =
+    let now = known.args.now in
+    let ix = known.args.data.now in
+    let old = known.args.raw.old in
+    let O = opened known.byte-place.ensures.value (known.own_seat-seat.ensures.value _ known.in_ok-seat.is) (known.read_book-listing.ensures.value _ known.in_ok-listing.is) in
+    let q = quote-in 328 old in
+    let me = asker ix (seat-in old) in
+    let n = known.read_u64-amount.result in
+    let last = known.element-standing-loans.value in
+    let (S, grown) = known.until_now.ensures.value _ known.in_ok-until_now.is in
+    let grown : specs.pool q known.in_ok-until_now.field-0 ≡ accruePool now (head-in old).pool = grown q ∙ ap (accruePool now) O.pool in
+    let a = specs.standing (specs.lone q) known.borrow-borrow.new in
+    let runs : local-borrow (shown now (head-in old).listing (accruePool now (head-in old).pool) me) 0 0 n ≡ some a =
+      subst (λ x. local-borrow x 0 0 n ≡ some a)
+        (known.standing-standing.ensures.value.1 known.args.who.now ∙ same_shown O.listing grown O.asks)
+        (known.borrow.ensures.value (specs.lone q) known.in_ok-borrow.is) in
+    let index = subst (λ (h : Pool). 0 < h.index) grown (omega S.index.0) in
+    let (is-p, same) = kept_seat {s' = known.changed.result} O.asks (borrow_slim {s = me} n runs index).0.seated known.changed.ensures.value in
+    subst (specs.Did now ix known.args.who.now old known.args.raw.new) (ok_same is)
+      (finish O known.in_ok-listing.field-0.0.total last.pool (head-in old).listing (specs.pool q last.pool) _
+        (kept_listing _ _ _ O.listing) (stored_pool q (head-in old).pool last.pool (first_kept q known.borrow-borrow.new last known.element-standing-loans.is (keeps_borrow _ _ _ _ _ runs)))
+        (by_number O known.changed.result (rw known.end-raw known.save.ensures.value))
+        (rw known.read_u64-amount.ensures.value
+          (borrows a (specs.pool q last.pool) (specs.seat me.who known.changed.result) known.requires.2 O.there
+            (rw (sym known.read_u64-amount.ensures.value) runs) is-p (first_is q known.borrow-borrow.new last _ known.element-standing-loans.is) same)))
+
+pub program-repay-returns {𝓁} : program-repay-returns-goal {𝓁}
+program-repay-returns known flow is =
+    let now = known.args.now in
+    let ix = known.args.data.now in
+    let old = known.args.raw.old in
+    let O = opened known.byte-place.ensures.value (known.own_seat-seat.ensures.value _ known.in_ok-seat.is) (known.read_book-listing.ensures.value _ known.in_ok-listing.is) in
+    let q = quote-in 328 old in
+    let me = asker ix (seat-in old) in
+    let (b, cost) = known.in_ok-after.field-0 in
+    let p' = specs.portfolio known.borrow-repay.new in
+    let runs : local-repay (portfolio-of me) (accruePool now (head-in old).pool) 0 known.read_u64.result ≡ some ((p', specs.pool q b), cost) =
+      repaid q known.in_ok-until_now.field-0 b (known.portfolio-portfolio.ensures.value known.args.who.now ∙ ap portfolio-of O.asks)
+        ((known.until_now.ensures.value _ known.in_ok-until_now.is).1 q ∙ ap (accruePool now) O.pool)
+        (known.repay-after.ensures.value b cost (specs.outside q) known.in_ok-after.is) in
+    let (is-p, same) = kept_seat {s' = known.changed.result} O.asks (repay_seated {s = me} _ runs) known.changed.ensures.value in
+    subst (specs.Did now ix known.args.who.now old known.args.raw.new) (ok_same is)
+      (finish O known.in_ok-listing.field-0.0.total b (head-in old).listing (specs.pool q b) _
+        (kept_listing _ _ _ O.listing) (stored_pool q (head-in old).pool b (keeps_repay _ _ _ _ _ _ _ runs)) (by_number O known.changed.result (rw known.end-raw known.save.ensures.value))
+        (repays cost (specs.pool q b) (specs.seat me.who known.changed.result) known.requires.2 O.there
+          (rw (sym known.read_u64.ensures.value) (runs ∙ ap (λ p. some ((p, specs.pool q b), cost)) is-p)) same))
+
+pub program-set_flag-returns {𝓁} : program-set_flag-returns-goal {𝓁}
+program-set_flag-returns known o is = elim known.if-to.branch [
+    | inl way ↦ rw way.if-to.is (way.flag.ensures.value o (sym way.value-is ∙ is))
+    | inr way ↦ rw way.if-to.is (way.unflag.ensures.value o (sym way.value-is ∙ is))
+  ]
+
+which_flag : {n kind : ℕ} → n ≡ kind → (kind ≡ 11) ⊎ (kind ≡ 12) → kind ≡ cond (eqb n 11) 11 12
+which_flag is (inl k) = rw (is, k) refl
+which_flag is (inr k) = rw (is, k) refl
+
+pub program-mark-returns {𝓁} : program-mark-returns-goal {𝓁}
+program-mark-returns known flow is =
+    let now = known.args.now in
+    let ix = known.args.data.now in
+    let old = known.args.raw.old in
+    let place = known.byte-place.result in
+    let is-place : place ≡ seat ix = known.byte-place.ensures.value in
+    let (few, there, them) = known.seat-seat.ensures.value _ known.in_ok-seat.is in
+    let (is-l, is-b, sound) = known.read_book-listing.ensures.value _ known.in_ok-listing.is in
+    let q = quote-in 328 old in
+    let s = seat-in old place in
+    let to = eqb known.byte.result 11 in
+    let last = known.element-standing-loans.value in
+    let grown : specs.pool q known.in_ok-until_now.field-0 ≡ accrued-if (owes s) now (head-in old).pool =
+      (known.until_now.ensures.value _ known.in_ok-until_now.is).1 q ∙ (λ i. accrued-if (ltb 0 (them i).debt) now (is-b i)) in
+    let a = specs.standing (specs.lone q) known.borrow-set_flag.new in
+    let runs : local-mark (shown now (head-in old).listing (accrued-if (owes s) now (head-in old).pool) s) to ≡ some a =
+      subst (λ x. local-mark x to ≡ some a)
+        (known.standing-standing.ensures.value.1 s.who ∙ same_shown is-l grown them)
+        (known.set_flag.ensures.value (specs.lone q) known.in_ok-set_flag.is) in
+    let (is-p, same) = kept_seat {s' = known.changed.result} them (mark_slim {s = s} to runs).0.seated known.changed.ensures.value in
+    let new-pool = specs.pool q last.pool in
+    let kind : op ix ≡ cond to 11 12 = which_flag known.byte.ensures.value known.requires.2 in
+    let after : Head = record (head-in old) { pool = new-pool } in
+    let new-seat : ℕ → Seat = λ i. specs.seat (seat-in old i).who known.changed.result in
+    let same-l = kept_listing _ _ _ is-l in
+    let same-b = stored_pool q (head-in old).pool last.pool
+      (first_kept q known.borrow-set_flag.new last known.element-standing-loans.is (keeps_mark _ _ to runs) ∙ accrued_settings (owes s) now _) in
+    let wrote : Rewrites known.args.raw.new after (update (seat-in old) place (new-seat place)) =
+      subst (λ h. Rewrites known.args.raw.new h (update (seat-in old) place (new-seat place)))
+        (λ i. record (head-in old) { listing = same-l i; pool = same-b i }) (rw known.end-raw known.save.ensures.value) in
+    subst (specs.Did now ix known.args.who.now old known.args.raw.new) (ok_same is)
+      (record {
+        after = after;
+        seats = update (seat-in old) (seat ix) (new-seat (seat ix));
+        turn = marks to a new-pool (new-seat (seat ix)) kind (subst (λ i. i < (head-in old).count) is-place there)
+          (subst (λ i. local-mark (shown now (head-in old).listing (accrued-if (owes (seat-in old i)) now (head-in old).pool) (seat-in old i)) to ≡ some a) is-place runs)
+          (subst (λ i. a.portfolio ≡ portfolio-of (new-seat i)) is-place is-p)
+          (first_is q known.borrow-set_flag.new last _ known.element-standing-loans.is)
+          (subst (λ i. Same (seat-in old i) (new-seat i)) is-place same);
+        wrote = subst (λ i. Rewrites known.args.raw.new after (update (seat-in old) i (new-seat i))) is-place wrote;
+        sound = subst (λ (h : Pool). 0 < h.index) is-b (omega sound.index.0);
+      })

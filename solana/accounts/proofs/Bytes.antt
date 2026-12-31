@@ -1,0 +1,111 @@
+-- What `bytes.rt` reads and writes byte by byte
+from RattleGenerated.Prelude use ThisTarget
+mod Bytes ⦃this_target : ThisTarget⦄ where
+
+use Rattle.accounts.specs as specs
+from Prim.Native.Nat use ◌+◌
+from Rattle.accounts.crate.needs use
+    bytes-holds_key-returns-goal, bytes-read_key-loop-i-init-goal, bytes-read_key-loop-i-preserved-goal,
+    bytes-read_key-returns-goal, bytes-read_u128-returns-goal, bytes-read_u16-returns-goal, bytes-read_u32-returns-goal,
+    bytes-read_u64-returns-goal, bytes-write-loop-i-preserved-goal, bytes-write-returns-goal
+from solana.Bytes use number, piece
+from solana.Loops use
+    copy_done, copy_next, field_twice, fill_next, key_fields, key_first, key_same, overlay_whole, piece_at,
+    piece_eight, piece_four, piece_length, piece_two
+from native.List use length-replicate, length-set
+from std.Bool use true
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub bytes-read_u16-returns {𝓁} : bytes-read_u16-returns-goal {𝓁}
+bytes-read_u16-returns known =
+    known.from_le_bytes.ensures.value.0
+      ∙ ap number (sym (piece_two known.args.at _ _ known.args.raw.now known.element-raw.is known.element-raw-2.is))
+
+pub bytes-read_u32-returns {𝓁} : bytes-read_u32-returns-goal {𝓁}
+bytes-read_u32-returns known =
+    known.from_le_bytes.ensures.value.0
+      ∙ ap number (sym (piece_four known.args.at _ _ _ _ known.args.raw.now known.element-raw.is known.element-raw-2.is known.element-raw-3.is known.element-raw-4.is))
+
+pub bytes-read_u64-returns {𝓁} : bytes-read_u64-returns-goal {𝓁}
+bytes-read_u64-returns known =
+    known.from_le_bytes.ensures.value.0
+      ∙ ap number
+        (sym (piece_eight known.args.at _ _ _ _ _ _ _ _ known.args.raw.now known.element-raw.is known.element-raw-2.is known.element-raw-3.is
+          known.element-raw-4.is known.element-raw-5.is known.element-raw-6.is known.element-raw-7.is
+          known.element-raw-8.is))
+
+pub bytes-read_u128-returns {𝓁} : bytes-read_u128-returns-goal {𝓁}
+bytes-read_u128-returns known =
+    omega (known.read_u64.ensures.value, known.read_u64-2.ensures.value,
+      field_twice known.args.at known.args.raw.now known.requires)
+
+pub bytes-read_key-loop-i-init {𝓁} : bytes-read_key-loop-i-init-goal {𝓁}
+bytes-read_key-loop-i-init known =
+    (omega, overlay_whole _ _ (piece_length known.args.at 32 _ known.requires ∙ sym (length-replicate 32 0)))
+
+pub bytes-read_key-loop-i-preserved {𝓁} : bytes-read_key-loop-i-preserved-goal {𝓁}
+bytes-read_key-loop-i-preserved known =
+    let here : _ = known.loop-i.invariant in
+    (omega (known.loop-i-test.is, known.i.is),
+      rw known.i.is
+        (sym (fill_next known.loop-i.i _ _ _
+          (piece_at known.args.at 32 known.loop-i.i _ known.loop-i-test.is ∙ known.element-raw.is))
+          ∙ here.1))
+
+pub bytes-read_key-returns {𝓁} : bytes-read_key-returns-goal {𝓁}
+bytes-read_key-returns known =
+    let here : _ = known.loop-i.invariant in
+    sym (copy_done known.loop-i.i known.loop-i.i _ _
+      (omega (piece_length known.args.at 32 _ known.requires, known.loop-i-test.is)))
+      ∙ here.1
+
+pub bytes-write-loop-i-preserved {𝓁} : bytes-write-loop-i-preserved-goal {𝓁}
+bytes-write-loop-i-preserved known =
+    let here : _ = known.loop-i.invariant in
+    (omega (known.loop-i-test.is, known.i.is, known.len.ensures.value),
+      length-set _ _ _ ∙ here.1,
+      rw known.i.is (sym (copy_next known.args.at known.loop-i.i _ _ _ known.element-bytes.is) ∙ here.2))
+
+pub bytes-write-returns {𝓁} : bytes-write-returns-goal {𝓁}
+bytes-write-returns known =
+    let here : _ = known.loop-i.invariant in
+    known.end-raw
+      ∙ sym (copy_done (known.args.at + known.loop-i.i) known.loop-i.i _ _
+        (omega (known.loop-i-test.is, known.len.ensures.value)))
+      ∙ here.2
+
+pub bytes-holds_key-returns {𝓁} : bytes-holds_key-returns-goal {𝓁}
+bytes-holds_key-returns known = (forward, backward)
+  where
+    forward : known.after-if-read_u64-read_u64.value ≡ true → piece known.args.at 32 known.args.raw.now ≡ known.args.key.now
+    forward h = elim known.after-if-read_u64-read_u64.branch [
+      | inl way ↦ key_same known.args.at known.args.raw.now known.args.key.now known.requires.0 known.requires.1
+        known.ranges.raw-items known.ranges.key-items
+        (sym known.read_u64.ensures.value ∙ way.if-read_u64-read_u64.is ∙ known.read_u64-2.ensures.value)
+        (sym way.read_u64-then-read_u64-read_u64.ensures.value ∙ way.if-read_u64-read_u64-then-read_u64-read_u64.is
+          ∙ way.read_u64-then-read_u64-read_u64-2.ensures.value)
+        (sym way.read_u64-then-read_u64-read_u64-3.ensures.value ∙ way.if-read_u64-read_u64-then-read_u64-read_u64-2.is
+          ∙ way.read_u64-then-read_u64-read_u64-4.ensures.value)
+        (sym way.read_u64-then-read_u64-read_u64-5.ensures.value ∙ way.if-read_u64-read_u64-then-read_u64-read_u64-3.is
+          ∙ way.read_u64-then-read_u64-read_u64-6.ensures.value)
+      | inr way ↦ absurd (grind_qf (h, way.value-is))
+    ]
+
+    backward : piece known.args.at 32 known.args.raw.now ≡ known.args.key.now → known.after-if-read_u64-read_u64.value ≡ true
+    backward h = elim known.after-if-read_u64-read_u64.branch [
+      | inl way ↦ way.value-is
+      | inr way ↦ elim way.not-then-read_u64-read_u64.branch [
+        | inl w ↦ absurd (w.if-read_u64-read_u64.is
+          (known.read_u64.ensures.value ∙ key_first known.args.at known.args.raw.now known.args.key.now h ∙ sym known.read_u64-2.ensures.value))
+        | inr (inl w) ↦ absurd (w.if-read_u64-read_u64-then-read_u64-read_u64.is
+          (w.read_u64-then-read_u64-read_u64.ensures.value ∙ key_fields known.args.at 8 known.args.raw.now known.args.key.now omega h
+            ∙ sym w.read_u64-then-read_u64-read_u64-2.ensures.value))
+        | inr (inr (inl w)) ↦ absurd (w.if-read_u64-read_u64-then-read_u64-read_u64-2.is
+          (w.read_u64-then-read_u64-read_u64-3.ensures.value ∙ key_fields known.args.at 16 known.args.raw.now known.args.key.now omega h
+            ∙ sym w.read_u64-then-read_u64-read_u64-4.ensures.value))
+        | inr (inr (inr w)) ↦ absurd (w.if-read_u64-read_u64-then-read_u64-read_u64-3.is
+          (w.read_u64-then-read_u64-read_u64-5.ensures.value ∙ key_fields known.args.at 24 known.args.raw.now known.args.key.now omega h
+            ∙ sym w.read_u64-then-read_u64-read_u64-6.ensures.value))
+      ]
+    ]

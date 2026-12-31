@@ -1,0 +1,15 @@
+-- No block ever comes from this heap, so nothing depends on which it is, or on what a block would come with.
+
+pub mod Allows
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Unsafe.Allocator.Static use static_heap
+from Rattle.core.specs.Unsafe.Allocator.Words use HeapModel
+from RattleOwnership.Builtin use Scalar
+from RattleLanguage.Syntax use Ty, u8
+from RattleOwnership.Name use Name
+
+abbrev pub no_heap : HeapModel
+no_heap = static_heap 0
+
+abbrev pub Extra {𝓁} : Name {𝓁}
+Extra = Scalar (Ty.int u8)

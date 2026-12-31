@@ -1,0 +1,225 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Running words and commands inside a function, on Solana's machine.
+--
+-- Partly copied from Rattle's `RattleMiniProof.Control.Running` (Apache-2.0).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use IsWellFormed
+use RattleFunction.Frames as Stack
+from RattleFunction.Processor use Routine
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMachine.Thread use Thread
+from RattleMini.Item use Item
+from RattleMini.Words use Command, Word, address_of
+from RattleMiniProof.Activation.Changes use frame_fits, is_ordered, is_unreachable, with_scratch
+from RattleMiniProof.Activation.Trees use world_on
+use RattleMiniProof.Host as Host
+from RattleMiniProof.Host use item_for, runner_of
+from RattleMiniProof.Invariant use
+    Activation, AgreeOutside, HasRegisters, Heap, IsLaidOut, IsOwed, Ready, Scope, frame_pointer,
+    is_temporary, rights_in, the_frame
+from RattleMiniProof.Machine.Meaning use CanCompute, CanRun, address_for, after, value
+from RattleMiniProof.Machine.Placed use
+    At, first_of, not_invalid, past, past-join, rest_of, size_of-nothing
+from RattleMiniProof.Solana.Calling use step_call
+from RattleMiniProof.Solana.Commands use command_runs
+from RattleMiniProof.Solana.Effects use Kept
+from RattleMiniProof.Solana.Evaluating use into_runs, skips_runs
+from RattleMiniProof.Solana.Instructions use step_jump, step_load_long
+from RattleMiniProof.Solana.Running use
+    From, Goal, Linked, Runner, World, assume_valid, same_address
+from RattleMiniProof.Solana.Station use Changed, IsAside, IsAt, Station
+from Solana.Calls use go_to
+from Solana.Division use division
+from Solana.Evaluate use image_start, into, item_address, jump_if_zero
+from Solana.Isa use jump, jump_over
+from Solana.Store use command_code
+from SolanaMachine.Machine use Core
+from std.Bool use false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub jump_over_runs :
+    {linked : Linked} {runner : Runner linked} {goal : Goal runner} {w : World runner} {s : Core}
+    (distance from to : ℕ)
+    → At linked.text (jump_over distance) from
+    → to ≡ past (jump_over distance) from + distance
+    → IsUserAddress to
+    → From goal w to s
+    → From goal w from s
+unfolding jump_over
+jump_over_runs zero _ _ _ lands _ rest = same_address (omega only (lands, size_of-nothing)) rest
+jump_over_runs (suc less) _ to code lands _ rest = step_jump (suc less) to code lands rest
+
+-- The address of code that has an entry can be called, and nothing of the state matters there.
+pub go_to_runs :
+    {linked : Linked} (host : Host.Host linked) {goal : Goal (runner_of host)}
+    {w : World (runner_of host)} {from : ℕ} {s : Core} (routine : Routine) (item : Item)
+    → item_for routine ≡ some item
+    → At linked.text (go_to host.places item) from
+    → ((address : ℕ) (t : Core)
+        → Host.IsAt linked.start host.places item address
+        → From goal w address t)
+    → From goal w from s
+unfolding go_to into item_address
+go_to_runs {linked} host {goal} {w} {from} {s} routine item is_for code rest =
+    by_place (host.places item) refl
+  where
+    by_place : (place : Option ℕ) → host.places item ≡ place → From goal w from s
+    by_place none is = absurd (not_invalid (rw is at (rest_of (first_of code))))
+    by_place (some offset) is =
+        let here = image_start + offset in
+        let start = host.starts in
+        let small = host.places_fit item offset is in
+        let whole = host.is_aligned routine item offset is_for is in
+        same_address (omega only) (
+          step_load_long 0 here (rw is at (rest_of (first_of code))) omega
+            (omega only (small, start))
+            (same_address (past-join _ _ from ∙ rw is refl) (
+              step_call 0 (rest_of code) omega (omega only (whole, start))
+                (same_address (omega only start) (rest _ _ (offset, is, refl))))))
+
+mod _ {linked : Linked} {this : Activation linked} where
+  pub still_has_registers : {s t : Core} → HasRegisters this s → Kept s t → HasRegisters this t
+  still_has_registers has kept = record {
+    pointer = kept.registers 9 omega ∙ has.pointer;
+    calls = kept.calls ∙ has.calls;
+  }
+
+  pub is_aside :
+      (address : ℕ) → is_temporary this address ≡ false → IsAside (frame_pointer this) 0 address
+  is_aside _ is_not =
+      let order = is_ordered this in
+      grind_qf only (is_not, order.has_frame, order.has_plan)
+
+  pub is_at : {s : Core} → HasRegisters this s → IsAt (the_frame this) s.bytes s
+  is_at has = record { pointer = has.pointer; has_bytes = λ _ _. refl }
+
+  mod _ {scope : Scope this} (frames : List Stack.Frame) (thread : Thread) (h : Heap)
+      {bytes other : ℕ → ℕ} (frame : IsLaidOut this scope h.memory bytes)
+      (well_formed : IsWellFormed this.host.setting h.memory other) where
+    abbrev pub station_of : Station (runner_of this.host) (world_on this frames thread h)
+    station_of =
+        let order = is_ordered this in
+        record {
+          frame = the_frame this;
+          fits = frame_fits this;
+          rights = rights_in this h;
+          has_image = this.host.starts;
+          has_room = omega only (order.has_frame, order.has_plan);
+          has_temporaries = λ address low high.
+              let is_hidden = is_unreachable frame well_formed address (
+                inr (inr (omega only (low, high, order.has_frame, order.has_plan)))) in
+              grind_qf only is_hidden;
+          reads = λ address may. (grind_qf only may, is_aside address (grind_qf only may));
+          writes = λ address may. (grind_qf only may, is_aside address (grind_qf only may));
+          has_division = λ offset found.
+              let (whole, there) = this.host.has_division offset found in
+              (omega only (whole, this.host.starts),
+                subst (λ start. At linked.text division (start + offset)) this.host.starts there);
+        }
+
+  mod _ {goal : Goal (runner_of this.host)} {frames : List Stack.Frame} {thread : Thread} {h : Heap}
+      {scope : Scope this} {from : ℕ} {s : Core} where
+    abbrev Reaching : (pc : ℕ) → Core → Type 0
+    Reaching = From goal (world_on this frames thread h)
+
+    -- `frame` only says where MIR's blocks are.
+    pub run_command : (command : Command) {bytes : ℕ → ℕ}
+        → IsLaidOut this scope h.memory bytes
+        → At linked.text (command_code this.host.places command) from
+        → HasRegisters this s
+        → CanRun (the_frame this) (rights_in this h) s.bytes command
+        → ((t : Core)
+            → HasRegisters this t
+            → AgreeOutside this t.bytes (after (the_frame this) command s.bytes)
+            → Reaching (past (command_code this.host.places command) from) t)
+        → Reaching from s
+    run_command command frame code has can rest = assume_valid λ valid.
+        command_runs goal (station_of frames thread h frame valid.well_formed) command s.bytes from
+          s can code (is_at has)
+          λ t (now, kept).
+            rest t (still_has_registers has kept)
+              λ address is_not. now.has_bytes address (is_aside address is_not)
+
+    pub run_owed : (command : Command) {changed : Locals}
+        → At linked.text (command_code this.host.places command) from
+        → IsOwed this scope command changed h s
+        → ((t : Core)
+            → Ready this scope changed h.memory t
+            → Reaching (past (command_code this.host.places command) from) t)
+        → Reaching from s
+    run_owed command code owed rest =
+        run_command command (owed.gives _ λ _ _. refl).is_laid_out code owed.registers owed.can_run
+          λ t has same. rest t (record { registers = has; frame = owed.gives t.bytes same })
+
+    mod _ {locals : Locals} (ready : Ready this scope locals h.memory s) where
+      still_ready : {other : ℕ → ℕ} {r : ℕ} {t : Core}
+          → IsWellFormed this.host.setting h.memory other
+          → Changed (frame_pointer this) 0 r s t
+          → Ready this scope locals h.memory t × AgreeOutside this t.bytes s.bytes
+      still_ready {t} well_formed changed =
+          let order = is_ordered this in
+          (record {
+            registers = record {
+              pointer = changed.registers 9 omega ∙ ready.registers.pointer;
+              calls = changed.calls ∙ ready.registers.calls;
+            };
+            frame = with_scratch ready.frame well_formed t.bytes λ address.
+                by_test (is_temporary this address)
+                  (λ is. inr (inr (grind_qf only (is, order.has_frame, order.has_plan))))
+                  λ is_not. inl (changed.bytes address (is_aside address is_not));
+          },
+            λ address is_not. changed.bytes address (is_aside address is_not))
+
+      pub run_word : (word : Word) (r : ℕ)
+          → (0 < r) × (r ≤ 8)
+          → At linked.text (into this.host.places word r 0) from
+          → CanCompute (the_frame this) (rights_in this h) s.bytes word
+          → ((t : Core)
+              → t.register r ≡ value (the_frame this) s.bytes word
+              → Ready this scope locals h.memory t
+              → AgreeOutside this t.bytes s.bytes
+              → Reaching (past (into this.host.places word r 0) from) t)
+          → Reaching from s
+      run_word word r inside code can rest = assume_valid λ valid.
+          into_runs goal (station_of frames thread h ready.frame.is_laid_out valid.well_formed)
+            s.bytes word can r 0 from s inside code (is_at ready.registers)
+            λ t (has, changed).
+              let (still, same) = still_ready valid.well_formed changed in rest t has still same
+
+      pub run_test : (test : Word) (distance : ℕ)
+          → let code = jump_if_zero this.host.places test 0 distance in
+            At linked.text code from
+            → CanCompute (the_frame this) (rights_in this h) s.bytes test
+            → (value (the_frame this) s.bytes test ≡ 0
+                → (t : Core) → Ready this scope locals h.memory t
+                → AgreeOutside this t.bytes s.bytes
+                → Reaching (past code from + distance) t)
+            → (¬ (value (the_frame this) s.bytes test ≡ 0)
+                → (t : Core) → Ready this scope locals h.memory t
+                → Reaching (past code from) t)
+            → Reaching from s
+      unfolding jump_if_zero
+      run_test test distance code can if_zero if_not = assume_valid λ valid.
+          let station = station_of frames thread h ready.frame.is_laid_out valid.well_formed in
+          skips_runs goal station s.bytes test (into_runs goal station s.bytes test) 1 0 distance
+            from s can omega code (is_at ready.registers)
+            (λ is_zero t changed.
+              let (still, same) = still_ready valid.well_formed changed in if_zero is_zero t still same)
+            λ not_zero t changed. if_not not_zero t (still_ready valid.well_formed changed).0
+
+      pub run_go_to : (routine : Routine) (item : Item)
+          → item_for routine ≡ some item
+          → At linked.text (go_to this.host.places item) from
+          → ((address : ℕ) (t : Core)
+              → Host.IsAt linked.start this.host.places item address
+              → Reaching address t)
+          → Reaching from s
+      run_go_to routine item is_for code rest = go_to_runs this.host routine item is_for code rest

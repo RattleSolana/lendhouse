@@ -1,0 +1,387 @@
+-- What the measures of `Losses.antt` see of a world: no operation of the kernel changes it, and it agrees
+-- with what the tests of an operation read.
+from Prim.Native.Nat use min, zero-le, ℕ, ◌≤◌
+from lendhouse.Code use index_idle
+from lendhouse.Health use Valid, covered_not_insolvent, total_le_whole
+from lendhouse.Inv use Inv
+from lendhouse.Isolation use step_settings
+from lendhouse.Losses use Bad, View, costOf, hidden, look, paidFor, solvent_hides_nothing
+from lendhouse.Ops use at_update, bind_spec, entry_le, guard_spec, nothing_costs, owed_none
+from lendhouse.Others use names-pool, other_pools
+from lendhouse.Reach use step_preserves
+from lendhouse.Spec use
+    wholeTotal, Entry, Listing, MAX-INDEX, Op, Payment, Pool, Portfolio, Terms, World, accrue, accruePool, addDebt, borrow,
+    borrows, cost, covered, debtPrice, deposit, deposits, donate-listing, donate-pool, dropDebt, expired,
+    insolvent, isEmpty, lenient, lenientPrice, liquidate, liquidates, mark, marks, nextIndex, only, open-portfolio,
+    open-stake, owed-by, owing, pay, payIn, proceeds, put, quote-listing, quote-pool, redeem, redeems, reflag,
+    repay, repays, settle, step, sumOf, supplies, supply, takeOut, terms, tick, totalCost, update, wantsFlag,
+    withdraw, withdraws, writeDown, writeOff
+from lendhouse.Sums use sumOf_congr
+from lendhouse.Lists use some_injective
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Option use some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+-- What an operation leaves alone of a pool that it accrued
+pub record Edit (b b' : Pool) : Type 0 where
+  pub index : b'.index ≡ b.index
+  pub lastTime : b'.lastTime ≡ b.lastTime
+  pub quote : b'.quote ≡ b.quote
+
+pub edit_none : (b : Pool) → Edit b b
+edit_none b = record { index = refl; lastTime = refl; quote = refl }
+
+pub edit_trans : {a b c : Pool} → Edit a b → Edit b c → Edit a c
+edit_trans x y = record {
+  index = y.index ∙ x.index;
+  lastTime = y.lastTime ∙ x.lastTime;
+  quote = y.quote ∙ x.quote;
+}
+
+edit_drop :
+    (f : Bool) (n c m v : ℕ) (b : Pool) → Edit b (record (dropDebt f n b) { cash = c; room = m; vault = v })
+edit_drop true n c m v b = record { index = refl; lastTime = refl; quote = refl }
+edit_drop false n c m v b = record { index = refl; lastTime = refl; quote = refl }
+
+edit_flag : (was f : Bool) (n : ℕ) (b : Pool) → Edit b (addDebt f n (dropDebt was n b))
+edit_flag true true n b = record { index = refl; lastTime = refl; quote = refl }
+edit_flag true false n b = record { index = refl; lastTime = refl; quote = refl }
+edit_flag false true n b = record { index = refl; lastTime = refl; quote = refl }
+edit_flag false false n b = record { index = refl; lastTime = refl; quote = refl }
+
+edit_down : (c f : Bool) (n : ℕ) (b : Pool) → Edit b (cond c (writeDown f n b) b)
+edit_down true true n b = record { index = refl; lastTime = refl; quote = refl }
+edit_down true false n b = record { index = refl; lastTime = refl; quote = refl }
+edit_down false f n b = edit_none b
+
+edit_at : (w : World) (k : ℕ) (b' : Pool) (j : ℕ)
+    → Edit (w.pools k) b'
+    → Edit (w.pools j) (update w.pools k b' j)
+edit_at w k b' j h =
+    at_update (λ j b. Edit (w.pools j) b) w.pools k b' j h λ _. edit_none (w.pools j)
+
+pub settle_edits :
+    (w : World) (i : ℕ) (p : Portfolio) (j : ℕ) → Edit (w.pools j) ((settle w i p).pools j)
+unfolding settle writeOff reflag
+settle_edits w i p j = go (isEmpty p.held)
+  where
+    go : (c : Bool)
+        → Edit (w.pools j) ((cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).pools j)
+    go true = edit_down (owed-by p j) p.flag (owing j p) (w.pools j)
+    go false = edit_flag p.flag (wantsFlag w p) (owing j p) (w.pools j)
+
+settle_rest : (w : World) (i : ℕ) (p : Portfolio)
+    → ((settle w i p).listings ≡ w.listings) × ((settle w i p).now ≡ w.now)
+unfolding settle writeOff reflag
+settle_rest w i p = go (isEmpty p.held)
+  where
+    go : (c : Bool)
+        → ((cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).listings ≡ w.listings)
+          × ((cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).now ≡ w.now)
+    go true = (refl, refl)
+    go false = (refl, refl)
+
+-- What an operation does to pools, prices and the clock, where it accrued the pools `which`
+pub record Edits (w w' : World) (which : ℕ → Bool) (op : Op) : Type 0 where
+  pub pools : (j : ℕ) → Edit ((accrue which w).pools j) (w'.pools j)
+  pub listings : (j : ℕ) → (w'.listings j).quote ≡ (w.listings j).quote
+  pub now : w'.now ≡ w.now
+  pub named : (j : ℕ) → names-pool op w j ≡ true → which j ≡ true
+
+-- The kernel's own operations
+abbrev pub ours : Op → Bool
+ours (quote-listing k q) = false
+ours (quote-pool k q) = false
+ours (donate-listing k a) = false
+ours (donate-pool k a) = false
+ours (tick t) = false
+ours _ = true
+
+quote_at : (w : World) (k : ℕ) (l : Listing) (j : ℕ)
+    → l.quote ≡ (w.listings k).quote
+    → (update w.listings k l j).quote ≡ (w.listings j).quote
+quote_at w k l j h = at_update (λ j l. l.quote ≡ (w.listings j).quote) w.listings k l j h λ _. refl
+
+pub step_edits : (op : Op) {w w' : World}
+    → ours op ≡ true
+    → step op w ≡ some w'
+    → (which : ℕ → Bool) × Edits w w' which op
+unfolding step supply redeem deposit withdraw borrow repay liquidate mark reflag
+step_edits open-portfolio {w} o h = (λ _. false,
+    rw (sym (some_injective h)) (record {
+      pools = λ j. edit_none (w.pools j);
+      listings = λ j. refl;
+      now = refl;
+      named = λ j n. absurd grind;
+    }))
+step_edits (open-stake k) {w} o h = (λ _. false,
+    rw (sym (some_injective h)) (record {
+      pools = λ j. edit_none (w.pools j);
+      listings = λ j. refl;
+      now = refl;
+      named = λ j n. absurd grind;
+    }))
+step_edits (supplies i a least) {w} o h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    let g = guard_spec _ s.2 in
+    (only s.0.pool,
+      rw (sym (some_injective g.1)) (record {
+        pools = λ j.
+            edit_at (accrue (only s.0.pool) w) s.0.pool _ j
+              (record { index = refl; lastTime = refl; quote = refl });
+        listings = λ j. refl;
+        now = refl;
+        named = λ j n. grind_qf (s.1, n);
+      }))
+step_edits (redeems i n least) {w} o h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    let g = guard_spec _ s.2 in
+    (only s.0.pool,
+      rw (sym (some_injective g.1)) (record {
+        pools = λ j.
+            edit_at (accrue (only s.0.pool) w) s.0.pool _ j
+              (record { index = refl; lastTime = refl; quote = refl });
+        listings = λ j. refl;
+        now = refl;
+        named = λ j n. grind_qf (s.1, n);
+      }))
+step_edits (deposits i slot k a) {w} o h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot k a) _ p.2 in
+    let g = guard_spec _ held.2 in
+    (λ _. false,
+      rw (sym (some_injective g.1)) (record {
+        pools = λ j. edit_none (w.pools j);
+        listings = λ j. quote_at w k _ j refl;
+        now = refl;
+        named = λ j n. absurd grind;
+      }))
+step_edits (borrows i slot k a) {w} o h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let which : ℕ → Bool = λ j. owed-by p.0 j || only k j in
+    let debts = bind_spec (put p.0.debts slot k _) _ p.2 in
+    let g = guard_spec _ debts.2 in
+    (which,
+      rw (sym (some_injective g.1)) (record {
+        pools = λ j.
+            edit_at (accrue which w) k _ j (record { index = refl; lastTime = refl; quote = refl });
+        listings = λ j. refl;
+        now = refl;
+        named = λ j n. grind_qf (p.1, n);
+      }))
+step_edits (withdraws i slot a) {w} o h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    let g = guard_spec _ e.2 in
+    (owed-by p.0,
+      rw (sym (some_injective g.1)) (record {
+        pools = λ j. edit_none ((accrue (owed-by p.0) w).pools j);
+        listings = λ j. quote_at w e.0.asset _ j refl;
+        now = refl;
+        named = λ j n. grind_qf (p.1, n);
+      }))
+step_edits (repays i slot limit) {w} o h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    let g = guard_spec _ e.2 in
+    (only e.0.asset,
+      rw (sym (some_injective g.1)) (record {
+        pools = λ j. edit_at (accrue (only e.0.asset) w) e.0.asset _ j (edit_drop p.0.flag _ _ _ _ _);
+        listings = λ j. refl;
+        now = refl;
+        named = λ j n. grind_qf (p.1, e.1, n);
+      }))
+step_edits (liquidates i dslot cslot limit least) {w} o h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let d = bind_spec (get_elem? p.0.debts dslot) _ p.2 in
+    let c = bind_spec (get_elem? p.0.held cslot) _ d.2 in
+    let g = guard_spec _ c.2 in
+    let w1 : World = accrue (owed-by p.0) w in
+    let t : Terms = terms w1 p.0 d.0 c.0 limit in
+    let r : Payment = pay (w1.pools d.0.asset).index d.0.amount t.most in
+    let w2 : World = payIn w1 p.0.flag d.0 r in
+    (owed-by p.0,
+      rw (sym (some_injective g.1)) (record {
+        pools = λ j.
+            edit_trans (edit_at w1 d.0.asset _ j (edit_drop p.0.flag _ _ _ _ _))
+              (settle_edits (takeOut w2 c.0 _) i _ j);
+        listings = λ j.
+            ap (λ f. (f j).quote) (settle_rest (takeOut w2 c.0 _) i _).0
+            ∙ quote_at w2 c.0.asset _ j refl;
+        now = (settle_rest (takeOut w2 c.0 _) i _).1;
+        named = λ j n. grind_qf (p.1, n);
+      }))
+step_edits (marks i fl) {w} o h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let g = guard_spec _ p.2 in
+    (owed-by p.0,
+      rw (sym (some_injective g.1)) (record {
+        pools = λ j. edit_flag p.0.flag fl (owing j p.0) ((accrue (owed-by p.0) w).pools j);
+        listings = λ j. refl;
+        now = refl;
+        named = λ j n. grind_qf (p.1, n);
+      }))
+step_edits (quote-listing k q) o h = absurd grind
+step_edits (quote-pool k q) o h = absurd grind
+step_edits (donate-listing k a) o h = absurd grind
+step_edits (donate-pool k a) o h = absurd grind
+step_edits (tick t) o h = absurd grind
+
+-- Nothing of what the measures see changes
+
+view_is : {v v' : View}
+    → ((j : ℕ) → v'.index j ≡ v.index j)
+    → ((j : ℕ) → v'.price j ≡ v.price j)
+    → ((j : ℕ) → v'.worth j ≡ v.worth j)
+    → ((j : ℕ) → v'.bonus j ≡ v.bonus j)
+    → ((j : ℕ) → v'.most j ≡ v.most j)
+    → ((j : ℕ) → v'.most-owed j ≡ v.most-owed j)
+    → ((j : ℕ) → v'.limit j ≡ v.limit j)
+    → v' ≡ v
+view_is a b c d e f g =
+    all (fun_ext a) (fun_ext b) (fun_ext c) (fun_ext d) (fun_ext e) (fun_ext f) (fun_ext g)
+  where
+    all : {v v' : View}
+        → v'.index ≡ v.index
+        → v'.price ≡ v.price
+        → v'.worth ≡ v.worth
+        → v'.bonus ≡ v.bonus
+        → v'.most ≡ v.most
+        → v'.most-owed ≡ v.most-owed
+        → v'.limit ≡ v.limit
+        → v' ≡ v
+    all a b c d e f g i = record {
+      index = a i;
+      price = b i;
+      worth = c i;
+      bonus = d i;
+      most = e i;
+      most-owed = f i;
+      limit = g i;
+    }
+
+-- A pool that was accrued now has its index already.
+pub index_now :
+    (b : Pool) (now : ℕ) → b.index ≤ MAX-INDEX → b.lastTime ≡ now → nextIndex b now ≡ b.index
+index_now b now most h = index_idle b now most omega
+
+-- After an operation, a pool that it names was accrued now.
+pub named_now : (op : Op) {w w' : World} {which : ℕ → Bool} (j : ℕ)
+    → Edits w w' which op
+    → which j ≡ true
+    → ((w'.pools j).lastTime ≡ w'.now) × ((w'.pools j).index ≡ nextIndex (w.pools j) w.now)
+named_now op {w} {w'} {which} j E t =
+    let c = accrued t in
+    ((E.pools j).lastTime ∙ ap (λ b. b.lastTime) c ∙ sym E.now,
+      (E.pools j).index ∙ ap (λ b. b.index) c)
+  where
+    accrued : {c : Bool}
+        → c ≡ true
+        → cond c (accruePool w.now (w.pools j)) (w.pools j) ≡ accruePool w.now (w.pools j)
+    accrued t = rw t refl
+
+quote_kept : {w w' : World} {which : ℕ → Bool} {op : Op} (j : ℕ)
+    → Edits w w' which op
+    → (w'.pools j).quote ≡ (w.pools j).quote
+quote_kept {w} {which = which} j E = (E.pools j).quote ∙ same (which j)
+  where
+    same :
+        (c : Bool) → (cond c (accruePool w.now (w.pools j)) (w.pools j)).quote ≡ (w.pools j).quote
+    same true = refl
+    same false = refl
+
+pub look_same :
+    (op : Op) {w w' : World} → ours op ≡ true → Inv w → step op w ≡ some w' → look w' ≡ look w
+look_same op {w} {w'} o I h =
+    let E = step_edits op o h in
+    let S = step_settings op h in
+    view_is (λ j. index-same E.0 E.1 j (names-pool op w j) refl)
+      (λ j. rw (quote_kept j E.1, E.1.now, (S.pool j).expiry, (S.pool j).maxPrice) refl)
+      (λ j. rw (E.1.listings j, E.1.now, (S.listing j).expiry, (S.listing j).maxPrice) refl)
+      (λ j. (S.listing j).bonus) (λ j. (S.listing j).maxPrice) (λ j. (S.pool j).maxPrice)
+      λ j. (S.pool j).lossLimit
+  where
+    index-same : (which : ℕ → Bool)
+        → Edits w w' which op
+        → (j : ℕ) (c : Bool) → names-pool op w j ≡ c
+        → nextIndex (w'.pools j) w'.now ≡ nextIndex (w.pools j) w.now
+    index-same which E j true n =
+        let a = named_now op j E (E.named j n) in
+        index_now (w'.pools j) w'.now ((step_preserves op I h).to-max j) a.0 ∙ a.1
+    index-same which E j false n = rw (other_pools op j I h n, E.now) refl
+
+-- What the tests of a portfolio read is what the measures see, if the pools that it owes were accrued.
+pub record Reads (v : View) (w : World) (p : Portfolio) : Type 0 where
+  pub index : (j : ℕ) → owed-by p j ≡ true → (w.pools j).index ≡ v.index j
+  pub price : (j : ℕ) → debtPrice (w.pools j) w.now ≡ v.price j
+  pub worth : (j : ℕ) → lenientPrice (w.listings j) w.now ≡ v.worth j
+  pub bonus : (j : ℕ) → (w.listings j).bonus ≡ v.bonus j
+
+pub cost_seen :
+    {v : View} {w : World} {p : Portfolio} → Reads v w p → totalCost w p ≡ sumOf (costOf v) p.debts
+unfolding totalCost
+cost_seen {v} {w} {p} R =
+    sumOf_congr (cost w) (costOf v) p.debts λ slot e at. each slot e at (eqb e.amount 0) refl
+  where
+    each : (slot : ℕ) (e : Entry)
+        → get_elem? p.debts slot ≡ some e
+        → (c : Bool) → eqb e.amount 0 ≡ c
+        → cost w e ≡ costOf v e
+    each slot e at true z =
+        let n : e.amount ≡ 0 = grind_qf in
+        nothing_costs _ _ (owed_none _ e.amount n)
+        ∙ sym (nothing_costs _ _ (owed_none _ e.amount n))
+    each slot e at false z =
+        let owes : owed-by p e.asset ≡ true = grind_qf (entry_le p.debts slot e at) in
+        rw (R.index e.asset owes, R.price e.asset) refl
+
+pub proceeds_seen :
+    {v : View} {w : World} {p : Portfolio} → Reads v w p → proceeds w p ≡ sumOf (paidFor v) p.held
+unfolding proceeds
+proceeds_seen {v} {w} {p} R =
+    sumOf_congr _ (paidFor v) p.held λ slot e at. rw (R.worth e.asset, R.bonus e.asset) refl
+
+-- The kernel never counts an atom for more than `max_price`.
+lenient_capped : (l : Listing) (now : ℕ) → lenientPrice l now ≤ l.maxPrice
+unfolding lenient
+lenient_capped l now = go (expired l.quote l.expiry now)
+  where
+    go : (c : Bool) → cond c 0 (min l.quote.low l.maxPrice) ≤ l.maxPrice
+    go true = zero-le
+    go false = omega
+
+debt_capped : (b : Pool) (now : ℕ) → debtPrice b now ≤ b.maxPrice
+unfolding lenient
+debt_capped b now = go (expired b.quote b.expiry now)
+  where
+    go : (c : Bool) → cond c 0 (min b.quote.high b.maxPrice) ≤ b.maxPrice
+    go true = zero-le
+    go false = omega
+
+pub worth_capped : (w : World) (j : ℕ) → (look w).worth j ≤ (look w).most j
+worth_capped w j = lenient_capped (w.listings j) w.now
+
+pub price_capped : (w : World) (j : ℕ) → (look w).price j ≤ (look w).most-owed j
+price_capped w j = debt_capped (w.pools j) w.now
+
+-- Whoever isn't insolvent hides nothing,
+pub solvent_clean : {v : View} (bad : Bad) {w : World} {p : Portfolio}
+    → ((j : ℕ) → v.worth j ≤ v.most j)
+    → Reads v w p
+    → insolvent w p ≡ false
+    → hidden v bad p ≡ 0
+unfolding insolvent
+solvent_clean {v} bad {w} {p} capped R h =
+    let le : wholeTotal w p ≤ proceeds w p = grind_qf in
+    solvent_hides_nothing v bad p capped (omega (total_le_whole w p, le, cost_seen R, proceeds_seen R))
+
+-- nor does one that is covered.
+pub covered_clean : {v : View} (bad : Bad) {w : World} {p : Portfolio}
+    → Valid w
+    → ((j : ℕ) → v.worth j ≤ v.most j)
+    → Reads v w p
+    → covered w p ≡ true
+    → hidden v bad p ≡ 0
+covered_clean bad {p = p} V capped R h = solvent_clean bad capped R (covered_not_insolvent V p h)

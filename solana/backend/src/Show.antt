@@ -1,0 +1,59 @@
+-- Parts of this are Rattle's, from its bootstrap/backend/src/Program.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- An item as parts, for a linker that places it. What has an address in it names the item.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleLanguage.Options use bind
+from RattleLanguage.Types use Declarations
+from RattleMini.Chunks use Chunk, Datum, literal, pointer, zeros
+from RattleMini.Code use Code, Parts, both, bytes_in, failure, need, of_size
+from RattleMini.Data use descriptor_datum, static_datum, table_datum
+from RattleMini.Item use Item, Places, descriptor_item, function_item, routine_item, static_item, table_item
+from RattleMini.Source use Source
+from Solana.Control use compiled
+from Solana.Platform use routine_code
+from std.Bool use true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+
+pub data Part : Type 0 where
+  bits : (size number : ℕ) → Part
+  names : Item → Part  -- the next instruction loads its address
+  bytes : List ℕ → Part
+  fill : (size : ℕ) → Part
+  points : Item → (addend : ℕ) → Part
+  aligned : ℕ → Part
+  missing : Part
+
+abbrev pub anywhere : Places
+anywhere _ = some 0
+
+parts_before : Code → List Part → List Part
+parts_before (of_size size (bytes_in n)) rest = bits size n ∷ rest
+parts_before (of_size _ (both a b)) rest = parts_before a (parts_before b rest)
+parts_before (of_size _ (need item)) rest = names item ∷ rest
+parts_before (of_size _ failure) rest = missing ∷ rest
+
+of_chunks : List Chunk → List Part
+of_chunks [] = []
+of_chunks (literal all ∷ rest) = bytes all ∷ of_chunks rest
+of_chunks (zeros size ∷ rest) = fill size ∷ of_chunks rest
+of_chunks (pointer item addend ∷ rest) = points item addend ∷ of_chunks rest
+
+of_datum : Option Datum → List Part
+of_datum (some it) = aligned it.align ∷ of_chunks it.chunks
+of_datum none = [ missing ]
+
+mod _ (source : Source) where
+  pub show : Item → List Part
+  show (function_item it) =
+      parts_before (compiled source.declarations anywhere (source.functions it.id) it) []
+  show (descriptor_item it) = of_datum (some (descriptor_datum it))
+  show (table_item it) = of_datum (table_datum source.declarations it)
+  show (static_item id) =
+      of_datum (bind (source.statics id) (static_datum source.declarations (λ _. true) anywhere))
+  show (routine_item routine) = elim (routine_code routine) [
+    | some code ↦ parts_before code []
+    | none ↦ [ missing ]
+  ]
+  show _ = [ missing ]

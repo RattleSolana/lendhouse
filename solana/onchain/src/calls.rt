@@ -1,0 +1,226 @@
+//! The calls of Solana that a program makes. `specs/Calls.antt` has each of them, byte by byte.
+
+use crate::input::{number, Place};
+use crate::{ask, read};
+use accounts::bytes::Key;
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌, ◌<◌, ◌^◌, ℕ };
+ghost {
+  from Rattle.onchain.specs.Calls use
+    AllFine, CLOCK as CLOCK_HASH, CREATE as CREATE_HASH, FIND as FIND_HASH, INVOKE as INVOKE_HASH, IsAddress, Payable, SYSVAR as SYSVAR_HASH,
+    clock_words, create_words, find_words, flags as flags_of, found, invoke_words, restart_words, vault_name as vault_name_of
+};
+ghost { from Rattle.onchain.specs.Shown use shown_payment };
+ghost { from Rattle.onchain.specs.Steps use Always, Leads, asking };
+ghost { from Rattle.onchain.specs.World use HEAP, number as number_at, read as read_from };
+ghost { from Rattle.std.specs.System.Io use Own };
+ghost { from solana.Bytes use bytes-of as bytes_of };
+ghost { from native.List use length };
+ghost { from std.List use [], ◌∷◌ };
+
+/// The start of the heap, where what is sent for a call stands
+const SPACE: usize = 0x3_0000_0000;
+/// The time is before 1970
+pub const NO_TIME: u64 = 252;
+
+/// The first five bytes are the first seed of a vault's authority.
+const VAULT: [u8; 8] = [118, 97, 117, 108, 116, 0, 0, 0];
+
+/// `SysvarLastRestartS1ot1111111111111111111111`
+const LAST_RESTART: [[u8; 8]; 4] = [
+    [6, 167, 213, 23, 25, 6, 221, 225],
+    [205, 63, 148, 125, 202, 180, 200, 244],
+    [244, 245, 27, 173, 15, 152, 19, 184],
+    [0, 210, 137, 71, 31, 192, 0, 0],
+];
+
+fn word(n: usize) -> [u8; 8]
+    ensures { result ≡ bytes_of 8 n }
+{
+    (n as u64).to_le_bytes()
+}
+
+pub(crate) fn flags(first: bool, second: bool, third: bool) -> [u8; 8]
+    ensures { result ≡ flags_of first second third }
+{
+    [first as u8, second as u8, third as u8, 0, 0, 0, 0, 0]
+}
+
+fn vault_name(bump: u8) -> [u8; 8]
+    ensures { result ≡ vault_name_of bump }
+{
+    [VAULT[0], VAULT[1], VAULT[2], VAULT[3], VAULT[4], bump, 0, 0]
+}
+
+/// The token program's instruction `Transfer`
+fn transfer(amount: u64) -> [u8; 9]
+    ensures { result ≡ 3 ∷ bytes_of 8 amount }
+{
+    let bytes = amount.to_le_bytes();
+    [3, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]
+}
+
+/// The slot, and the time in seconds since 1970
+pub fn clock() -> Result<(u64, u64), u64>
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures io {
+        AllFine io.new
+        × ((r : ℕ × ℕ) → result ≡ Ok r
+          → Leads io.old io.new (asking CLOCK_HASH clock_words)
+            (λ answers s.
+              (r.0 ≡ number_at (answers (length s.asked)) (HEAP + 40))
+              × (r.1 ≡ number_at (answers (length s.asked)) (HEAP + 72))
+              × (r.1 < 2 ^ 63)))
+    }
+{
+    ask(3580583913, &[word(SPACE + 40), word(0), word(0), word(0)], &word(0))?;
+    let slot = number(SPACE + 40)?;
+    let seconds = number(SPACE + 72)?;
+    if seconds < 1 << 63 { Ok((slot, seconds)) } else { Err(NO_TIME) }
+}
+
+/// The slot of Solana's last restart, or 0 if there was none
+pub fn last_restart() -> Result<u64, u64>
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures io {
+        AllFine io.new
+        × ((n : ℕ) → result ≡ Ok n
+          → Leads io.old io.new (asking SYSVAR_HASH restart_words)
+            (λ answers s. n ≡ number_at (answers (length s.asked)) (HEAP + 72)))
+    }
+{
+    let words = [
+        word(SPACE + 40), word(SPACE + 72), word(0), word(8), word(0),
+        LAST_RESTART[0], LAST_RESTART[1], LAST_RESTART[2],
+    ];
+    ask(331461893, &words, &LAST_RESTART[3])?;
+    number(SPACE + 72)
+}
+
+/// The address of the program for the seeds "vault", the key at `asset` and the bump. If there is none, then this
+/// doesn't return.
+pub fn vault_authority(asset: usize, program: usize, bump: u8) -> Result<Key, u64>
+    requires { IsAddress asset × IsAddress program }
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures io {
+        AllFine io.new
+        × ((k : _) → result ≡ Ok k
+          → Leads io.old io.new (asking CREATE_HASH (create_words asset program bump))
+            (λ answers s. k ≡ read_from (answers (length s.asked)) 32 (HEAP + 96)))
+    }
+{
+    let words = [
+        word(SPACE + 40), word(3), word(program), word(SPACE + 96), word(0),
+        word(SPACE + 88), word(5), word(asset), word(32), word(SPACE + 93), word(1),
+    ];
+    ask(2474062396, &words, &vault_name(bump))?;
+    let mut key = [0; 32];
+    read(SPACE + 96, &mut key)?;
+    Ok(key)
+}
+
+/// The address of the program, with the highest bump that gives one, and that, for up to three seeds: the first `long`
+/// bytes of `name`, the key at `first`, and if `both` the key at `second`. If there is none, then this doesn't return.
+pub fn find(name: &[u8; 8], long: usize, first: usize, second: usize, both: bool, program: usize) -> Result<(Key, u8), u64>
+    requires { long ≤ 8 × IsAddress first × IsAddress second × IsAddress program }
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures io {
+        AllFine io.new
+        × ((r : _) → result ≡ Ok r
+          → Leads io.old io.new (asking FIND_HASH (find_words name.now long first second both program))
+            (λ answers s. r ≡ found (answers (length s.asked))))
+    }
+{
+    let words = [
+        word(SPACE + 40), word(3), word(program), word(SPACE + 96), word(SPACE + 128),
+        word(SPACE + 88), word(long), word(first), word(32), word(second), word(if both { 32 } else { 0 }),
+    ];
+    ask(1213221432, &words, name)?;
+    let (mut key, mut bump) = ([0; 32], [0]);
+    read(SPACE + 96, &mut key)?;
+    read(SPACE + 128, &mut bump)?;
+    Ok((key, bump[0]))
+}
+
+/// A payment to ask the token program for. If `signs`, the program signs for the address of the seeds "vault", the key
+/// at `asset` and the bump.
+#[derive(Clone, Copy)]
+pub struct Payment {
+    pub tokens: Place,
+    pub from: Place,
+    pub to: Place,
+    pub authority: Place,
+    pub amount: u64,
+    pub signs: bool,
+    pub asset: usize,
+    pub bump: u8,
+}
+
+/// Has the token program do it. If that fails, then this doesn't return.
+pub fn pay(p: &Payment) -> Result<(), u64>
+    requires { Payable (shown_payment p.now) }
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures io { AllFine io.new × Leads io.old io.new (asking INVOKE_HASH (invoke_words (shown_payment p.now))) Always }
+{
+    let words = [
+        word(SPACE + 40),
+        word(SPACE + 128),
+        word(4),
+        word(if p.signs { SPACE + 400 } else { 0 }),
+        word(p.signs as usize),
+        word(p.tokens.start + 8),
+        word(SPACE + 80),
+        word(3),
+        word(SPACE + 424),
+        word(9),
+        word(p.from.start + 8),
+        flags(true, false, false),
+        word(p.to.start + 8),
+        flags(true, false, false),
+        word(p.authority.start + 8),
+        flags(false, true, false),
+        word(p.from.start + 8),
+        word(p.from.start + 72),
+        word(p.from.long),
+        word(p.from.start + 88),
+        word(p.from.start + 40),
+        word(0),
+        flags(p.from.signer, p.from.writable, p.from.runs),
+        word(p.to.start + 8),
+        word(p.to.start + 72),
+        word(p.to.long),
+        word(p.to.start + 88),
+        word(p.to.start + 40),
+        word(0),
+        flags(p.to.signer, p.to.writable, p.to.runs),
+        word(p.authority.start + 8),
+        word(p.authority.start + 72),
+        word(p.authority.long),
+        word(p.authority.start + 88),
+        word(p.authority.start + 40),
+        word(0),
+        flags(p.authority.signer, p.authority.writable, p.authority.runs),
+        word(p.tokens.start + 8),
+        word(p.tokens.start + 72),
+        word(p.tokens.long),
+        word(p.tokens.start + 88),
+        word(p.tokens.start + 40),
+        word(0),
+        flags(p.tokens.signer, p.tokens.writable, p.tokens.runs),
+        word(SPACE + 416),
+        word(5),
+        word(p.asset),
+        word(32),
+        word(SPACE + 421),
+        word(1),
+        word(SPACE + 352),
+        word(3),
+        vault_name(p.bump),
+    ];
+    ask(2720767109, &words, &transfer(p.amount))
+}

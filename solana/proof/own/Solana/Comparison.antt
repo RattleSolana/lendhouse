@@ -1,0 +1,328 @@
+-- Parts of this are Rattle's, from its bootstrap/proof/src/Machine/X64/Comparison.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- Comparing bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits8
+from Rattle.assembler.specs.Lemmas.Bytes use load-one
+from Rattle.assembler.specs.Machine use load, negate, wrap
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMiniProof.Machine.Meaning use AllIn, compared
+from RattleMiniProof.Machine.Placed use At, first_of, past, rest_of, size_of-join, size_of-nothing
+from RattleMiniProof.Solana.Instructions use
+    back_size_is, if_size_is, jump_size_is, load_size_is, plain_size, step_alu, step_back, step_if,
+    step_jump, step_load
+from RattleMiniProof.Solana.Running use
+    From, Goal, Linked, Runner, World, assume_valid, may_read, same_address, same_core
+from RattleMiniProof.Solana.Station use Changed, Runs, changed_then, sets, then_sets
+from RattleMiniProof.Solana.Steps use readable_is_low
+from Solana.Evaluate use comparison
+use Solana.Isa as I
+from Solana.Isa use Reg, concat, num, over, reg
+from SolanaMachine.Machine use Core, set_register
+from native.Bool use ltb
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub SameOn : (start count : ℕ) (a b : ℕ → ℕ) → Type 0
+SameOn start count a b =
+    (address : ℕ) → start ≤ address → address < start + count → a address ≡ b address
+
+-- ---- What `compared` does with one byte
+
+mod _ (count left right : ℕ) (bytes : ℕ → ℕ) where
+  is_below :
+      ltb (bytes left) (bytes right) ≡ true → compared (suc count) left right bytes ≡ 2 ^ 64 - 1
+  unfolding compared
+  is_below holds = rw holds refl
+
+  is_above :
+      ltb (bytes left) (bytes right) ≡ false
+      → ltb (bytes right) (bytes left) ≡ true
+      → compared (suc count) left right bytes ≡ 1
+  unfolding compared
+  is_above first second = rw (first, second) refl
+
+  is_same : bytes left ≡ bytes right
+      → compared (suc count) left right bytes ≡ compared count (left + 1) (right + 1) bytes
+  unfolding compared
+  is_same same =
+      let first : ltb (bytes left) (bytes right) ≡ false = grind_qf only same in
+      let second : ltb (bytes right) (bytes left) ≡ false = grind_qf only same in
+      rw (first, second) refl
+
+is_empty : (left right : ℕ) (bytes : ℕ → ℕ) → compared 0 left right bytes ≡ 0
+unfolding compared
+is_empty _ _ _ = refl
+
+-- ---- The parts of the code
+
+mod _ (a : Reg) where
+  abbrev b : Reg
+  b = suc a
+
+  abbrev c : Reg
+  c = suc (suc a)
+
+  abbrev x : Reg
+  x = suc (suc (suc a))
+
+  abbrev next : Code
+  next = concat [ I.alu I.add a 1, I.alu I.add b 1, I.alu I.sub c 1 ]
+
+  abbrev differs : Code
+  differs = concat [
+    I.alu I.mov a 1, I.jump_if I.gt x (reg 0) 16, I.alu I.mov a 0, I.alu I.sub a 1
+  ]
+
+  abbrev check : Code
+  check = I.jump_if I.ne x (reg 0) (size_of next + I.jump_size)
+
+  abbrev turn : Code
+  turn = I.load Bits8 x (over a 0) ++ (I.load Bits8 0 (over b 0) ++ (check ++ next))
+
+  abbrev ends : Code
+  ends = I.alu I.mov a 0 ++ I.jump (size_of turn + I.jump_size + size_of differs)
+
+  abbrev start : Code
+  start = I.jump_if I.ne c (num 0) (size_of ends) ++ ends
+
+  abbrev back : Code
+  back = I.jump_back (size_of start + size_of turn + I.jump_size)
+
+  is_code : comparison a b c ≡ start ++ (turn ++ (back ++ differs))
+  unfolding comparison
+  is_code = refl
+
+  sizes : {text : _} {from : ℕ}
+      → At text (comparison a b c) from
+      → (size_of next ≡ 24)
+        × (size_of ends ≡ 16)
+        × (size_of start ≡ 24)
+        × (size_of turn ≡ 48)
+        × (size_of back ≡ 8)
+        × (size_of differs ≡ 32)
+        × (size_of (comparison a b c) ≡ 112)
+  unfolding comparison
+  sizes at =
+      let in_start = first_of at in
+      let in_ends = rest_of in_start in
+      let in_turn = first_of (rest_of at) in
+      let after_load = rest_of in_turn in
+      let in_check = rest_of after_load in
+      let in_next = rest_of in_check in
+      let next_two = rest_of in_next in
+      let in_back = first_of (rest_of (rest_of at)) in
+      let in_differs = rest_of (rest_of (rest_of at)) in
+      let differs_two = rest_of in_differs in
+      let differs_three = rest_of differs_two in
+      let differs_four = rest_of differs_three in
+      let next_is : size_of next ≡ 24 =
+        omega only (size_of-join (I.alu I.add a 1) (concat [ I.alu I.add b 1, I.alu I.sub c 1 ]),
+          size_of-join (I.alu I.add b 1) (concat [ I.alu I.sub c 1 ]),
+          size_of-join (I.alu I.sub c 1) (concat []), size_of-nothing,
+          plain_size I.add a 1 (first_of in_next), plain_size I.add b 1 (first_of next_two),
+          plain_size I.sub c 1 (first_of (rest_of next_two))) in
+      let ends_is : size_of ends ≡ 16 =
+        omega only (
+          size_of-join (I.alu I.mov a 0) (I.jump (size_of turn + I.jump_size + size_of differs)),
+          plain_size I.mov a 0 (first_of in_ends), jump_size_is _ (rest_of in_ends)) in
+      let start_is : size_of start ≡ 24 =
+        omega only (ends_is, size_of-join (I.jump_if I.ne c (num 0) (size_of ends)) ends,
+          if_size_is I.ne c (num 0) _ (first_of in_start)) in
+      let turn_is : size_of turn ≡ 48 =
+        omega only (next_is,
+          size_of-join (I.load Bits8 x (over a 0)) (I.load Bits8 0 (over b 0) ++ (check ++ next)),
+          size_of-join (I.load Bits8 0 (over b 0)) (check ++ next), size_of-join check next,
+          load_size_is Bits8 x (over a 0) (first_of in_turn),
+          load_size_is Bits8 0 (over b 0) (first_of after_load),
+          if_size_is I.ne x (reg 0) _ (first_of in_check)) in
+      let back_is : size_of back ≡ 8 = back_size_is _ in_back in
+      let differs_is : size_of differs ≡ 32 =
+        omega only (
+          size_of-join (I.alu I.mov a 1)
+            (concat [ I.jump_if I.gt x (reg 0) 16, I.alu I.mov a 0, I.alu I.sub a 1 ]),
+          size_of-join (I.jump_if I.gt x (reg 0) 16)
+            (concat [ I.alu I.mov a 0, I.alu I.sub a 1 ]),
+          size_of-join (I.alu I.mov a 0) (concat [ I.alu I.sub a 1 ]),
+          size_of-join (I.alu I.sub a 1) (concat []), size_of-nothing,
+          plain_size I.mov a 1 (first_of in_differs), if_size_is I.gt x (reg 0) 16 (first_of differs_two),
+          plain_size I.mov a 0 (first_of differs_three),
+          plain_size I.sub a 1 (first_of differs_four)) in
+      (next_is, ends_is, start_is, turn_is, back_is, differs_is,
+        omega only (start_is, turn_is, back_is, differs_is, size_of-join start (turn ++ (back ++ differs)),
+          size_of-join turn (back ++ differs), size_of-join back differs))
+
+-- ---- Running it
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) {w : World runner}
+    (pointer depth : ℕ) (a : Reg) (inside : (0 < a) × (a ≤ 4)) {from : ℕ}
+    (at : At linked.text (comparison a (suc a) (suc (suc a))) from) where
+  abbrev end : ℕ
+  end = past (comparison a (suc a) (suc (suc a))) from
+
+  -- With both bytes at hand, which differ
+  tells : (t : Core) (m n : ℕ)
+      → t.register (suc (suc (suc a))) ≡ m
+      → t.register 0 ≡ n
+      → (ltb m n ≡ true → From goal w end (set_register a (2 ^ 64 - 1) (set_register a 0 (set_register a 1 t))))
+      → (ltb n m ≡ true → From goal w end (set_register a 1 t))
+      → ¬ (m ≡ n)
+      → From goal w (past (back a) (past (turn a) (past (start a) from))) t
+  unfolding comparison
+  tells t m n is_m is_n below above apart =
+      let code = rest_of (rest_of (rest_of at)) in
+      let two = rest_of code in
+      let three = rest_of two in
+      let four = rest_of three in
+      let all = sizes a at in
+      let one_size = plain_size I.mov a 1 (first_of code) in
+      let two_size = if_size_is I.gt (suc (suc (suc a))) (reg 0) 16 (first_of two) in
+      let three_size = plain_size I.mov a 0 (first_of three) in
+      let four_size = plain_size I.sub a 1 (first_of four) in
+      let same_m : (set_register a 1 t).register (suc (suc (suc a))) ≡ m = grind_qf only is_m in
+      let same_n : (set_register a 1 t).register 0 ≡ n = grind_qf only (is_n, inside) in
+      let t0 = set_register a 0 (set_register a 1 t) in
+      let is_less : 2 ^ 64 - 1 ≡ wrap (t0.register a + negate 1) = grind_qf in
+      step_alu I.mov a 1 (first_of code) (omega only inside) refl (
+        step_if I.gt (suc (suc (suc a))) (reg 0) 16 end (first_of two) (omega only inside, omega)
+          (omega only (all, one_size, two_size))
+          (λ holds. above (grind_qf only (holds, same_m, same_n)))
+          λ fails.
+            step_alu I.mov a 0 (first_of three) (omega only inside) refl (
+              step_alu I.sub a 1 (first_of four) (omega only inside) refl (
+                same_address (omega only (all, one_size, two_size, three_size, four_size))
+                  (same_core (λ i. set_register a (is_less i) t0) (below (grind_qf only (fails, apart, same_m, same_n)))))))
+
+  -- The registers at the start of a turn
+  Has : (n left right : ℕ) (t : Core) → Type 0
+  Has n left right t =
+      (t.register a ≡ left) × (t.register (suc a) ≡ right) × (t.register (suc (suc a)) ≡ n)
+
+  mod _ (bytes : ℕ → ℕ) where
+    loop : (n left right : ℕ) (t : Core)
+        → Has n left right t
+        → n < 2 ^ 64
+        → (AllIn (may_read w) left n) × (AllIn (may_read w) right n)
+        → (SameOn left n t.bytes bytes) × (SameOn right n t.bytes bytes)
+        → ((u : Core)
+            → u.register a ≡ compared n left right bytes
+            → Changed pointer depth a t u
+            → From goal w end u)
+        → From goal w from t
+    unfolding Has comparison
+    loop zero left right t has _ _ _ rest =
+        let all = sizes a at in
+        let in_start = first_of at in
+        let in_ends = rest_of in_start in
+        let first_size = if_size_is I.ne (suc (suc a)) (num 0) _ (first_of in_start) in
+        let move_size = plain_size I.mov a 0 (first_of in_ends) in
+        let jump_size = jump_size_is _ (rest_of in_ends) in
+        step_if I.ne (suc (suc a)) (num 0) _ _ (first_of in_start) (omega only inside, tt) refl
+          (λ holds. absurd (grind_qf only (holds, has)))
+          λ _.
+            step_alu I.mov a 0 (first_of in_ends) (omega only inside) refl (
+              step_jump _ end (rest_of in_ends) (omega only (all, first_size, move_size, jump_size)) (
+                rest _ (grind_qf only (is_empty left right bytes))
+                  (sets a 0 t (omega only inside))))
+    loop (suc n) left right t has fits (reads_left, reads_right) (same_left, same_right) rest =
+        assume_valid λ valid.
+          let all = sizes a at in
+          let first_size = if_size_is I.ne (suc (suc a)) (num 0) _ (first_of (first_of at)) in
+          let in_turn = first_of (rest_of at) in
+          let after_load = rest_of in_turn in
+          let in_check = rest_of after_load in
+          let in_next = rest_of in_check in
+          let next_two = rest_of in_next in
+          let load_size = load_size_is Bits8 (suc (suc (suc a))) (over a 0) (first_of in_turn) in
+          let other_size = load_size_is Bits8 0 (over (suc a) 0) (first_of after_load) in
+          let check_size = if_size_is I.ne (suc (suc (suc a))) (reg 0) _ (first_of in_check) in
+          let can_left = reads_left left (omega only) (omega only) in
+          let can_right = reads_right right (omega only) (omega only) in
+          let is_byte = valid.well_formed.has_bytes in
+          let low_left = readable_is_low w valid.well_formed left can_left in
+          let low_right = readable_is_low w valid.well_formed right can_right in
+          let t1 = set_register (suc (suc (suc a))) (load 1 (wrap (t.register a + 0)) t.bytes) t in
+          let t2 = set_register 0 (load 1 (wrap (t1.register (suc a) + 0)) t.bytes) t1 in
+          let at_left : wrap (t.register a + 0) ≡ left = omega only (has, low_left) in
+          let still_right : t1.register (suc a) ≡ right = grind_qf only has in
+          let at_right : wrap (t1.register (suc a) + 0) ≡ right = omega only (still_right, low_right) in
+          let is_m : load 1 (wrap (t.register a + 0)) t.bytes ≡ bytes left =
+            ap (λ k. load 1 k t.bytes) at_left ∙ load-one left t.bytes
+            ∙ omega only (is_byte left, same_left left (omega only) (omega only)) in
+          let is_n : load 1 (wrap (t1.register (suc a) + 0)) t.bytes ≡ bytes right =
+            ap (λ k. load 1 k t.bytes) at_right ∙ load-one right t.bytes
+            ∙ omega only (is_byte right, same_right right (omega only) (omega only)) in
+          let has_m : t2.register (suc (suc (suc a))) ≡ bytes left = grind_qf only is_m in
+          let has_n : t2.register 0 ≡ bytes right = grind_qf only is_n in
+          let changed : Changed pointer depth a t t2 =
+            then_sets 0 _ (sets (suc (suc (suc a))) _ t (omega only inside)) (omega only) in
+          step_if I.ne (suc (suc a)) (num 0) _ (past (start a) from) (first_of (first_of at))
+            (omega only inside, tt) (omega only (all, first_size))
+            (λ _.
+              step_load Bits8 (suc (suc (suc a))) (over a 0) (first_of in_turn)
+                (omega only inside, omega only inside)
+                (λ k low high. subst (λ m. may_read w m ≡ true) (omega only (at_left, low, high)) can_left) (
+                step_load Bits8 0 (over (suc a) 0) (first_of after_load) (omega, omega only inside)
+                  (λ k low high. subst (λ m. may_read w m ≡ true) (omega only (at_right, low, high)) can_right) (
+                  step_if I.ne (suc (suc (suc a))) (reg 0) _
+                    (past (back a) (past (turn a) (past (start a) from))) (first_of in_check)
+                    (omega only inside, omega) (omega only (all, load_size, other_size, check_size))
+                    (λ holds.
+                      let apart : ¬ (bytes left ≡ bytes right) =
+                        λ same. grind_qf only (holds, has_m, has_n, same) in
+                      tells t2 _ _ has_m has_n
+                        (λ below.
+                          rest _ (grind_qf only (is_below n left right bytes below))
+                            (then_sets a _
+                              (then_sets a _ (then_sets a _ changed (omega only inside)) (omega only inside))
+                              (omega only inside)))
+                        (λ above.
+                          rest _
+                            (grind_qf only (is_above n left right bytes (grind_qf only above) above))
+                            (then_sets a _ changed (omega only inside)))
+                        apart)
+                    λ fails.
+                      let same : bytes left ≡ bytes right = grind_qf only (fails, has_m, has_n) in
+                      let t3 = set_register a (wrap (t2.register a + 1)) t2 in
+                      let t4 = set_register (suc a) (wrap (t3.register (suc a) + 1)) t3 in
+                      let t5 = set_register (suc (suc a)) (wrap (t4.register (suc (suc a)) + negate 1)) t4 in
+                      step_alu I.add a 1 (first_of in_next) (omega only inside) refl (
+                        step_alu I.add (suc a) 1 (first_of next_two) (omega only inside) refl (
+                          step_alu I.sub (suc (suc a)) 1 (first_of (rest_of next_two))
+                            (omega only inside) refl (
+                            same_address (omega only (all, plain_size I.add a 1 (first_of in_next),
+                              plain_size I.add (suc a) 1 (first_of next_two),
+                              plain_size I.sub (suc (suc a)) 1 (first_of (rest_of next_two)),
+                              load_size, other_size, check_size)) (
+                              step_back _ from (first_of (rest_of (rest_of at))) (omega only all) (
+                                loop n (left + 1) (right + 1) t5
+                                  (grind_qf only (has, low_left, inside), grind_qf only (has, low_right, inside),
+                                    grind_qf only (has, fits, inside))
+                                  (omega only fits)
+                                  (λ k low high. reads_left k (omega only low) (omega only high),
+                                    λ k low high. reads_right k (omega only low) (omega only high))
+                                  (λ k low high. same_left k (omega only low) (omega only high),
+                                    λ k low high. same_right k (omega only low) (omega only high))
+                                  λ u is_it later.
+                                    rest u (is_it ∙ sym (is_same n left right bytes same))
+                                      (changed_then {deeper = depth} {higher = a} (omega only)
+                                        (then_sets _ _
+                                          (then_sets _ _ (then_sets a _ changed (omega only inside))
+                                            (omega only inside))
+                                          (omega only inside))
+                                        later)))))))))
+            λ fails. absurd (grind_qf only (fails, has))
+
+    pub comparison_runs : (n left right : ℕ) (t : Core)
+        → (t.register a ≡ left) × (t.register (suc a) ≡ right) × (t.register (suc (suc a)) ≡ n)
+        → n < 2 ^ 64
+        → (AllIn (may_read w) left n) × (AllIn (may_read w) right n)
+        → (SameOn left n t.bytes bytes) × (SameOn right n t.bytes bytes)
+        → Runs goal w (comparison a (suc a) (suc (suc a))) from t λ u.
+          (u.register a ≡ compared n left right bytes) × Changed pointer depth a t u
+    unfolding Has
+    comparison_runs n left right t has small reads same rest =
+        loop n left right t has small reads same λ u is changed. rest u (is, changed)

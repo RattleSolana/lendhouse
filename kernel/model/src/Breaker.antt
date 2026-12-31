@@ -1,0 +1,302 @@
+-- The circuit breaker of a price, section 6 of docs/kernel.md: when a published price counts
+-- as settled, and what that says about it.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use leb, ltb
+from native.Nat use le_refl
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Spec use BPS
+
+-- What is kept of an asset's price. `band` is in basis points, and `steady` in seconds.
+pub record Track : Type 0 where
+  pub low : ℕ
+  pub high : ℕ
+  pub time : ℕ
+  pub settled : Bool
+  pub refLow : ℕ
+  pub refHigh : ℕ
+  pub refTime : ℕ
+  pub band : ℕ
+  pub steady : ℕ
+
+abbrev pub apart : (band a b : ℕ) → Bool
+apart band a b = ltb (a * (BPS + band)) (b * BPS) || ltb (b * (BPS + band)) (a * BPS)
+
+abbrev pub jumps : Track → (low high : ℕ) → Bool
+jumps t low high = apart t.band low t.refLow || apart t.band high t.refHigh
+
+-- What is kept after a publication
+unfoldable pub track : Track → (low high time : ℕ) → Track
+track t low high time =
+    cond (jumps t low high)
+      (record t { low = low; high = high; time = time; settled = leb t.steady 0; refLow = low; refHigh = high; refTime = time })
+      (cond (leb t.steady (time - t.refTime))
+        (record t { low = low; high = high; time = time; settled = true; refLow = low; refHigh = high; refTime = time })
+        (record t { low = low; high = high; time = time }))
+
+-- What is kept at the start: the first publication is a jump.
+abbrev pub untracked : (band steady : ℕ) → Track
+untracked band steady = record {
+  low = 0;
+  high = 0;
+  time = 0;
+  settled = false;
+  refLow = 0;
+  refHigh = 0;
+  refTime = 0;
+  band = band;
+  steady = steady;
+}
+
+-- That neither of two prices is more than `band` above the other
+abbrev pub Near : (band a b : ℕ) → Type 0
+Near band a b = (a * BPS ≤ b * (BPS + band)) × (b * BPS ≤ a * (BPS + band))
+
+near_same : (band a : ℕ) → Near band a a
+near_same band a = (grind, grind)
+
+not_apart : (band a b : ℕ) → apart band a b ≡ false → Near band a b
+not_apart band a b h = (grind_qf h, grind_qf h)
+
+abbrev pub NearRef : Track → Type 0
+NearRef t = Near t.band t.low t.refLow × Near t.band t.high t.refHigh
+
+-- The three ways of a publication
+pub data Went (t : Track) (low high time : ℕ) (t' : Track) : Type 0 where
+  jumped :
+      jumps t low high ≡ true
+      → t' ≡ record t {
+        low = low;
+        high = high;
+        time = time;
+        settled = leb t.steady 0;
+        refLow = low;
+        refHigh = high;
+        refTime = time;
+      }
+      → Went t low high time t'
+  settles :
+      NearRef (record t { low = low; high = high })
+      → t.steady ≤ time - t.refTime
+      → t' ≡ record t { low = low; high = high; time = time; settled = true; refLow = low; refHigh = high; refTime = time }
+      → Went t low high time t'
+  stays :
+      NearRef (record t { low = low; high = high })
+      → t' ≡ record t { low = low; high = high; time = time }
+      → Went t low high time t'
+
+pub went : (t : Track) (low high time : ℕ) → Went t low high time (track t low high time)
+unfolding track
+went t low high time = go (jumps t low high) (leb t.steady (time - t.refTime)) refl refl
+  where
+    near : jumps t low high ≡ false → NearRef (record t { low = low; high = high })
+    near h = (not_apart t.band low t.refLow (grind_qf h), not_apart t.band high t.refHigh (grind_qf h))
+
+    go : (j s : Bool)
+        → jumps t low high ≡ j
+        → leb t.steady (time - t.refTime) ≡ s
+        → Went t low high time (track t low high time)
+    go true s hj hs = jumped hj (rw hj refl)
+    go false true hj hs = settles (near hj) (grind_qf hs) (rw (hj, hs) refl)
+    go false false hj hs = stays (near hj) (rw (hj, hs) refl)
+
+-- What publications can make of it: `b` is `a`, or comes after it.
+pub data Since (a : Track) : Track → Type 0 where
+  unchanged : Since a a
+  published : {t : Track} → Since a t → (low high time : ℕ) → t.time ≤ time → Since a (track t low high time)
+
+record Kept (a b : Track) : Type 0 where
+  band : b.band ≡ a.band
+  steady : b.steady ≡ a.steady
+  time : a.time ≤ b.time
+
+track_kept : (t : Track) (low high time : ℕ) → t.time ≤ time → Kept t (track t low high time)
+track_kept t low high time le = elim (went t low high time) [
+  | jumped _ e ↦ rw e (record { band = refl; steady = refl; time = le })
+  | settles _ _ e ↦ rw e (record { band = refl; steady = refl; time = le })
+  | stays _ e ↦ rw e (record { band = refl; steady = refl; time = le })
+]
+
+kept : {a b : Track} → Since a b → Kept a b
+kept unchanged = record { band = refl; steady = refl; time = le_refl _ }
+kept (published {t} s low high time le) =
+    let K = kept s in
+    let L = track_kept t low high time le in
+    record { band = L.band ∙ K.band; steady = L.steady ∙ K.steady; time = omega (K.time, L.time) }
+
+-- After a jump at `at`: long enough ago, or not settled
+abbrev Waits : ℕ → Track → Type 0
+Waits at t = (at + t.steady ≤ t.time) ⊎ ((t.settled ≡ false) × (at ≤ t.refTime))
+
+jump_leaves : (t : Track) (low high time : ℕ) → jumps t low high ≡ true → Waits time (track t low high time)
+unfolding track
+jump_leaves t low high time h = rw h (go (leb t.steady 0) refl)
+  where
+    go : (c : Bool)
+        → leb t.steady 0 ≡ c
+        → (time + t.steady ≤ time) ⊎ ((c ≡ false) × (time ≤ time))
+    go true e = let none : t.steady ≤ 0 = grind_qf e in inl (omega none)
+    go false e = inr (refl, le_refl _)
+
+waits_on : (at : ℕ) (t : Track) (low high time : ℕ)
+    → t.time ≤ time
+    → at ≤ t.time
+    → Waits at t
+    → Waits at (track t low high time)
+waits_on at t low high time le past W = elim W [
+  | inl long ↦ let K = track_kept t low high time le in inl (rw K.steady (omega (long, K.time)))
+  | inr off ↦ let no = off.0 in let since = off.1 in elim (went t low high time) [
+      | jumped h _ ↦ elim (jump_leaves t low high time h) [
+          | inl far ↦ inl (omega (far, le, past))
+          | inr p ↦ inr (p.0, omega (p.1, le, past))
+        ]
+      | settles _ far e ↦ inl (rw e (omega (far, since)))
+      | stays _ e ↦ inr (rw e (no, since))
+    ]
+]
+
+waiting : (at : ℕ) {a b : Track} → Since a b → at ≤ a.time → Waits at a → Waits at b
+waiting at unchanged past W = W
+waiting at (published {t} s low high time le) past W =
+    waits_on at t low high time le (omega (past, (kept s).time)) (waiting at s past W)
+
+pub time_of : (t : Track) (low high time : ℕ) → (track t low high time).time ≡ time
+time_of t low high time = elim (went t low high time) [
+  | jumped _ e ↦ rw e refl
+  | settles _ _ e ↦ rw e refl
+  | stays _ e ↦ rw e refl
+]
+
+-- Property 15: after a jump, whoever wants to use a price needs one that was observed `steady` seconds later.
+pub settled_since : (t : Track) (low high time : ℕ) {b : Track}
+    → jumps t low high ≡ true
+    → Since (track t low high time) b
+    → b.settled ≡ true
+    → time + b.steady ≤ b.time
+settled_since t low high time {b} h s on =
+    elim (waiting time s (rw (time_of t low high time) (le_refl _)) (jump_leaves t low high time h)) [
+      | inl far ↦ far
+      | inr p ↦ absurd (grind_qf (p.0, on))
+    ]
+
+near_ref : (t : Track) (low high time : ℕ) → NearRef (track t low high time)
+near_ref t low high time = elim (went t low high time) [
+  | jumped _ e ↦ rw e (near_same t.band low, near_same t.band high)
+  | settles _ _ e ↦ rw e (near_same t.band low, near_same t.band high)
+  | stays N e ↦ rw e N
+]
+
+near_since : {a b : Track} → Since a b → NearRef a → NearRef b
+near_since unchanged N = N
+near_since (published {t} _ low high time _) _ = near_ref t low high time
+
+-- What `t` has to do with an earlier `a`: it is much later, or a price has jumped since, or its reference is that of
+-- `a`, or the next one.
+data After (a t : Track) : Type 0 where
+  later : a.time + a.steady ≤ t.time → After a t
+  jumpy : t.settled ≡ false → a.time ≤ t.refTime → After a t
+  same : t.refLow ≡ a.refLow → t.refHigh ≡ a.refHigh → After a t
+  next : Near a.band t.refLow a.refLow → Near a.band t.refHigh a.refHigh → a.time ≤ t.refTime → After a t
+
+after_on : {a t : Track} (low high time : ℕ) → Kept a t → t.time ≤ time → After a t → After a (track t low high time)
+after_on {a} {t} low high time K le A = elim (went t low high time) [
+  | jumped h _ ↦ elim (jump_leaves t low high time h) [
+      | inl far ↦ let L = track_kept t low high time le in later (omega (far, K.steady, L.steady, L.time, K.time))
+      | inr p ↦ jumpy p.0 (omega (p.1, le, K.time))
+    ]
+  | settles N far e ↦ elim A [
+      | later long ↦ later (omega (long, le, time_of t low high time))
+      | jumpy _ past ↦ later (omega (past, far, K.steady, time_of t low high time))
+      | same x y ↦ rw e (next (rw (sym K.band, sym x) N.0) (rw (sym K.band, sym y) N.1) (omega (K.time, le)))
+      | next _ _ past ↦ later (omega (past, far, K.steady, time_of t low high time))
+    ]
+  | stays _ e ↦ elim A [
+      | later long ↦ later (omega (long, le, time_of t low high time))
+      | jumpy off past ↦ rw e (jumpy off past)
+      | same x y ↦ rw e (same x y)
+      | next x y past ↦ rw e (next x y past)
+    ]
+]
+
+after : {a b : Track} → Since a b → After a b
+after unchanged = same refl refl
+after (published s low high time le) = after_on low high time (kept s) le (after s)
+
+-- Property 15: `a` and `b` are at most `n` times `band` apart.
+abbrev pub Within : (n band a b : ℕ) → Type 0
+Within n band a b = (a * BPS ^ n ≤ b * (BPS + band) ^ n) × (b * BPS ^ n ≤ a * (BPS + band) ^ n)
+
+le_mul : (a b c : ℕ) → a ≤ b → a * c ≤ b * c
+le_mul a b c h = grind h
+
+-- `a` to `b` to `c` to `d`
+three : (B K a b c d : ℕ) → a * B ≤ b * K → b * B ≤ c * K → c * B ≤ d * K → a * B ^ 3 ≤ d * K ^ 3
+three B K a b c d h1 h2 h3 =
+    let x : a * B * (B * B) ≤ b * K * (B * B) = le_mul (a * B) (b * K) (B * B) h1 in
+    let y : b * B * (K * B) ≤ c * K * (K * B) = le_mul (b * B) (c * K) (K * B) h2 in
+    let z : c * B * (K * K) ≤ d * K * (K * K) = le_mul (c * B) (d * K) (K * K) h3 in
+    let p : a * B ^ 3 ≡ a * B * (B * B) = grind in
+    let q : b * K * (B * B) ≡ b * B * (K * B) = grind in
+    let r : c * K * (K * B) ≡ c * B * (K * K) = grind in
+    let s : d * K * (K * K) ≡ d * K ^ 3 = grind in
+    omega (p, x, q, y, r, z, s)
+
+near_three : (band a b c d : ℕ) → Near band a b → Near band b c → Near band c d → Within 3 band a d
+near_three band a b c d x y z =
+    (three BPS (BPS + band) a b c d x.0 y.0 z.0, three BPS (BPS + band) d c b a z.1 y.1 x.1)
+
+near_flip : {band a b : ℕ} → Near band a b → Near band b a
+near_flip N = (N.1, N.0)
+
+-- Property 15: a settled quote differs little from every one that was observed less than `steady` seconds before it.
+settled_near : {a b : Track}
+    → NearRef a
+    → Since a b
+    → b.settled ≡ true
+    → b.time < a.time + a.steady
+    → Within 3 a.band a.low b.low × Within 3 a.band a.high b.high
+settled_near {a} {b} N s on soon =
+    let M : NearRef b = near_since s N in
+    let e = (kept s).band in
+    let to-low : Near a.band b.refLow b.low = rw (sym e) (near_flip M.0) in
+    let to-high : Near a.band b.refHigh b.high = rw (sym e) (near_flip M.1) in
+    elim (after s) [
+      | later long ↦ absurd (omega (long, soon))
+      | jumpy off _ ↦ absurd (grind_qf (off, on))
+      | same x y ↦
+        (near_three a.band a.low a.refLow b.refLow b.low N.0 (rw x (near_same a.band a.refLow)) to-low,
+          near_three a.band a.high a.refHigh b.refHigh b.high N.1 (rw y (near_same a.band a.refHigh)) to-high)
+      | next x y _ ↦
+        (near_three a.band a.low a.refLow b.refLow b.low N.0 (near_flip x) to-low,
+          near_three a.band a.high a.refHigh b.refHigh b.high N.1 (near_flip y) to-high)
+    ]
+
+record Shows (t : Track) (l h at : ℕ) (t' : Track) : Type 0 where
+  low : t'.low ≡ l
+  high : t'.high ≡ h
+  time : t'.time ≡ at
+  band : t'.band ≡ t.band
+  steady : t'.steady ≡ t.steady
+
+-- The same, of a quote that has been published
+pub published_near : (t : Track) (low high time : ℕ) {b : Track}
+    → Since (track t low high time) b
+    → b.settled ≡ true
+    → b.time < time + t.steady
+    → Within 3 t.band low b.low × Within 3 t.band high b.high
+published_near t low high time {b} s on soon =
+    let T : Shows t low high time (track t low high time) = shown in
+    let N = settled_near (near_ref t low high time) s on (rw (T.time, T.steady) soon) in
+    subst (λ n. Within 3 n low b.low × Within 3 n high b.high) T.band
+      (subst (λ l. Within 3 (track t low high time).band l b.low × Within 3 (track t low high time).band high b.high) T.low
+        (subst (λ h. Within 3 (track t low high time).band (track t low high time).low b.low
+            × Within 3 (track t low high time).band h b.high) T.high N))
+  where
+    shown : Shows t low high time (track t low high time)
+    shown = elim (went t low high time) [
+      | jumped _ e ↦ rw e (record { low = refl; high = refl; time = refl; band = refl; steady = refl })
+      | settles _ _ e ↦ rw e (record { low = refl; high = refl; time = refl; band = refl; steady = refl })
+      | stays _ e ↦ rw e (record { low = refl; high = refl; time = refl; band = refl; steady = refl })
+    ]

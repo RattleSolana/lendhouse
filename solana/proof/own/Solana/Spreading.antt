@@ -1,0 +1,237 @@
+-- Repeating the first bytes of a place all over it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits8
+from Rattle.assembler.specs.Lemmas.Bytes use load-one
+from Rattle.assembler.specs.Machine use load as read, wrap
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleMini.Code use Code, nothing, size_of, ◌++◌
+from RattleMini.Item use Places
+from RattleMiniProof.Machine.Commands.Written use Written, is_written
+from RattleMiniProof.Machine.Meaning use AllIn, written
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of, size_of-join, size_of-nothing
+from RattleMiniProof.Solana.Copying use Copied, SameBut, run_moves
+from RattleMiniProof.Solana.Effects use Kept, step_fill
+from RattleMiniProof.Solana.Instructions use
+    back_size_is, if_size_is, plain_size, step_alu, step_back, step_if, step_load, step_number
+from RattleMiniProof.Solana.Running use From, Goal, Linked, Runner, World, assume_valid, may_read, same_address
+from RattleMiniProof.Solana.Station use Runs
+from RattleMiniProof.Solana.Steps use may_write, writable_is_low
+use Solana.Isa as I
+from Solana.Isa use num, over
+from Solana.Store use fill_hash, moves, spreading
+from SolanaMachine.Machine use Core
+from native.Bool use eqb, leb, ltb
+from native.Nat use mod-eq_of_lt, add-mul-mod_self_left, mul-le-mul_left, mul-le-mul_right, mul-suc
+from std.Bool use false, true
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The byte that the place gets at `i`
+abbrev pub repeated : (target size : ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+repeated target size bytes i = bytes (target + i % size)
+
+-- Counting on by whole copies doesn't change what is left over.
+same_rest : (size k i j : ℕ) → j < size → i ≡ size * k + j → i % size ≡ j
+same_rest size k i j small is =
+    ap (◌% size) (is ∙ omega only) ∙ add-mul-mod_self_left j size k ∙ mod-eq_of_lt small
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) (w : World runner)
+    (first : Core) (target size count : ℕ) (positive : (0 < size) × (0 < count))
+    (writes : AllIn (may_write w) target (size * count))
+    (reads : AllIn (may_read w) target (size * count)) (low : target + size * count < 2 ^ 47) where
+  -- So many copies are there now, the original included.
+  record Copies (k : ℕ) (s : Core) : Type 0 where
+    at_last : s.register 1 + size ≡ target + size * k
+    left : s.register 2 + k ≡ count
+    kept : Kept first s
+    whole : Written target 0 (size * k) (repeated target size first.bytes) first.bytes s.bytes
+
+  abbrev body : Code
+  body = moves (over 1 size) (over 1 0) size 0 size ++ (I.alu I.add 1 size ++ I.alu I.sub 2 1)
+
+  abbrev all_turns : Code
+  all_turns = body ++ (I.jump_if I.eq 2 (num 0) 8 ++ I.jump_back (size_of body + 16))
+
+  body_runs : (k from : ℕ) (s : Core)
+      → (0 < k) × (k < count)
+      → At linked.text body from
+      → Copies k s
+      → Runs goal w body from s (Copies (suc k))
+  body_runs k from s inside at now rest = assume_valid λ valid.
+      let small : count < 2 ^ 47 =
+        let once : 1 * count ≤ size * count = mul-le-mul_right count positive.0 in omega only (once, low) in
+      let done = size * k in
+      let p = s.register 1 in
+      let next : size * suc k ≡ done + size = omega only (mul-suc size k) in
+      let room : done + size ≤ size * count =
+        omega only (next, mul-le-mul_left {m = suc k} {n = count} size (omega only inside)) in
+      let starts : p + size ≡ target + done = now.at_last in
+      let enough : size * 1 ≤ done = mul-le-mul_left {m = 1} {n = k} size (omega only inside) in
+      run_moves goal w s (over 1 size) (over 1 0) (target + done) p size
+        (λ a above below. writes a (omega only above) (omega only (below, room)))
+        (λ a above below. reads a (omega only (above, starts, enough)) (omega only (below, starts, room)))
+        (omega only (low, room), omega only (low, room, starts))
+        (omega, omega, tt, omega only (starts, low, room))
+        (omega, omega, tt, omega only (starts, low, room))
+        (inr (omega only starts))
+        from (first_of at) λ t copied.
+          step_alu I.add 1 size (first_of (rest_of at)) omega refl (
+            step_alu I.sub 2 1 (rest_of (rest_of at)) omega refl (
+              same_address (past-join _ _ from ∙ past-join _ _ _) (
+                rest _ (record {
+                  at_last = omega only (copied.same 1 omega, starts, next, low, room);
+                  left = omega only (copied.same 2 omega, now.left, inside, small);
+                  kept = record {
+                    registers = λ r high.
+                        let not1 : eqb r 1 ≡ false = grind_qf only high in
+                        let not2 : eqb r 2 ≡ false = grind_qf only high in
+                        rw (not1, not2) (copied.same r (omega only high) ∙ now.kept.registers r high);
+                    calls = copied.calls ∙ now.kept.calls;
+                  };
+                  whole = record {
+                    keeps = λ a outside.
+                        copied.whole.keeps a (omega only (outside, next))
+                        ∙ now.whole.keeps a (omega only (outside, next));
+                    each = λ i _ below.
+                        by_test (ltb i done)
+                          (λ is_old.
+                            let early : i < done = grind_qf only is_old in
+                            copied.whole.keeps (target + i) (inl (omega only early))
+                            ∙ now.whole.each i (omega only) early)
+                          λ is_new.
+                            let late : done ≤ i = grind_qf only is_new in
+                            let j = i - done in
+                            let inside_j : j < size = omega only (late, below, next) in
+                            let before = k - 1 in
+                            let one_less : size * before + size ≡ done =
+                              sym (mul-suc size before) ∙ ap (size *◌) (omega only inside) in
+                            let same_i : i % size ≡ j = same_rest size k i j inside_j (omega only late) in
+                            let same_j : (size * before + j) % size ≡ j =
+                              same_rest size before (size * before + j) j inside_j refl in
+                            ap t.bytes {x = target + i} {y = target + done + j} (omega only late)
+                            ∙ copied.whole.each j (omega only) inside_j
+                            ∙ omega only (valid.well_formed.has_bytes (p + j))
+                            ∙ ap s.bytes {x = p + j} {y = target + (size * before + j)}
+                                (omega only (starts, one_less))
+                            ∙ now.whole.each (size * before + j) (omega only) (omega only (one_less, inside_j))
+                            ∙ ap (λ m. first.bytes (target + m)) (same_j ∙ sym same_i);
+                  };
+                }))))
+
+  one_turn : (k from : ℕ) (s : Core)
+      → (0 < k) × (k < count)
+      → At linked.text all_turns from
+      → Copies k s
+      → (¬ (suc k ≡ count) → (t : Core) → Copies (suc k) t → Runs goal w all_turns from t (Copies count))
+      → Runs goal w all_turns from s (Copies count)
+  one_turn k from s inside at now again rest =
+      let leaves = I.jump_if I.eq 2 (num 0) 8 in
+      let back = I.jump_back (size_of body + 16) in
+      let after_body = rest_of at in
+      let sizes : (size_of all_turns ≡ size_of body + 16) × (size_of leaves ≡ 8) × (size_of back ≡ 8) =
+        omega only (size_of-join body (leaves ++ back), size_of-join leaves back,
+          if_size_is I.eq 2 (num 0) _ (first_of after_body), back_size_is _ (rest_of after_body)) in
+      body_runs k from s inside (first_of at) now λ t next.
+        step_if I.eq 2 (num 0) 8 (past all_turns from) (first_of after_body) (omega, tt) (omega only sizes)
+          (λ holds.
+            let is_end : suc k ≡ count =
+              let none : t.register 2 ≡ 0 = grind_qf only holds in omega only (none, next.left) in
+            rest t (subst (λ n. Copies n t) is_end next))
+          λ fails.
+            let some_left : ¬ (t.register 2 ≡ 0) = grind_qf only fails in
+            step_back (size_of body + 16) from (rest_of after_body) (omega only sizes)
+              (again (omega only (some_left, next.left)) t next rest)
+
+  loop : (more k from : ℕ) (s : Core)
+      → (0 < k) × (k + suc more ≡ count)
+      → At linked.text all_turns from
+      → Copies k s
+      → Runs goal w all_turns from s (Copies count)
+  loop zero k from s inside at now =
+      one_turn k from s (omega only inside) at now λ never. absurd (never (omega only inside))
+  loop (suc more) k from s inside at now =
+      one_turn k from s (omega only inside) at now λ _ t next.
+        loop more (suc k) from t (omega only inside) at next
+
+  abbrev Spread : Core → Type 0
+  Spread t =
+      Kept first t
+      × ((a : ℕ) → t.bytes a ≡ written target (size * count) (repeated target size first.bytes) first.bytes a)
+
+  -- One copy is there from the start.
+  starts_with_one : ((a : ℕ) → first.bytes a < 256) → Written target 0 (size * 1) (repeated target size first.bytes) first.bytes first.bytes
+  starts_with_one _ = record {
+    keeps = λ _ _. refl;
+    each = λ i _ below. ap (λ m. first.bytes (target + m)) (sym (mod-eq_of_lt (omega only below)));
+  }
+
+  mod _ (places : Places) (from : ℕ) (is_target : first.register 1 ≡ target) where
+    by_filling : size ≡ 1
+        → let code = I.load Bits8 2 (over 1 0) ++ (I.load_number 3 count ++ I.system_call fill_hash) in
+          At linked.text code from
+          → Runs goal w code from first Spread
+    by_filling is_one at rest = assume_valid λ valid.
+        let all : size * count ≡ count = ap (◌* count) is_one ∙ omega only in
+        let there : wrap (first.register 1 + 0) ≡ target = omega only (is_target, low) in
+        step_load Bits8 2 (over 1 0) (first_of at) omega
+          (λ a above below. reads a (omega only (above, there)) (omega only (below, there, all, positive))) (
+          step_number 3 count (first_of (rest_of at)) omega (omega only (low, all)) (
+            step_fill (rest_of (rest_of at))
+              (λ a above below. writes a (omega only (above, is_target)) (omega only (below, is_target, all)))
+              λ t answers.
+                same_address (past-join _ _ from ∙ past-join _ _ _) (
+                  rest t
+                    (record {
+                      registers = λ r high.
+                          let not2 : eqb r 2 ≡ false = grind_qf only high in
+                          let not3 : eqb r 3 ≡ false = grind_qf only high in
+                          answers.registers r (omega only high) ∙ rw (not3, not2) refl;
+                      calls = answers.calls;
+                    },
+                      λ a.
+                        let byte : read 1 (wrap (first.register 1 + 0)) first.bytes % 256 ≡ first.bytes target =
+                          ap (λ m. read 1 m first.bytes % 256) there
+                          ∙ omega only (load-one target first.bytes, valid.well_formed.has_bytes target) in
+                        let same : (i : ℕ) → repeated target size first.bytes i ≡ first.bytes target = λ i.
+                          let none : i % size ≡ 0 = ap (i %◌) is_one ∙ omega only in
+                          ap first.bytes (omega only none) in
+                        (λ i. answers.bytes i a)
+                        ∙ (λ i. written (is_target i) (sym all i) (λ k. (byte ∙ sym (same k)) i) first.bytes a)))))
+
+    pub spreads :
+        At linked.text (spreading places size count) from
+        → Runs goal w (spreading places size count) from first Spread
+    unfolding spreading
+    spreads at rest =
+        by_test (eqb size 1)
+          (λ is.
+            by_filling (grind_qf only is) (rw is at at) λ t it. same_address (rw is refl) (rest t it))
+          λ is_not. assume_valid λ valid.
+            by_test (leb count 1)
+              (λ single.
+                let is_one : 1 ≡ count = grind_qf only (single, positive) in
+                same_address (rw (is_not, single) (omega only size_of-nothing)) (
+                  rest first (record { registers = λ _ _. refl; calls = refl },
+                    is_written (subst (λ n. Written target 0 (size * n) (repeated target size first.bytes) first.bytes first.bytes)
+                      is_one (starts_with_one valid.well_formed.has_bytes)))))
+              λ several.
+                let more : 1 < count = grind_qf only several in
+                let small : count < 2 ^ 47 =
+                  let once : 1 * count ≤ size * count = mul-le-mul_right count positive.0 in omega only (once, low) in
+                let code = rw (is_not, several) at at in
+                step_number 2 (count - 1) (first_of code) omega (omega only small) (
+                  loop (count - 2) 1 _ _ (omega, omega only more) (rest_of code)
+                    (record {
+                      at_last = omega only is_target;
+                      left = omega only more;
+                      kept = record {
+                        registers = λ r high. let not2 : eqb r 2 ≡ false = grind_qf only high in rw not2 refl;
+                        calls = refl;
+                      };
+                      whole = starts_with_one valid.well_formed.has_bytes;
+                    })
+                    λ t ended.
+                      same_address (rw (is_not, several) (past-join _ _ from)) (
+                        rest t (ended.kept, is_written ended.whole)))

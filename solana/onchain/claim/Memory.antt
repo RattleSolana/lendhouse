@@ -1,0 +1,284 @@
+-- Reading and writing the memory that a program shares with Solana, and that no two accounts of the input overlap
+
+from Keeps.Accounts use Quiet, held
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.onchain.specs.Input use Head, accounts, after, count, entry, head, heads, is_new, rounded, starts, there
+from Rattle.onchain.specs.World use HEAP, INPUT, World, number, put, read
+from solana.Bytes use field, piece
+from lendhouse.Lists use get_append, get_inside, map_back, some_injective
+from solana.Chain use Key, same-key?
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length, length-append, take
+from native.Nat use div-add-mod, mod-lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Reading
+
+pub read_same : {w w' : World} (n s : ℕ)
+    → ((a : ℕ) → s ≤ a → a < s + n → w' a ≡ w a)
+    → read w' n s ≡ read w n s
+read_same zero s same = refl
+read_same {w} {w'} (suc n) s same =
+    (λ i. same s omega omega i ∷ read_same {w = w} {w' = w'} n (suc s) (λ a low high. same a (omega low) (omega high)) i)
+
+pub read_length : (w : World) (n s : ℕ) → length (read w n s) ≡ n
+read_length w zero s = refl
+read_length w (suc n) s = ap suc (read_length w n (suc s))
+
+pub piece_read : (w : World) (n s at c : ℕ) → at + c ≤ n → piece at c (read w n s) ≡ read w c (s + at)
+piece_read w zero s zero zero fits = refl
+piece_read w zero s zero (suc c) fits = absurd (omega fits)
+piece_read w zero s (suc at) c fits = absurd (omega fits)
+piece_read w (suc n) s zero zero fits = refl
+piece_read w (suc n) s zero (suc c) fits =
+    let zero_more : s + 0 ≡ s = omega in
+    rw zero_more (ap (λ l. w s ∷ l) (piece_read w n (suc s) 0 c (omega fits) ∙ ap (read w c) omega))
+piece_read w (suc n) s (suc at) c fits = piece_read w n (suc s) at c (omega fits) ∙ ap (read w c) omega
+
+pub field_read : (w : World) (n s at c : ℕ) → at + c ≤ n → field c at (read w n s) ≡ field c 0 (read w c (s + at))
+field_read w n s at c fits =
+    ap solana.Bytes.number (piece_read w n s at c fits
+      ∙ ap (read w c) omega
+      ∙ sym (piece_read w c (s + at) 0 c omega))
+
+-- ---- Writing
+
+is_less : {a b : ℕ} → a < b → ltb a b ≡ true
+is_less h = grind_qf h
+
+is_least : {a b : ℕ} → a ≤ b → leb a b ≡ true
+is_least h = grind_qf h
+
+pub put_there : (s : ℕ) (xs : List ℕ) (w : World) (a : ℕ)
+    → s ≤ a
+    → a < s + length xs
+    → put s xs w a ≡ get_or xs (a - s) 0
+put_there s xs w a low high = rw (is_least low, is_less high) refl
+
+pub put_else : (s : ℕ) (xs : List ℕ) (w : World) (a : ℕ)
+    → (a < s) ⊎ (s + length xs ≤ a)
+    → put s xs w a ≡ w a
+put_else s xs w a (inl low) = let no : leb s a ≡ false = grind_qf low in rw no refl
+put_else s xs w a (inr high) = go (leb s a)
+  where
+    no : ltb a (s + length xs) ≡ false
+    no = grind_qf high
+
+    go : (c : Bool) → cond (c && ltb a (s + length xs)) (get_or xs (a - s) 0) (w a) ≡ w a
+    go true = rw no refl
+    go false = refl
+
+-- What has these bytes one by one reads as them.
+pub read_is : (w : World) (xs : List ℕ) (s : ℕ)
+    → ((k : ℕ) → k < length xs → w (s + k) ≡ get_or xs k 0)
+    → read w (length xs) s ≡ xs
+read_is w [] s is = refl
+read_is w (x ∷ xs) s is =
+    let first : w s ≡ x = ap w omega ∙ is 0 omega in
+    let more : read w (length xs) (suc s) ≡ xs =
+      read_is w xs (suc s) (λ k low. ap w omega ∙ is (suc k) (omega low)) in
+    λ i. first i ∷ more i
+
+-- ---- Where the accounts are
+
+up : (n : ℕ) → n ≤ rounded n
+up n =
+    let split = div-add-mod (n + 7) 8 in
+    let some_there : 0 < 8 = omega in
+    let small = mod-lt (n + 7) some_there in
+    omega (split, small)
+
+next : (w : World) (n : ℕ)
+    → (entry w n + 8 ≤ entry w (suc n))
+      × (is_new w (entry w n) ≡ true → entry w n + 88 + number w (entry w n + 80) + 10240 ≤ entry w (suc n))
+next w n = go (is_new w (entry w n)) refl
+  where
+    at : ℕ
+    at = entry w n
+
+    go : (c : Bool)
+        → is_new w at ≡ c
+        → (at + 8 ≤ cond c (rounded (at + 88 + number w (at + 80) + 10240) + 8) (at + 8))
+          × (c ≡ true → at + 88 + number w (at + 80) + 10240 ≤ cond c (rounded (at + 88 + number w (at + 80) + 10240) + 8) (at + 8))
+    go true _ = let far = up (at + 88 + number w (at + 80) + 10240) in (omega only far, λ _. omega only far)
+    go false _ = (omega, λ no. absurd (grind_qf no))
+
+pub onward : (w : World) (i more : ℕ) → entry w i ≤ entry w (i + more)
+onward w i zero = let same : i + 0 ≡ i = omega in rw same omega
+onward w i (suc more) =
+    let same : i + suc more ≡ suc (i + more) = omega in
+    rw same (omega only (onward w i more, (next w (i + more)).0))
+
+-- An account that starts at `s` is at an entry of its own, if its place makes sense at all.
+abbrev Entry : World → ℕ → Type 0
+Entry w s = (j : ℕ) × (is_new w (entry w j) ≡ true) × (s ≡ entry w j)
+
+get_one : (xs : List ℕ) (k : ℕ) → (get_or xs k 0 ≡ 0) ⊎ (get_elem? xs k ≡ some (get_or xs k 0))
+get_one [] k = inl refl
+get_one (x ∷ xs) zero = inr refl
+get_one (x ∷ xs) (suc k) = get_one xs k
+
+own_entry : (w : World) (n i s : ℕ) → get_elem? (starts w n) i ≡ some s → (s ≡ 0) ⊎ Entry w s
+own_entry w zero i s at = absurd grind
+own_entry w (suc n) i s at = elim (get_append (starts w n) _ i s at) [
+  | inl old ↦ own_entry w n i s old
+  | inr last ↦ go (own_entry w n) (is_new w (entry w n)) refl (sym last.1)
+]
+  where
+    before : List ℕ
+    before = starts w n
+
+    go : ((i s : ℕ) → get_elem? (starts w n) i ≡ some s → (s ≡ 0) ⊎ Entry w s)
+        → (c : Bool)
+        → is_new w (entry w n) ≡ c
+        → s ≡ cond c (entry w n) (get_or before (w (entry w n)) 0)
+        → (s ≡ 0) ⊎ Entry w s
+    go _ true new is = inr (n, new, is)
+    go old false _ is = elim (get_one before (w (entry w n))) [
+      | inl zero_there ↦ inl (is ∙ zero_there)
+      | inr there ↦ old (w (entry w n)) s (there ∙ ap some (sym is))
+    ]
+
+-- The bytes that belong to an account, with those to grow, and that two of them have none in common
+abbrev pub Apart : (s long s' long' : ℕ) → Type 0
+Apart s long s' long' = (s + 88 + long + 10240 ≤ s') ⊎ (s' + 88 + long' + 10240 ≤ s)
+
+apart_entries : (w : World) (i j : ℕ)
+    → is_new w (entry w i) ≡ true
+    → i < j
+    → entry w i + 88 + number w (entry w i + 80) + 10240 ≤ entry w j
+apart_entries w i j new less =
+    let same : suc i + (j - suc i) ≡ j = omega only less in
+    let far : entry w (suc i) ≤ entry w j = subst (λ j. entry w (suc i) ≤ entry w j) same (onward w (suc i) (j - suc i)) in
+    omega only (far, (next w i).1 new)
+
+pub compare : (i j : ℕ) → (i ≡ j) ⊎ (i < j) ⊎ (j < i)
+compare zero zero = inl refl
+compare zero (suc j) = inr (inl omega)
+compare (suc i) zero = inr (inr omega)
+compare (suc i) (suc j) = elim (compare i j) [
+  | inl same ↦ inl (ap suc same)
+  | inr (inl less) ↦ inr (inl (omega less))
+  | inr (inr more) ↦ inr (inr (omega more))
+]
+
+-- The start of an account that stands in the input, and that it is there
+pub record Stands (w : World) (h : Head) : Type 0 where
+  pub is : h ≡ head w h.place.start
+  pub above : INPUT ≤ h.place.start
+  pub own : Entry w h.place.start
+
+pub stands : {w : World} (i : ℕ) (h : Head)
+    → get_elem? (accounts w) i ≡ some h
+    → INPUT ≤ h.place.start
+    → Stands w h
+stands {w} i h at above =
+    let (s, there, is) = map_back (head w) (starts w (count w)) i h at in
+    let start : s ≡ h.place.start = ap (λ (h : Head). h.place.start) is in
+    record {
+      is = sym is ∙ ap (head w) start;
+      above = above;
+      own = elim (own_entry w (count w) i s there) [
+        | inl none_there ↦ absurd (omega only (none_there, start, above))
+        | inr own ↦ subst (Entry w) start own
+      ];
+    }
+
+pub apart : {w : World} {h h' : Head}
+    → Stands w h
+    → Stands w h'
+    → (h.place.start ≡ h'.place.start)
+      ⊎ Apart h.place.start (number w (h.place.start + 80)) h'.place.start (number w (h'.place.start + 80))
+apart {w} {h} {h'} A B =
+    let (i, new, is) = A.own in
+    let (j, new', is') = B.own in
+    elim (compare i j) [
+      | inl same ↦ inl (is ∙ ap (entry w) same ∙ sym is')
+      | inr (inl less) ↦ inr (inl
+        (subst (λ s. s + 88 + number w (s + 80) + 10240 ≤ h'.place.start) (sym is)
+          (omega only (apart_entries w i j new less, is'))))
+      | inr (inr more) ↦ inr (inr
+        (subst (λ s. s + 88 + number w (s + 80) + 10240 ≤ h.place.start) (sym is')
+          (omega only (apart_entries w j i new' more, is))))
+    ]
+
+pub starts_length : (w : World) (n : ℕ) → length (starts w n) ≡ n
+starts_length w zero = refl
+starts_length w (suc n) = length-append (starts w n) _ ∙ omega only (starts_length w n)
+
+-- ---- The accounts as they stand in the memory
+
+pub there_is : (hs : List Head) (i : ℕ) (h : Head) → get_elem? hs i ≡ some h → there hs i ≡ h
+there_is [] i h at = absurd grind
+there_is (x ∷ hs) zero h at = some_injective at
+there_is (x ∷ hs) (suc i) h at = there_is hs i h at
+
+-- Nothing of the account that starts at `s`, with `long` bytes of data, has changed.
+abbrev pub Unmoved : (w w' : World) (s long : ℕ) → Type 0
+Unmoved w w' s long = (a : ℕ) → s ≤ a → a < s + 88 + long → w' a ≡ w a
+
+pub number_same : {w w' : World} (s : ℕ) → ((a : ℕ) → s ≤ a → a < s + 8 → w' a ≡ w a) → number w' s ≡ number w s
+number_same {w} {w'} s same = ap (field 8 0) (read_same {w = w} {w' = w'} 8 s same)
+
+pub held_same : {w w' : World} (s : ℕ) → Unmoved w w' s (number w (s + 80)) → held w' s ≡ held w s
+held_same {w} {w'} s same =
+    let long : number w' (s + 80) ≡ number w (s + 80) =
+      number_same {w = w} {w' = w'} (s + 80) (λ a low high. same a (omega low) (omega high)) in
+    let bytes : read w' (number w' (s + 80)) (s + 88) ≡ read w (number w (s + 80)) (s + 88) =
+      ap (λ n. read w' n (s + 88)) long
+        ∙ read_same {w = w} {w' = w'} (number w (s + 80)) (s + 88) (λ a low high. same a (omega low) (omega high)) in
+    let owner = read_same {w = w} {w' = w'} 32 (s + 40) (λ a low high. same a (omega low) (omega high)) in
+    let lamports = number_same {w = w} {w' = w'} (s + 72) (λ a low high. same a (omega low) (omega high)) in
+    λ i. record { owner = owner i; funded = native.Bool.ltb 0 (lamports i); bytes = bytes i }
+
+abbrev pub AllStand : World → Type 0
+AllStand w = (i : ℕ) (h : Head) → get_elem? (accounts w) i ≡ some h → Stands w h
+
+abbrev pub Once : World → Type 0
+Once w =
+    (i j : ℕ) (h h' : Head)
+    → get_elem? (accounts w) i ≡ some h
+    → get_elem? (accounts w) j ≡ some h'
+    → h.key ≡ h'.key
+    → h.place.start ≡ h'.place.start
+
+-- Whether an account with this key is given
+pub find : (hs : List Head) (k : Key)
+    → ((i : ℕ) × (h : Head) × (get_elem? hs i ≡ some h) × (h.key ≡ k))
+      ⊎ ((i : ℕ) (h : Head) → get_elem? hs i ≡ some h → h.key ≡ k → ⊥)
+find [] k = inr (λ i h at. absurd grind)
+find (x std.List.∷ hs) k = elim (same-key? x.key k) [
+  | inl is ↦ inl (0, x, refl, is)
+  | inr other ↦ elim (find hs k) [
+    | inl (i, h, at, is) ↦ inl (suc i, h, at, is)
+    | inr none_there ↦ inr (nowhere none_there other)
+  ]
+]
+  where
+    nowhere : ((i : ℕ) (h : Head) → get_elem? hs i ≡ some h → h.key ≡ k → ⊥)
+        → (x.key ≡ k → ⊥)
+        → (i : ℕ) (h : Head)
+        → get_elem? (x std.List.∷ hs) i ≡ some h
+        → h.key ≡ k
+        → ⊥
+    nowhere rest other zero h at is = other (ap (λ (h : Head). h.key) (some_injective at) ∙ is)
+    nowhere rest other (suc i) h at is = rest i h at is
+
+-- ---- When nothing of the input changes
+
+-- What is sent stays below the input.
+pub sending : (bytes : List ℕ) (w : World) → HEAP + length bytes ≤ INPUT → Quiet w (put HEAP bytes w)
+sending bytes w fits a high = put_else HEAP bytes w a (inr (omega only (fits, high)))
+
+pub quietly : {a b c : World} → Quiet a b → Quiet b c → Quiet a c
+quietly first second address high = second address high ∙ first address high
+
+pub number_apart : {w w' : World} (a : ℕ) → INPUT ≤ a → Quiet w w' → number w' a ≡ number w a
+number_apart {w} {w'} a above quiet = ap (field 8 0) (read_same {w = w} {w' = w'} 8 a (λ b low _. quiet b (omega only (low, above))))
+
+pub held_quiet : {w w' : World} (s : ℕ) → INPUT ≤ s → Quiet w w' → held w' s ≡ held w s
+held_quiet {w} {w'} s above quiet = held_same {w = w} {w' = w'} s (λ a low _. quiet a (omega only (low, above)))

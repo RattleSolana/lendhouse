@@ -1,0 +1,12 @@
+use crate::bytes::Key;
+
+/// An account, as the runtime shows it
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    pub key: &'a Key,
+    pub owner: &'a Key,
+    pub signer: bool,
+    pub writable: bool,
+    pub lamports: u64,
+    pub data: &'a [u8],
+}

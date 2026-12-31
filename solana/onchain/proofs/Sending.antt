@@ -1,0 +1,25 @@
+-- How the words of a call come to stand one after the other
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.onchain.specs.Calls use joined
+from Rattle.onchain.specs.Facts use append_assoc
+from native.List use get_elem?, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from lendhouse.Lists use some_injective
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub append_nil : (l : List ℕ) → l ++ [] ≡ l
+append_nil [] = refl
+append_nil (x ∷ xs) = ap (λ l. x ∷ l) (append_nil xs)
+
+pub one_word : (words : List (List ℕ)) (i : ℕ) (word : List ℕ)
+    → get_elem? words i ≡ some word
+    → joined (take (suc i) words) ≡ joined (take i words) ++ word
+one_word [] i word is = absurd grind
+one_word (w ∷ words) zero word is = append_nil w ∙ some_injective is
+one_word (w ∷ words) (suc i) word is =
+    ap (λ l. w ++ l) (one_word words i word is) ∙ sym (append_assoc w (joined (take i words)) word)
+
+pub last_part : (words : List (List ℕ)) (last : List ℕ) → joined (words ++ [ last ]) ≡ joined words ++ last
+last_part [] last = append_nil last
+last_part (w ∷ words) last = ap (λ l. w ++ l) (last_part words last) ∙ sym (append_assoc w (joined words) last)

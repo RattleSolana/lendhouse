@@ -1,0 +1,260 @@
+-- `pread64(file, buffer, size, address)`: the program reads the machine's memory.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Operations use await_reply, system_call
+from RattleDenotation.Platform use Exchange, OpenCall, SystemRequest, requested, replied
+from RattleFunction.Agreement use IsPublic, IsWellFormed
+from RattleFunction.Operations use at_builtin, resumed
+from RattleFunction.Processor use Routine
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use InFrame, frame_at_start, no_slots
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Pointer, fits
+from RattleLinux.Proofs use call_of
+from RattleMachine.Machine use Steps
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use World, fill_buffers, perform, start_call
+from RattleMemory.Result use done, undefined
+from RattleMini.Code use nothing, ◌++◌
+from RattleMiniProof.Host use Host, runner_of
+from RattleMiniProof.Machine.Placed use At, first_of, rest_of
+from RattleMiniProof.Platform.Buffers use cant_fill, filling, fills
+from RattleMiniProof.Platform.Bytes use
+    are_small, byte_in, bytes_in_length, is_low_size, same_written, stack_is_low, unchanged
+from RattleMiniProof.Platform.Finishing use Described, Finishes, finishes, the_outside, the_start
+from RattleMiniProof.Platform.Following use Ends, copies, moved
+from RattleMiniProof.Platform.Names use reads_row
+from RattleMiniProof.Platform.Operands use four, pointer_word, wide_word
+from RattleMiniProof.Platform.Requests use careless, misused, replies, requests, unanswerable
+from RattleMiniProof.Sequential.Simulation use IsCall, State
+from RattleMiniProof.Solana.Running use Linked, core_of, the_processor
+from RattleMiniProof.Whole.Following use Holds
+from RattleMiniProof.Whole.Formed use ArePlaced
+from RattleMiniProof.Whole.Worlds use Faults, alone, steps_then
+from RattleThreads.Kernel use bytes_in
+from Solana.Division use move
+use Solana.Isa as I
+from Solana.Platform use reads
+from SolanaMachine.Machine use Core, outside, written
+from SolanaMachine.Runs use Asked, Exits
+use SolanaMachine.Story as Story
+from SolanaMachine.Story use byte_of
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌ as append, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (world : World) (file : ℕ) (start : Pointer) (size address : ℕ) (junk : ℕ → ℕ) where
+  abbrev pub the_request : SystemRequest
+  the_request = record { name = "pread64"; arguments = [ file, size, address ]; sent = [] }
+
+  abbrev pub open_call : OpenCall
+  open_call = record {
+    row = call_of reads_row;
+    request = the_request;
+    filled = [ record { start = start; size = size * 1 } ];
+  }
+
+  abbrev pub after_request : World
+  after_request = record world { trace = append world.trace [ requested 0 the_request ] }
+
+  can_start : ltb 0 (size * 1) || (true && eqb start.address 1) ≡ true
+      → start_call x86_64 0 (some (call_of reads_row)) "pread64" (four file start size address) junk world
+        ≡ done (open_call, after_request)
+  can_start lends = rw lends refl
+
+  cant_start : ltb 0 (size * 1) || (true && eqb start.address 1) ≡ false
+      → start_call x86_64 0 (some (call_of reads_row)) "pread64" (four file start size address) junk world
+        ≡ undefined
+  cant_start never = rw never refl
+
+  abbrev pub the_reply : List ℕ → Exchange
+  the_reply new = record { request = the_request; received = [ new ]; result = pos size }
+
+  abbrev pub after_reply : World → List ℕ → World
+  after_reply filled new = record filled { trace = append after_request.trace [ replied 0 (the_reply new) ] }
+
+  can_reply : (new : List ℕ) (filled : World)
+      → fill_buffers x86_64 0 [ record { start = start; size = size * 1 } ] [ new ] after_request ≡ done filled
+      → size < 2 ^ 63
+      → length new ≡ size * 1
+      → perform x86_64 0 (await_reply open_call) ([ new ], pos size) after_request
+        ≡ done (pos size, after_reply filled new)
+  can_reply new filled went small long =
+      let in_range : fits i64 (pos size) ≡ true = grind_qf only small in
+      let enough : leb (size * 1) (length new) ≡ true = grind_qf only long in
+      rw went (rw (in_range, enough) refl)
+
+  cant_reply : (new : List ℕ)
+      → fill_buffers x86_64 0 [ record { start = start; size = size * 1 } ] [ new ] after_request ≡ undefined
+      → perform x86_64 0 (await_reply open_call) ([ new ], pos size) after_request ≡ undefined
+  cant_reply _ never = rw never refl
+
+-- ---- The routine
+
+mod _ {linked : Linked} (host : Host linked) (first : ℕ → ℕ) (file : ℕ) (start : Pointer) (size address : ℕ)
+    (now : State (the_processor (runner_of host))) (is_call :
+      IsCall (the_processor (runner_of host)) host.setting (Routine.system_call "pread64")
+        (four file start size address) now) where
+  abbrev s : Core
+  s = core_of now.cpu
+
+  -- The machine's side
+  record Read (steps result : ℕ) (last : Core) (future : List Asked) : Type 0 where
+    pc : ℕ
+    after : Core
+    are_words : (r : ℕ) → after.register r < 2 ^ 64
+    same_calls : after.calls ≡ now.cpu.registers.calls
+    has_size : after.register 6 ≡ s.register 3
+    bytes : after.bytes
+        ≡ written (s.register 2) (s.register 3) (λ i. s.bytes (s.register 4 + i)) s.bytes
+    code : At linked.text (move 0 6 ++ (I.leave ++ nothing)) pc
+    ends : Ends {text = linked.text} steps result last pc after future
+
+  machine : (steps result : ℕ) (last : Core) (future : List Asked)
+      → At linked.text reads now.cpu.registers.counter
+      → Exits linked.text steps now.cpu.registers.counter s future result last
+      → Read steps result last future
+  unfolding reads
+  machine steps result last future at exits =
+      let run : Ends {text = linked.text} steps result last now.cpu.registers.counter s future =
+        record { steps = steps; is_bounded = omega; exits = exits } in
+      let one = moved run 6 3 (first_of at) (omega, omega) in
+      let two = moved one 1 2 (first_of (rest_of at)) (omega, omega) in
+      let three = moved two 2 4 (first_of (rest_of (rest_of at))) (omega, omega) in
+      let it = copies three (first_of (rest_of (rest_of (rest_of at)))) in
+      record {
+        pc = _;
+        after = it.after;
+        are_words = it.are_words;
+        same_calls = it.calls_stay;
+        has_size = it.registers 6 omega;
+        bytes = it.bytes;
+        code = rest_of (rest_of (rest_of (rest_of at)));
+        ends = it.ends;
+      }
+
+  mod _ (next : ℤ → Computation) (callers : List Caller) (world : World) (past future : List Asked)
+      (steps result : ℕ) (last : Core)
+      (is_there : now.thread ≡ at_builtin (system_call "pread64" (four file start size address)) next callers)
+      (is_linux : host.setting.program.system_calls "pread64" ≡ some (call_of reads_row))
+      (holds : Holds host (the_outside first) now world past) where
+    abbrev Goal : Type 0
+    Goal =
+        Faults host.setting.program (alone now.thread world)
+        ⊎ Finishes host first "pread64" (four file start size address) now is_call world next callers steps result last
+            (append past future)
+
+    abbrev asking : Thread
+    asking = at_builtin (system_call "pread64" (four file start size address)) next callers
+
+    at_fault : Faults host.setting.program (alone asking world) → Goal
+    at_fault it = inl (subst⁻¹ (λ thread. Faults host.setting.program (alone thread world)) is_there it)
+
+    pub serves_reads : At linked.text reads now.cpu.registers.counter
+        → Exits linked.text steps now.cpu.registers.counter s future result last
+        → Goal
+    serves_reads at exits =
+        let x86 = host.is_for_x86 in
+        let awake = holds.is_awake in
+        let (has_file, (has_start, (has_size, (has_address, _)))) = is_call.passes.has_arguments in
+        let real = holds.is_real in
+        let declarations = host.setting.program.declarations in
+        let Described = Described host first "pread64" (four file start size address) now is_call in
+        let is_size : s.register 3 ≡ size =
+          wide_word declarations x86 Described now.memory (s.register 3) size (real.registers 3) has_size in
+        let is_address : s.register 4 ≡ address =
+          wide_word declarations x86 Described now.memory (s.register 4) address (real.registers 4) has_address in
+        let (is_start, is_public) =
+          pointer_word declarations x86 Described now.memory (s.register 2) start (real.registers 2) has_start in
+        let read = machine steps result last future at exits in
+        let new = bytes_in now.cpu.bytes address (size * 1) in
+        let junk : ℕ → ℕ = λ _. 0 in
+        by_test (ltb 0 (size * 1) || (true && eqb start.address 1))
+          (λ lends.
+            let begins = can_start world file start size address junk lends in
+            let asked = after_request world file start size address junk in
+            let went =
+              requests {program = host.setting.program} x86 world awake next callers "pread64"
+                (four file start size address) (call_of reads_row) is_linux junk
+                (open_call world file start size address junk) asked begins refl in
+            let formed = subst⁻¹ (λ m. IsWellFormed host.setting m now.cpu.bytes) holds.same_memory holds.formed in
+            let placed = subst⁻¹ (ArePlaced host.setting) holds.same_memory holds.placed in
+            let public =
+              subst⁻¹ (λ m. IsPublic Described m start.provenance) holds.same_memory is_public in
+            let began = the_start host first "pread64" (four file start size address) now is_call in
+            let frame =
+              subst⁻¹ (λ m. InFrame began Described no_slots m now.cpu.bytes) holds.same_memory
+                (frame_at_start {start = began} is_call.in_sync) in
+            let long = bytes_in_length now.cpu.bytes address (size * 1) in
+            elim (filling Described host.setting asked now.cpu.bytes formed placed (stack_is_low host) start
+                (size * 1) public frame new long
+                (are_small now.cpu.bytes address (size * 1) holds.formed.has_bytes)) [
+              | cant_fill never ↦
+                  let (later, goes_there, is_wrong) =
+                    unanswerable {program = host.setting.program} x86 asked awake next callers
+                      (open_call world file start size address junk) [ new ] (pos size)
+                      (cant_reply world file start size address junk new never) in
+                  at_fault (later, steps_then went goes_there, is_wrong)
+              | fills after filled kept same_sleepers same_trace ↦
+                  let small : size < 2 ^ 63 = is_low_size start.address size kept.is_low in
+                  let answered = after_reply world file start size address junk after new in
+                  let mir =
+                    steps_then went (
+                      replies {program = host.setting.program} x86 asked awake next callers
+                        (open_call world file start size address junk) [ new ] (pos size) answered
+                        (can_reply world file start size address junk new after filled small long)) in
+                  by_test (leb outside address)
+                    (λ is_outside.
+                      let same_bytes : written start.address (size * 1) (byte_of new) now.cpu.bytes ≡ read.after.bytes =
+                        same_written start.address (size * 1) (s.register 3) (byte_of new)
+                          (λ i. now.cpu.bytes (s.register 4 + i)) now.cpu.bytes (omega only is_size)
+                          (λ index inside.
+                            byte_in now.cpu.bytes address (size * 1) index inside
+                            ∙ ap (λ from. now.cpu.bytes (from + index)) (sym is_address))
+                        ∙ ap (λ to.
+                              written to (s.register 3) (λ i. now.cpu.bytes (s.register 4 + i)) now.cpu.bytes)
+                            (sym is_start)
+                        ∙ sym read.bytes in
+                      let (known, told, agree) = holds.tells in
+                      let high : outside ≤ address = grind_qf only is_outside in
+                      let tells : (the_outside first).Tells answered.trace past
+                            (written start.address (size * 1) (byte_of new) now.cpu.bytes) =
+                        (known,
+                          subst (λ trace. Story.Tells first trace past known) (
+                            sym (append_assoc world.trace [ requested 0 (the_request world file start size address junk) ]
+                              [ replied 0 (the_reply world file start size address junk new) ]))
+                            (Story.reads file size address new told (omega only long)
+                              λ i inside.
+                                byte_in now.cpu.bytes address (size * 1) i (omega only inside)
+                                ∙ agree (address + i) (omega only high)),
+                          λ place above.
+                            unchanged start.address (size * 1) place (byte_of new) now.cpu.bytes kept.is_low above
+                            ∙ agree place above) in
+                      inr (
+                        finishes host first "pread64" (four file start size address) now is_call world next callers
+                          steps result last answered size read.pc read.after past future
+                          (subst⁻¹ (λ thread. Steps host.setting.program (alone thread world)
+                              (alone (resumed (next (pos size)) callers) answered)) is_there mir)
+                          (same_sleepers ∙ awake) small real read.are_words read.same_calls
+                          (read.has_size ∙ is_size)
+                          (subst (IsWellFormed host.setting after.memory) same_bytes kept.is_formed)
+                          kept.are_placed
+                          (subst (InFrame began Described no_slots after.memory) same_bytes kept.in_frame)
+                          (subst ((the_outside first).Tells answered.trace past) same_bytes tells) read.code read.ends))
+                    λ is_inside.
+                      at_fault (
+                        careless {program = host.setting.program} x86 world awake next callers answered
+                          (requested 0 (the_request world file start size address junk))
+                          (replied 0 (the_reply world file start size address junk new)) mir refl is_inside)
+            ])
+          λ never.
+            at_fault (
+              misused {program = host.setting.program} x86 world awake next callers "pread64"
+                (four file start size address) (call_of reads_row) is_linux junk
+                (cant_start world file start size address junk never))

@@ -1,0 +1,379 @@
+-- What the exposure limits have to do with the bounds of `Bounded.antt`, and what the bad assets can do to a
+-- pool by their prices alone, while nothing else changes.
+from Prim.Native.Nat use zero-le, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌≤◌
+from lendhouse.Bounded use Coarse, all-hidden, beyond, is-open, open_beyond, step_beyond, step_hidden
+from lendhouse.Bounds use Live, debts_are_owed, live_debt_cap, live_inv, next
+from lendhouse.Isolation use SameSettings, step_settings
+from lendhouse.Losses use
+    Bad, SCALE, View, among, at-stake, costOf, doubt, doubt_lent, exposed, good-debt, good-held, hidden, hole,
+    junk, junk_capped, look, loss, paidFor
+from lendhouse.Ops use at_update, guard_spec
+from lendhouse.Others use liquidation, step_lost
+from lendhouse.Reach use Start
+from lendhouse.Seen use look_same, ours
+from lendhouse.Spec use
+    Entry, ONE, Op, PRICE-ONE, Pool, Portfolio, Quote, World, borrows, ceilDiv, debtPrice, deposits,
+    donate-listing, donate-pool, lenientPrice, liquidates, marks, nextIndex, open-portfolio, open-stake,
+    quote-listing, quote-pool, rate, redeems, repays, step, sumOf, supplies, tick, update, utilization, value,
+    withdraws
+from lendhouse.Sums use sumOf_congr
+from lendhouse.Lists use some_injective
+from native.Nat use
+    le_of_mul-le-mul_right, le_refl, le_trans, mul-add, mul-le-mul_right, mul_right_comm
+from std.Bool use Bool, cond, false, true
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+-- The exposure limits
+
+-- What the settings let the bad assets count for: all collateral up to its cap at `max_price`, and all debts up to
+-- `debt_cap`, with the interest so far, at `max_price`
+unfoldable pub exposure-limits : Bad → World → ℕ
+exposure-limits bad w =
+    sumOf (λ a. value (w.listings a).maxPrice (w.listings a).cap) bad.listings
+    + sumOf
+        (λ a. (w.pools a).debtCap * (nextIndex (w.pools a) w.now * (w.pools a).maxPrice) / SCALE)
+        bad.pools
+
+pub exposure_capped :
+    (bad : Bad) {w : World} → Live w → exposed (look w) bad w.portfolios ≤ exposure-limits bad w
+unfolding exposed exposure-limits
+exposure_capped bad {w} L =
+    let I = live_inv L in
+    omega
+      (junk_capped (look w) bad (λ a. (w.listings a).cap) w.portfolios
+          λ a. omega (I.total a, I.capped a),
+        doubt_lent (look w) bad (λ a. (w.pools a).debtCap) w.portfolios
+          λ a. omega (debts_are_owed I a, live_debt_cap L a))
+
+-- They change with the interest of the bad pools, and with nothing else.
+limits_same : (bad : Bad) {w w' : World}
+    → SameSettings w w'
+    → ((j : ℕ) → nextIndex (w'.pools j) w'.now ≡ nextIndex (w.pools j) w.now)
+    → exposure-limits bad w' ≡ exposure-limits bad w
+unfolding exposure-limits
+limits_same bad {w} {w'} S index =
+    let a : sumOf (λ a. value (w'.listings a).maxPrice (w'.listings a).cap) bad.listings
+        ≡ sumOf (λ a. value (w.listings a).maxPrice (w.listings a).cap) bad.listings =
+      sumOf_congr _ _ bad.listings λ i a at. rw ((S.listing a).maxPrice, (S.listing a).cap) refl in
+    let b : sumOf
+          (λ a.
+            (w'.pools a).debtCap * (nextIndex (w'.pools a) w'.now * (w'.pools a).maxPrice) / SCALE)
+          bad.pools
+        ≡ sumOf
+            (λ a.
+              (w.pools a).debtCap * (nextIndex (w.pools a) w.now * (w.pools a).maxPrice) / SCALE)
+            bad.pools =
+      sumOf_congr _ _ bad.pools
+        λ i a at. rw (index a, (S.pool a).debtCap, (S.pool a).maxPrice) refl in
+    omega (a, b)
+
+-- Bad prices alone
+
+-- Two views that differ at most in the prices of bad assets
+pub record Agree (bad : Bad) (v v' : View) : Type 0 where
+  pub index : (j : ℕ) → v'.index j ≡ v.index j
+  pub price : (j : ℕ) → among j bad.pools ≡ false → v'.price j ≡ v.price j
+  pub worth : (j : ℕ) → among j bad.listings ≡ false → v'.worth j ≡ v.worth j
+  pub bonus : (j : ℕ) → v'.bonus j ≡ v.bonus j
+  pub most : (j : ℕ) → v'.most j ≡ v.most j
+  pub most-owed : (j : ℕ) → v'.most-owed j ≡ v.most-owed j
+
+agree_debt : {bad : Bad} {v v' : View}
+    → Agree bad v v'
+    → (p : Portfolio) → good-debt v' bad p ≡ good-debt v bad p
+unfolding good-debt
+agree_debt {bad} {v} {v'} A p =
+    sumOf_congr _ _ p.debts λ slot e at. one e (among e.asset bad.pools) refl
+  where
+    one : (e : Entry) (c : Bool)
+        → among e.asset bad.pools ≡ c
+        → cond c 0 (costOf v' e) ≡ cond c 0 (costOf v e)
+    one e true t = refl
+    one e false t = rw (A.index e.asset, A.price e.asset t) refl
+
+agree_held : {bad : Bad} {v v' : View}
+    → Agree bad v v'
+    → (p : Portfolio) → good-held v' bad p ≡ good-held v bad p
+unfolding good-held
+agree_held {bad} {v} {v'} A p =
+    sumOf_congr _ _ p.held λ slot e at. one e (among e.asset bad.listings) refl
+  where
+    one : (e : Entry) (c : Bool)
+        → among e.asset bad.listings ≡ c
+        → cond c 0 (paidFor v' e) ≡ cond c 0 (paidFor v e)
+    one e true t = refl
+    one e false t = rw (A.worth e.asset t, A.bonus e.asset) refl
+
+agree_junk :
+    {bad : Bad} {v v' : View} → Agree bad v v' → (p : Portfolio) → junk v' bad p ≡ junk v bad p
+unfolding junk
+agree_junk {bad} A p = sumOf_congr _ _ bad.listings λ i a at. rw (A.most a) refl
+
+agree_doubt :
+    {bad : Bad} {v v' : View} → Agree bad v v' → (p : Portfolio) → doubt v' bad p ≡ doubt v bad p
+unfolding doubt
+agree_doubt {bad} A p = sumOf_congr _ _ bad.pools λ i a at. rw (A.index a, A.most-owed a) refl
+
+agree_hidden :
+    {bad : Bad} {v v' : View} → Agree bad v v' → (p : Portfolio) → hidden v' bad p ≡ hidden v bad p
+unfolding hidden
+agree_hidden A p = rw (agree_debt A p, agree_held A p, agree_junk A p) refl
+
+agree_stake : {bad : Bad} {v v' : View} (k : ℕ)
+    → among k bad.pools ≡ false
+    → Agree bad v v'
+    → (p : Portfolio) → at-stake v' bad k p ≡ at-stake v bad k p
+unfolding at-stake hole
+agree_stake k good A p =
+    rw (agree_debt A p, agree_held A p, agree_doubt A p, A.index k, A.price k good) refl
+
+-- Between two worlds that agree, nothing is hidden or lost that wasn't.
+agree_hides : {bad : Bad} {w w' : World}
+    → Agree bad (look w) (look w')
+    → w'.portfolios ≡ w.portfolios
+    → all-hidden bad w' ≡ all-hidden bad w
+unfolding all-hidden
+agree_hides {bad} {w} {w'} A same =
+    rw same (sumOf_congr _ _ w.portfolios λ i p at. agree_hidden A p)
+
+agree_beyond : {bad : Bad} {w w' : World} (k : ℕ)
+    → among k bad.pools ≡ false
+    → Agree bad (look w) (look w')
+    → w'.portfolios ≡ w.portfolios
+    → (w'.pools k).lost ≡ (w.pools k).lost
+    → (w'.pools k).lossLimit ≡ (w.pools k).lossLimit
+    → beyond bad k w' ≡ beyond bad k w
+unfolding beyond loss
+agree_beyond {bad} {w} {w'} k good A same lost limit =
+    let b : sumOf (at-stake (look w') bad k) w'.portfolios
+        ≡ sumOf (at-stake (look w) bad k) w.portfolios =
+      rw same (sumOf_congr _ _ w.portfolios λ i p at. agree_stake k good A p) in
+    rw (b, lost, limit, A.price k good) refl
+
+-- What a step of the environment leaves alone
+env_same : (op : Op) (k : ℕ) {w w' : World}
+    → ours op ≡ false
+    → step op w ≡ some w'
+    → (w'.portfolios ≡ w.portfolios) × ((w'.pools k).lost ≡ (w.pools k).lost)
+unfolding step
+env_same (quote-listing n q) k o h =
+    (rw (sym (some_injective h)) refl, step_lost (quote-listing n q) k h refl)
+env_same (quote-pool n q) k o h =
+    (rw (sym (some_injective h)) refl, step_lost (quote-pool n q) k h refl)
+env_same (donate-listing n a) k o h =
+    (rw (sym (some_injective h)) refl, step_lost (donate-listing n a) k h refl)
+env_same (donate-pool n a) k o h =
+    (rw (sym (some_injective h)) refl, step_lost (donate-pool n a) k h refl)
+env_same (tick t) k o h =
+    (rw (sym (some_injective (guard_spec _ h).1)) refl, step_lost (tick t) k h refl)
+env_same open-portfolio k o h = absurd grind
+env_same (open-stake n) k o h = absurd grind
+env_same (supplies i a least) k o h = absurd grind
+env_same (redeems i n least) k o h = absurd grind
+env_same (deposits i slot n a) k o h = absurd grind
+env_same (borrows i slot n a) k o h = absurd grind
+env_same (withdraws i slot a) k o h = absurd grind
+env_same (repays i slot limit) k o h = absurd grind
+env_same (liquidates i d c limit least) k o h = absurd grind
+env_same (marks i fl) k o h = absurd grind
+
+-- A history from the world `w0` in which the kernel's operations are free, and between them nothing changes
+-- that counts, but for the prices of the bad assets: `Agree` holds for any quote of those and any gift to a
+-- vault, as shown below, and for time that passes without interest and lets no other price expire. `n` is how
+-- many liquidations there were since the pool `k` was last open.
+pub data Quiet (bad : Bad) (k : ℕ) (w0 : World) : World → ℕ → Type 0 where
+  calm : Quiet bad k w0 w0 0
+  works : {w w' : World} {n : ℕ} (op : Op)
+      → Quiet bad k w0 w n
+      → ours op ≡ true
+      → step op w ≡ some w'
+      → Quiet bad k w0 w' (cond (is-open k w') 0 (n + cond (liquidation op) 1 0))
+  lies : {w w' : World} {n : ℕ} (op : Op)
+      → Quiet bad k w0 w n
+      → ours op ≡ false
+      → step op w ≡ some w'
+      → Agree bad (look w) (look w')
+      → Quiet bad k w0 w' n
+
+pub quiet_live : {bad : Bad} {k : ℕ} {w0 w : World} {n : ℕ} → Live w0 → Quiet bad k w0 w n → Live w
+quiet_live L calm = L
+quiet_live L (works op Q o h) = next op (quiet_live L Q) h
+quiet_live L (lies op Q o h A) = next op (quiet_live L Q) h
+
+-- `h` is what was hidden at the start.
+record Still (bad : Bad) (k atom h : ℕ) (w : World) (n : ℕ) : Type 0 where
+  fits : Coarse atom w
+  hides : all-hidden bad w ≤ h
+  within : beyond bad k w ≤ (h + exposure-limits bad w + 2 * atom * n) * SCALE
+
+open_within : (bad : Bad) (k atom h n : ℕ) {w : World}
+    → Live w
+    → all-hidden bad w ≤ h
+    → is-open k w ≡ true
+    → beyond bad k w ≤ (h + exposure-limits bad w + 2 * atom * n) * SCALE
+open_within bad k atom h n {w} L hides o =
+    let few = exposure_capped bad L in
+    le_trans (open_beyond bad k (live_inv L) o)
+      (mul-le-mul_right SCALE (omega (hides, few, zero-le {n = 2 * atom * n})))
+
+-- Nothing is hidden at the start of a group, and by `starts_open` every pool is open then.
+pub starts_clean : (bad : Bad) {w : World} → Start w → all-hidden bad w ≡ 0
+unfolding all-hidden
+starts_clean bad s = rw s.portfolios refl
+
+fits_back :
+    (op : Op) {w w' : World} (atom : ℕ) → step op w ≡ some w' → Coarse atom w' → Coarse atom w
+fits_back op {w} {w'} atom h fits j =
+    subst (λ m. ceilDiv m PRICE-ONE ≤ atom) ((step_settings op h).pool j).maxPrice (fits j)
+
+quiet_still : {bad : Bad} {k atom : ℕ} {w0 w : World} {n : ℕ}
+    → among k bad.pools ≡ false
+    → Live w0
+    → is-open k w0 ≡ true
+    → Coarse atom w
+    → Quiet bad k w0 w n
+    → Still bad k atom (all-hidden bad w0) w n
+quiet_still {bad} {k} {atom} {w0} good L0 o0 fits calm = record {
+  fits = fits;
+  hides = le_refl _;
+  within = open_within bad k atom (all-hidden bad w0) 0 L0 (le_refl _) o0;
+}
+quiet_still {bad} {k} {atom} {w0} good L0 o0 fits (works {w = w} {w' = w'} {n = n} op Q o h) =
+    let L = quiet_live L0 Q in
+    let S = quiet_still good L0 o0 (fits_back op atom h fits) Q in
+    let hides : all-hidden bad w' ≤ all-hidden bad w0 =
+      le_trans (step_hidden op bad o L h) S.hides in
+    let limits : exposure-limits bad w' ≡ exposure-limits bad w =
+      limits_same bad (step_settings op h)
+        λ j. ap (λ v. v.index j) (look_same op o (live_inv L) h) in
+    record { fits = fits; hides = hides; within = split (is-open k w') refl L S hides limits }
+  where
+    split : (c : Bool)
+        → is-open k w' ≡ c
+        → Live w
+        → Still bad k atom (all-hidden bad w0) w n
+        → all-hidden bad w' ≤ all-hidden bad w0
+        → exposure-limits bad w' ≡ exposure-limits bad w
+        → beyond bad k w'
+          ≤ (all-hidden bad w0
+              + exposure-limits bad w'
+              + 2 * atom * cond c 0 (n + cond (liquidation op) 1 0))
+            * SCALE
+    split true i L S hides limits =
+        open_within bad k atom (all-hidden bad w0) 0 (next op L h) hides i
+    split false i L S hides limits =
+        rw limits (more (liquidation op) S.within (step_beyond op bad k atom o L good S.fits h i))
+      where
+        more : {e b b' : ℕ} (c : Bool)
+            → b ≤ (e + 2 * atom * n) * SCALE
+            → b' ≤ b + cond c (2 * atom) 0 * SCALE
+            → b' ≤ (e + 2 * atom * (n + cond c 1 0)) * SCALE
+        more true h le = omega (h, le, mul-add (2 * atom) n 1)
+        more false h le = omega (h, le)
+quiet_still {bad} {k} {atom} {w0} good L0 o0 fits (lies {w = w} {w' = w'} op Q o h A) =
+    let S = quiet_still good L0 o0 (fits_back op atom h fits) Q in
+    let same = env_same op k o h in
+    let settings = step_settings op h in
+    record {
+      fits = fits;
+      hides = rw (agree_hides {w = w} {w' = w'} A same.0) S.hides;
+      within =
+          rw (agree_beyond {w = w} {w' = w'} k good A same.0 same.1 (settings.pool k).lossLimit,
+              limits_same bad {w = w} {w' = w'} settings A.index)
+            S.within;
+    }
+
+-- What the pool lost is part of what goes beyond its limit.
+pub lost_within : (bad : Bad) (k : ℕ) (w : World)
+    → (w.pools k).lost * ONE * debtPrice (w.pools k) w.now
+      ≤ (w.pools k).lossLimit * ONE * debtPrice (w.pools k) w.now + beyond bad k w
+unfolding beyond loss
+lost_within bad k w = omega
+
+-- So whatever the bad assets' prices say, and however often, a pool that isn't bad loses its limit, the exposure
+-- limits of the bad assets once, the rounding, and what was hidden at the start, in quote units times `PRICE-ONE`.
+pub bad_prices_alone : {bad : Bad} {k atom : ℕ} {w0 w : World} {n : ℕ}
+    → among k bad.pools ≡ false
+    → Live w0
+    → is-open k w0 ≡ true
+    → Coarse atom w
+    → Quiet bad k w0 w n
+    → (w.pools k).lost * debtPrice (w.pools k) w.now
+      ≤ (w.pools k).lossLimit * debtPrice (w.pools k) w.now
+        + (all-hidden bad w0 + exposure-limits bad w + 2 * atom * n) * PRICE-ONE
+bad_prices_alone {bad} {k} {atom} {w0} {w} {n} good L o fits Q =
+    let q : ℕ = debtPrice (w.pools k) w.now in
+    le_of_mul-le-mul_right {k = ONE}
+      (omega (lost_within bad k w, (quiet_still good L o fits Q).within,
+        mul_right_comm (w.pools k).lost ONE q, mul_right_comm (w.pools k).lossLimit ONE q))
+      omega
+
+-- What agrees
+
+pub given_listing : {bad : Bad} (w : World) (n a : ℕ)
+    → Agree bad (look w) (
+        look (record w {
+          listings =
+              update w.listings n (record (w.listings n) { vault = (w.listings n).vault + a });
+        }))
+given_listing w n a = record {
+  index = λ j. refl;
+  price = λ j _. refl;
+  worth = λ j _.
+      at_update (λ j l. lenientPrice l w.now ≡ lenientPrice (w.listings j) w.now) w.listings n _ j
+        refl λ _. refl;
+  bonus = λ j. at_update (λ j l. l.bonus ≡ (w.listings j).bonus) w.listings n _ j refl λ _. refl;
+  most =
+      λ j. at_update (λ j l. l.maxPrice ≡ (w.listings j).maxPrice) w.listings n _ j refl λ _. refl;
+  most-owed = λ j. refl;
+}
+
+-- Neither a price nor tokens in the vault play a part in the interest.
+same_index :
+    (b : Pool) (q : Quote) (now : ℕ) → nextIndex (record b { quote = q }) now ≡ nextIndex b now
+unfolding nextIndex rate utilization
+same_index b q now = refl
+
+gift_index :
+    (b : Pool) (a now : ℕ) → nextIndex (record b { vault = b.vault + a }) now ≡ nextIndex b now
+unfolding nextIndex rate utilization
+gift_index b a now = refl
+
+pub given_pool : {bad : Bad} (w : World) (n a : ℕ)
+    → Agree bad (look w) (
+        look (record w {
+          pools = update w.pools n (record (w.pools n) { vault = (w.pools n).vault + a });
+        }))
+given_pool w n a = record {
+  index = λ j.
+      at_update (λ j b. nextIndex b w.now ≡ nextIndex (w.pools j) w.now) w.pools n _ j
+        (gift_index (w.pools n) a w.now) λ _. refl;
+  price = λ j _.
+      at_update (λ j b. debtPrice b w.now ≡ debtPrice (w.pools j) w.now) w.pools n _ j refl
+        λ _. refl;
+  worth = λ j _. refl;
+  bonus = λ j. refl;
+  most = λ j. refl;
+  most-owed =
+      λ j. at_update (λ j b. b.maxPrice ≡ (w.pools j).maxPrice) w.pools n _ j refl λ _. refl;
+}
+
+pub quoted_pool : {bad : Bad} (w : World) (n : ℕ) (q : Quote)
+    → among n bad.pools ≡ true
+    → Agree bad
+        (look w)
+        (look (record w { pools = update w.pools n (record (w.pools n) { quote = q }) }))
+quoted_pool {bad} w n q mine = record {
+  index = λ j.
+      at_update (λ j b. nextIndex b w.now ≡ nextIndex (w.pools j) w.now) w.pools n _ j
+        (same_index (w.pools n) q w.now) λ _. refl;
+  price = λ j.
+      at_update (λ j b. among j bad.pools ≡ false → debtPrice b w.now ≡ debtPrice (w.pools j) w.now)
+        w.pools n _ j (λ other. absurd (grind_qf (mine, other))) λ _ _. refl;
+  worth = λ j _. refl;
+  bonus = λ j. refl;
+  most = λ j. refl;
+  most-owed =
+      λ j. at_update (λ j b. b.maxPrice ≡ (w.pools j).maxPrice) w.pools n _ j refl λ _. refl;
+}

@@ -1,0 +1,135 @@
+-- What is sent for Solana's calls
+from RattleGenerated.Prelude use ThisTarget
+mod Asking ⦃this_target : ThisTarget⦄ where
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.onchain.crate.needs
+from Rattle.onchain.specs.Stories use then
+from Rattle.onchain.specs.Calls use CREATE, Fine, INVOKE, asks, create_words, invoke_words
+from Rattle.onchain.specs.Shown use shown_payment
+from Rattle.onchain.specs.Steps use Always, Leads, asking
+from Rattle.onchain.specs.World use HEAP
+from Rattle.std.specs.System.Io use Exchange
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleGenerated.Prelude use inl, inr
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub calls-vault_authority-ask-requires {𝓁} : needs.calls-vault_authority-ask-requires-goal {𝓁}
+calls-vault_authority-ask-requires known =
+    rw
+      (known.word.ensures.value, known.word-2.ensures.value, known.word-3.ensures.value,
+        known.word-4.ensures.value, known.word-5.ensures.value, known.word-6.ensures.value,
+        known.word-7.ensures.value, known.word-8.ensures.value, known.word-9.ensures.value,
+        known.word-10.ensures.value, known.word-11.ensures.value, known.vault_name.ensures.value)
+      (record {
+        plain = record {
+          unnamed-1 = omega;
+          fine = λ call it.
+            Fine.creates _ _ _ known.requires.plain.0 known.requires.plain.1 known.ranges.bump it;
+        };
+        io = known.requires.io;
+      })
+
+pub calls-find-ask-requires {𝓁} : needs.calls-find-ask-requires-goal {𝓁}
+calls-find-ask-requires known =
+    let last : known.if-both.value ≡ cond known.args.both 32 0 =
+      elim known.if-both.branch [
+        | inl way ↦ way.value-is ∙ rw way.if-both.is refl
+        | inr way ↦ way.value-is ∙ rw way.if-both.is refl
+      ] in
+    let (short, first, second, program) = known.requires.plain in
+    rw
+      (known.word.ensures.value, known.word-2.ensures.value, known.word-3.ensures.value,
+        known.word-4.ensures.value, known.word-5.ensures.value, known.word-6.ensures.value,
+        known.word-7.ensures.value, known.word-8.ensures.value, known.word-9.ensures.value,
+        known.word-10.ensures.value, known.word-11.ensures.value, last)
+      (record {
+        plain = record {
+          unnamed-1 = omega;
+          fine = λ call it. Fine.finds _ _ _ _ known.args.both _ known.ranges.name-length short first second program it;
+        };
+        io = known.requires.io;
+      })
+
+pub calls-pay-ask-requires {𝓁} : needs.calls-pay-ask-requires-goal {𝓁}
+calls-pay-ask-requires known =
+    let signers : known.if-signs.value ≡ cond known.args.p.now.signs (HEAP + 400) 0 =
+      elim known.if-signs.branch [
+        | inl way ↦ way.value-is ∙ rw way.if-signs.is refl
+        | inr way ↦ way.value-is ∙ rw way.if-signs.is refl
+      ] in
+    rw
+      (known.word.ensures.value, known.word-2.ensures.value, known.word-3.ensures.value,
+        known.word-4.ensures.value, known.word-5.ensures.value, known.word-6.ensures.value,
+        known.word-7.ensures.value, known.word-8.ensures.value, known.word-9.ensures.value,
+        known.word-10.ensures.value, known.word-11.ensures.value, known.word-12.ensures.value,
+        known.word-13.ensures.value, known.word-14.ensures.value, known.word-15.ensures.value,
+        known.word-16.ensures.value, known.word-17.ensures.value, known.word-18.ensures.value,
+        known.word-19.ensures.value, known.word-20.ensures.value, known.word-21.ensures.value,
+        known.word-22.ensures.value, known.word-23.ensures.value, known.word-24.ensures.value,
+        known.word-25.ensures.value, known.word-26.ensures.value, known.word-27.ensures.value,
+        known.word-28.ensures.value, known.word-29.ensures.value, known.word-30.ensures.value,
+        known.word-31.ensures.value, known.word-32.ensures.value, known.word-33.ensures.value,
+        known.word-34.ensures.value, known.word-35.ensures.value, known.word-36.ensures.value,
+        known.word-37.ensures.value, known.word-38.ensures.value, known.word-39.ensures.value,
+        known.word-40.ensures.value, known.word-41.ensures.value, known.word-42.ensures.value,
+        known.word-43.ensures.value, known.word-44.ensures.value, known.word-45.ensures.value,
+        known.flags.ensures.value, known.flags-2.ensures.value, known.flags-3.ensures.value,
+        known.flags-4.ensures.value, known.flags-5.ensures.value, known.flags-6.ensures.value,
+        known.flags-7.ensures.value, known.vault_name.ensures.value, known.transfer.ensures.value,
+        signers)
+      (record {
+        plain = record { unnamed-1 = omega; fine = λ call it. Fine.pays (shown_payment known.args.p.now) known.requires.plain it };
+        io = known.requires.io;
+      })
+
+pub calls-pay-returns {𝓁} : needs.calls-pay-returns-goal {𝓁}
+calls-pay-returns known =
+    let signers : known.if-signs.value ≡ cond known.args.p.now.signs (HEAP + 400) 0 =
+      elim known.if-signs.branch [
+        | inl way ↦ way.value-is ∙ rw way.if-signs.is refl
+        | inr way ↦ way.value-is ∙ rw way.if-signs.is refl
+      ] in
+    let sent :
+        [ known.word.result, known.word-2.result, known.word-3.result, known.word-4.result,
+          known.word-5.result, known.word-6.result, known.word-7.result, known.word-8.result,
+          known.word-9.result, known.word-10.result, known.word-11.result, known.flags.result,
+          known.word-12.result, known.flags-2.result, known.word-13.result, known.flags-3.result,
+          known.word-14.result, known.word-15.result, known.word-16.result, known.word-17.result,
+          known.word-18.result, known.word-19.result, known.flags-4.result, known.word-20.result,
+          known.word-21.result, known.word-22.result, known.word-23.result, known.word-24.result,
+          known.word-25.result, known.flags-5.result, known.word-26.result, known.word-27.result,
+          known.word-28.result, known.word-29.result, known.word-30.result, known.word-31.result,
+          known.flags-6.result, known.word-32.result, known.word-33.result, known.word-34.result,
+          known.word-35.result, known.word-36.result, known.word-37.result, known.flags-7.result,
+          known.word-38.result, known.word-39.result, known.word-40.result, known.word-41.result,
+          known.word-42.result, known.word-43.result, known.word-44.result, known.word-45.result,
+          known.vault_name.result ] ++ [ known.transfer.result ] ≡ invoke_words (shown_payment known.args.p.now) =
+      rw
+        (known.word.ensures.value, known.word-2.ensures.value, known.word-3.ensures.value,
+          known.word-4.ensures.value, known.word-5.ensures.value, known.word-6.ensures.value,
+          known.word-7.ensures.value, known.word-8.ensures.value, known.word-9.ensures.value,
+          known.word-10.ensures.value, known.word-11.ensures.value, known.word-12.ensures.value,
+          known.word-13.ensures.value, known.word-14.ensures.value, known.word-15.ensures.value,
+          known.word-16.ensures.value, known.word-17.ensures.value, known.word-18.ensures.value,
+          known.word-19.ensures.value, known.word-20.ensures.value, known.word-21.ensures.value,
+          known.word-22.ensures.value, known.word-23.ensures.value, known.word-24.ensures.value,
+          known.word-25.ensures.value, known.word-26.ensures.value, known.word-27.ensures.value,
+          known.word-28.ensures.value, known.word-29.ensures.value, known.word-30.ensures.value,
+          known.word-31.ensures.value, known.word-32.ensures.value, known.word-33.ensures.value,
+          known.word-34.ensures.value, known.word-35.ensures.value, known.word-36.ensures.value,
+          known.word-37.ensures.value, known.word-38.ensures.value, known.word-39.ensures.value,
+          known.word-40.ensures.value, known.word-41.ensures.value, known.word-42.ensures.value,
+          known.word-43.ensures.value, known.word-44.ensures.value, known.word-45.ensures.value,
+          known.flags.ensures.value, known.flags-2.ensures.value, known.flags-3.ensures.value,
+          known.flags-4.ensures.value, known.flags-5.ensures.value, known.flags-6.ensures.value,
+          known.flags-7.ensures.value, known.vault_name.ensures.value, known.transfer.ensures.value,
+          signers)
+        refl in
+    record {
+      plain = tt;
+      io = (known.ask.ensures.io.0,
+        subst (λ (parts : List (List ℕ)). Leads known.io.old known.ask.io (asking INVOKE parts) Always) sent
+          known.ask.ensures.io.1);
+    }

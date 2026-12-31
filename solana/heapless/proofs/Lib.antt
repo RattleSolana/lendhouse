@@ -1,0 +1,5 @@
+mod proofs {𝓁} where
+pub mod Methods
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub from Rattle.heapless.crate.proofs.Methods {𝓁} use
+    impl-Allocator-for-Nothing-allocate-by_hand, impl-Allocator-for-Nothing-deallocate-by_hand

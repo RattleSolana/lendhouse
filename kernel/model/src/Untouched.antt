@@ -1,0 +1,155 @@
+-- A listing or a pool that no operation ever named keeps its tokens as they are, so at the none that it began with.
+-- With `Among`, which says that portfolios and stakes only have what was named.
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+from lendhouse.Spec use
+    Entry, Op, Portfolio, World, accrue, amountIn, borrow, borrows, deposits, donate-listing, donate-pool,
+    liquidates, mark, marks, only, open-portfolio, open-stake, owed-by, pay, quote-listing, quote-pool, redeem,
+    redeems, repay, repays, step, sumOf, supplies, supply, tick, withdraw, withdraws
+from lendhouse.Lists use some_injective
+from lendhouse.Inv use Inv, accrue_pres
+from lendhouse.Ops use at_update, bind_spec, cleared_le, guard_spec, liquidate_is, seizure_le
+from lendhouse.Others use other_listings, other_pools
+from lendhouse.Among use All, Listed, Names
+
+-- Whether it adds tokens that nobody was asked for
+abbrev pub donates : Op → Bool
+donates (donate-listing _ _) = true
+donates (donate-pool _ _) = true
+donates _ = false
+
+apart : {P : ℕ → Type 0} {j k : ℕ} → (P j → ⊥) → P k → eqb j k ≡ false
+apart {P} {j} {k} never p = go (eqb j k) refl
+  where
+    go : (c : Bool) → eqb j k ≡ c → eqb j k ≡ false
+    go false h = h
+    go true h = let is : k ≡ j = grind_qf in absurd (never (subst P is p))
+
+pub find-entry : (k : ℕ) (es : List Entry)
+    → 0 < sumOf (amountIn k) es
+    → (n : ℕ) × (e : Entry) × (get_elem? es n ≡ some e) × (0 < e.amount) × (e.asset ≡ k)
+find-entry k [] more = absurd omega
+find-entry k (e ∷ es) more = go (λ m. find-entry k es m) (eqb e.asset k) refl (eqb e.amount 0) refl
+  where
+    Rest : Type 0
+    Rest = 0 < sumOf (amountIn k) es
+        → (n : ℕ) × (x : Entry) × (get_elem? es n ≡ some x) × (0 < x.amount) × (x.asset ≡ k)
+
+    Found : Type 0
+    Found = (n : ℕ) × (x : Entry) × (get_elem? (e ∷ es) n ≡ some x) × (0 < x.amount) × (x.asset ≡ k)
+
+    later : Rest → amountIn k e ≡ 0 → Found
+    later rest z = let (n, x, at, some-of, is) = rest (omega (more, z)) in (suc n, x, at, some-of, is)
+
+    go : Rest → (c : Bool) → eqb e.asset k ≡ c → (d : Bool) → eqb e.amount 0 ≡ d → Found
+    go rest true h false z = (0, e, refl, grind_qf, grind_qf)
+    go rest true h true z = later rest (rw h grind_qf)
+    go rest false h d z = later rest (rw h refl)
+
+owes-none : {P : ℕ → Type 0} {j : ℕ} (p : Portfolio) → (P j → ⊥) → All P p.debts → owed-by p j ≡ false
+owes-none {P} {j} p never A = go (owed-by p j) refl
+  where
+    go : (c : Bool) → owed-by p j ≡ c → owed-by p j ≡ false
+    go false h = h
+    go true h =
+        let (n, e, at, more, is) = find-entry j p.debts grind_qf in
+        absurd (never (subst P is (A n e at more)))
+
+some-held : (a n : ℕ) {c : Bool} → ltb 0 a && leb a n && c ≡ true → 0 < n
+some-held a n h = grind_qf h
+
+pub untouched_listings : {H D : ℕ → Type 0} (op : Op) {w w' : World} (j : ℕ)
+    → Listed H D w
+    → Names H D op
+    → (H j → ⊥)
+    → donates op ≡ false
+    → step op w ≡ some w'
+    → (w'.listings j).vault ≡ (w.listings j).vault
+unfolding step withdraw
+untouched_listings {H} (deposits i slot k a) j K n never d h =
+    ap (λ l. l.vault) (other_listings (deposits i slot k a) j h (apart {P = H} never n))
+untouched_listings {H} (withdraws i slot a) {w} j K n never d h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    let g = guard_spec _ e.2 in
+    let is = (K.portfolios i p.0 p.1).held slot e.0 e.1 (some-held a e.0.amount g.0) in
+    ap (λ l. l.vault)
+      (other_listings (withdraws i slot a) j h (rw (p.1, e.1) (apart {P = H} never is)))
+untouched_listings {H} (liquidates i dslot cslot limit least) {w} j K n never d h =
+    let L = liquidate_is i dslot cslot limit least h in
+    let is = (K.portfolios i L.p L.at-p).held cslot L.c L.at-c (omega (L.buys, seizure_le _ _ _ _ _ L.c.amount)) in
+    ap (λ l. l.vault)
+      (other_listings (liquidates i dslot cslot limit least) j h (rw (L.at-p, L.at-c) (apart {P = H} never is)))
+untouched_listings (quote-listing k q) {w} j K n never d h =
+    rw (sym (some_injective h)) (at_update (λ j l. l.vault ≡ (w.listings j).vault) w.listings k _ j refl (λ _. refl))
+untouched_listings (quote-pool k q) j K n never d h = rw (sym (some_injective h)) refl
+untouched_listings (tick t) j K n never d h = ap (λ l. l.vault) (other_listings (tick t) j h refl)
+untouched_listings open-portfolio j K n never d h = ap (λ l. l.vault) (other_listings open-portfolio j h refl)
+untouched_listings (open-stake k) j K n never d h = ap (λ l. l.vault) (other_listings (open-stake k) j h refl)
+untouched_listings (supplies i a l) j K n never d h = ap (λ l. l.vault) (other_listings (supplies i a l) j h refl)
+untouched_listings (redeems i a l) j K n never d h = ap (λ l. l.vault) (other_listings (redeems i a l) j h refl)
+untouched_listings (borrows i s k a) j K n never d h = ap (λ l. l.vault) (other_listings (borrows i s k a) j h refl)
+untouched_listings (repays i s a) j K n never d h = ap (λ l. l.vault) (other_listings (repays i s a) j h refl)
+untouched_listings (marks i f) j K n never d h = ap (λ l. l.vault) (other_listings (marks i f) j h refl)
+untouched_listings (donate-listing k a) j K n never d h = absurd (grind_qf d)
+untouched_listings (donate-pool k a) j K n never d h = absurd (grind_qf d)
+
+pub untouched_pools : {H D : ℕ → Type 0} (op : Op) {w w' : World} (j : ℕ)
+    → Inv w
+    → Listed H D w
+    → Names H D op
+    → (D j → ⊥)
+    → donates op ≡ false
+    → step op w ≡ some w'
+    → (w'.pools j).vault ≡ (w.pools j).vault
+unfolding step supply redeem borrow repay withdraw mark
+untouched_pools {D = D} (supplies i a least) {w} j I K n never d h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    ap (λ b. b.vault) (other_pools (supplies i a least) j I h (rw s.1 (apart {P = D} never (K.stakes i s.0 s.1))))
+untouched_pools {D = D} (redeems i a least) {w} j I K n never d h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    ap (λ b. b.vault) (other_pools (redeems i a least) j I h (rw s.1 (apart {P = D} never (K.stakes i s.0 s.1))))
+untouched_pools {D = D} (borrows i slot k a) {w} j I K n never d h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let free = owes-none {P = D} p.0 never (K.portfolios i p.0 p.1).debts in
+    ap (λ b. b.vault) (other_pools (borrows i slot k a) j I h (rw (p.1, free, apart {P = D} never n) refl))
+untouched_pools {D = D} (withdraws i slot a) {w} j I K n never d h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    ap (λ b. b.vault)
+      (other_pools (withdraws i slot a) j I h (rw p.1 (owes-none {P = D} p.0 never (K.portfolios i p.0 p.1).debts)))
+untouched_pools {D = D} (repays i slot limit) {w} j I K n never d h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    let g = guard_spec _ e.2 in
+    let I1 = accrue_pres (only e.0.asset) w I in
+    let some-owed : 0 < e.0.amount =
+      omega (cleared_le _ e.0.amount limit (I1.from-one e.0.asset), the-first (pay ((accrue (only e.0.asset) w).pools e.0.asset).index e.0.amount limit).cleared g.0) in
+    let is = (K.portfolios i p.0 p.1).debts slot e.0 e.1 some-owed in
+    ap (λ b. b.vault) (other_pools (repays i slot limit) j I h (rw (p.1, e.1) (apart {P = D} never is)))
+  where
+    the-first : (n : ℕ) {c : Bool} → ltb 0 n && c ≡ true → 0 < n
+    the-first n h = grind_qf h
+untouched_pools {D = D} (liquidates i dslot cslot limit least) {w} j I K n never d h =
+    let L = liquidate_is i dslot cslot limit least h in
+    ap (λ b. b.vault)
+      (other_pools (liquidates i dslot cslot limit least) j I h
+        (rw L.at-p (owes-none {P = D} L.p never (K.portfolios i L.p L.at-p).debts)))
+untouched_pools {D = D} (marks i f) {w} j I K n never d h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    ap (λ b. b.vault)
+      (other_pools (marks i f) j I h (rw p.1 (owes-none {P = D} p.0 never (K.portfolios i p.0 p.1).debts)))
+untouched_pools (quote-pool k q) {w} j I K n never d h =
+    rw (sym (some_injective h)) (at_update (λ j b. b.vault ≡ (w.pools j).vault) w.pools k _ j refl (λ _. refl))
+untouched_pools (quote-listing k q) j I K n never d h = rw (sym (some_injective h)) refl
+untouched_pools (tick t) j I K n never d h = ap (λ b. b.vault) (other_pools (tick t) j I h refl)
+untouched_pools open-portfolio j I K n never d h = ap (λ b. b.vault) (other_pools open-portfolio j I h refl)
+untouched_pools (open-stake k) j I K n never d h = ap (λ b. b.vault) (other_pools (open-stake k) j I h refl)
+untouched_pools (deposits i s k a) j I K n never d h = ap (λ b. b.vault) (other_pools (deposits i s k a) j I h refl)
+untouched_pools (donate-listing k a) j I K n never d h = absurd (grind_qf d)
+untouched_pools (donate-pool k a) j I K n never d h = absurd (grind_qf d)

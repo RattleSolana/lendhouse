@@ -1,0 +1,214 @@
+-- Calls, and the call of the routine for divisions.
+
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from RattleMiniProof.Solana.Blocks use Alike, Holds, Takes, alike_then, either_takes, own, simply_take, then_take
+from RattleMiniProof.Solana.Dividing use Divided, IsQuestion, Fits, by_one_runs, by_word_runs, pair, wide_runs
+from RattleMiniProof.Solana.Instructions use others_are, step_alu_reg, step_if
+from RattleMiniProof.Solana.Lines use Hold, Line, Values, after_lines, by, on
+from RattleMiniProof.Solana.Running use From, Goal, Linked, Runner, World, after_an_instruction, assume_words, forget_instruction, same_address, same_core
+from RattleMiniProof.Solana.Slots use size_of_slot
+from RattleMiniProof.Solana.Steps use step, step_counted
+from Solana.Division use answer, by_one, by_word, division, unless, either, start, by_bits, by_halves
+use Solana.Isa as I
+use SolanaMachine.Machine as M
+from SolanaMachine.Machine use Core, Saved, entered, goes, is_kept, set_register
+from native.Bits use le-bit_or_left, le-bit_or_right
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} {runner : Runner linked} {goal : Goal runner} {w : World runner}
+    {pc : ℕ} {s : Core} where
+  pub step_call_counted : (r : ℕ)
+      → At linked.text (I.call_reg r) pc
+      → r < 16
+      → s.register r % 8 ≡ 0
+      → From (after_an_instruction goal) w (s.register r) (entered (past (I.call_reg r) pc) s)
+      → From goal w pc s
+  unfolding I.call_reg
+  step_call_counted r at small whole rest =
+      let lands : s.register r / 8 * 8 ≡ s.register r = omega only whole in
+      let sized = ap (pc +◌) (size_of_slot 0x8D r 0 0 0) in
+      step_counted 0x8D r 0 0 0 _ at (omega, small, omega) others_are.3
+        (λ i. goes (lands i) (entered (sym sized i) s)) tt rest
+
+  pub step_call : (r : ℕ)
+      → At linked.text (I.call_reg r) pc
+      → r < 16
+      → s.register r % 8 ≡ 0
+      → From goal w (s.register r) (entered (past (I.call_reg r) pc) s)
+      → From goal w pc s
+  step_call r at small whole rest = step_call_counted r at small whole (forget_instruction rest)
+
+  pub step_leave : (last : Saved) (others : List Saved)
+      → At linked.text I.leave pc
+      → s.calls ≡ last ∷ others
+      → From goal w last.back
+          (record s {
+            register = λ r. cond (is_kept r) (last.register r) (s.register r);
+            calls = others;
+          })
+      → From goal w pc s
+  unfolding I.leave
+  step_leave last others at called rest =
+      step 0x95 0 0 0 0 _ at (omega, omega, omega) others_are.5
+        (ap (λ calls. M.returned calls s) called) tt rest
+
+-- ---- Which word is asked for
+
+abbrev pub asked : (which : ℕ) → Values → ℕ
+asked which u = cond (eqb which 0) (u 1) (cond (eqb which 1) (u 2) (cond (eqb which 2) (u 6) (u 7)))
+
+is_nothing : (a b : ℕ) → bit_or a b ≡ 0 → (a ≡ 0) × (b ≡ 0)
+is_nothing a b none = omega only (le-bit_or_left a b, le-bit_or_right a b, none)
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) (w : World runner) where
+  -- The routine up to its answer
+  divides : (v : Values) → IsQuestion v
+      → let wide = start ++ either I.ne 4 (I.num 0) by_bits
+          (I.concat [ I.alu I.mov 0 1, I.alu I.lsh 0 32 ]
+            ++ either I.ge 3 (I.reg 0) by_bits by_halves) in
+        Takes goal w
+          (I.concat [ I.alu_reg I.mov 0 2, I.alu_reg I.or 0 4 ]
+            ++ either I.eq 0 (I.num 0) by_word (either I.slt 4 (I.num 0) by_one wide))
+          v (Divided v)
+  divides v question =
+      let lines : List Line = [ on I.mov 0 2, on I.or 0 4 ] in
+      let small = question.small in
+      then_take goal w {Between = λ u. u ≡ after_lines lines v} (simply_take goal w lines refl refl)
+        λ u is.
+          let same : (u 1 ≡ v 1) × (u 2 ≡ v 2) × (u 3 ≡ v 3) × (u 4 ≡ v 4) × (u 5 ≡ v 5) =
+            (λ i. is i 1, λ i. is i 2, λ i. is i 3, λ i. is i 4, λ i. is i 5) in
+          let still : IsQuestion u = record {
+            small = omega only (small, same);
+            is_positive = omega only (question.is_positive, same);
+          } in
+          let back : (x : Values) → Divided u x → Divided v x = λ x ended. record {
+            whole =
+                (λ i. pair (x 1) (x 2) * pair (sym same.2 i) (sym same.3 i) + pair (x 6) (x 7))
+                ∙ ended.whole ∙ λ i. pair (same.0 i) (same.1 i);
+            is_least = omega only (ended.is_least, same);
+            same = ended.same ∙ same.4;
+            high_fits = ended.high_fits;
+          } in
+          λ from s at hold rest.
+            either_takes goal w {Then = Divided u} I.eq 0 (I.num 0) _ _ (omega, tt)
+              (λ none.
+                let empty : bit_or (v 2) (v 4) ≡ 0 =
+                  ap (λ (f : Values). f 0) (sym is) ∙ grind_qf only none in
+                let (no_high, no_other) = is_nothing (v 2) (v 4) empty in
+                by_word_runs goal w u
+                  (omega only (no_high, same), omega only (no_other, same),
+                    omega only (still.is_positive, no_other, same), still.small.0, still.small.2))
+              (λ _.
+                either_takes goal w {Then = Divided u} I.slt 4 (I.num 0) _ _ (omega, tt)
+                  (λ holds. by_one_runs goal w u still (grind_qf only (holds, still.small)))
+                  λ fails. wide_runs goal w u still (grind_qf only (fails, still.small)))
+              from s at hold λ t (x, held, ended, only).
+                rest t (x, held, back x ended, only)
+
+  -- What the caller of the routine finds
+  pub record Answers (word : ℕ) (last : Saved) (others : List Saved) (s t : Core) : Type 0 where
+    pub gives : t.register 0 ≡ word
+    pub kept : (r : ℕ) → is_kept r ≡ true → t.register r ≡ last.register r
+    pub above : (r : ℕ) → 10 < r → t.register r ≡ s.register r
+    pub calls : t.calls ≡ others
+    pub bytes : t.bytes ≡ s.bytes
+
+  leaves : (from word : ℕ) (s t : Core) (last : Saved) (others : List Saved)
+      → At linked.text I.leave from
+      → s.calls ≡ last ∷ others
+      → (Alike s t) × (t.register 0 ≡ word)
+      → ((x : Core) → Answers word last others s x → From goal w last.back x)
+      → From goal w from t
+  leaves from word s t last others at called has rest =
+      step_leave last others at (has.0.calls ∙ called)
+        (rest _ (record {
+          gives = has.1;
+          kept = λ r is. rw is refl;
+          above = λ r high.
+              let not_kept : is_kept r ≡ false = grind_qf only high in
+              rw not_kept (has.0.others r λ k below same. omega only (high, below, same));
+          calls = refl;
+          bytes = has.0.bytes;
+        }))
+
+  mod _ (which : ℕ) (u : Values) (s : Core) (last : Saved) (others : List Saved)
+      (called : s.calls ≡ last ∷ others) (is : (u 5 ≡ which) × (which < 4))
+      (goes_back : (x : Core) → Answers (asked which u) last others s x → From goal w last.back x) where
+    -- Up to here only `r0` has changed since the routine's answer was ready.
+    record IsNear (t : Core) : Type 0 where
+      alike : Alike s t
+      holds : (k : ℕ) → 0 < k → k < 9 → t.register k ≡ u k
+
+    near_with : (n : ℕ) (t : Core) → IsNear t → IsNear (set_register 0 n t)
+    near_with n t near = record {
+      alike = record {
+        others = λ other differs.
+            let not_zero : eqb other 0 ≡ false = grind_qf only (differs 0 omega) in
+            rw not_zero (near.alike.others other differs);
+        calls = near.alike.calls;
+        bytes = near.alike.bytes;
+      };
+      holds = λ k above below.
+          let not_zero : eqb k 0 ≡ false = grind_qf only above in
+          rw not_zero (near.holds k above below);
+    }
+
+    -- This word is in `r0` now, and it goes back if it is the one asked for.
+    offers : (from r k : ℕ) (next : Code) (t : Core)
+        → At linked.text (I.alu_reg I.mov 0 r ++ (unless I.ne 5 (I.num k) I.leave ++ next)) from
+        → (0 < r) × (r < 9)
+        → IsNear t
+        → (which ≡ k → asked which u ≡ u r)
+        → (¬ (which ≡ k) → (start : ℕ) (x : Core) → At linked.text next start → IsNear x → From goal w start x)
+        → From goal w from t
+    offers from r k next t at small near right wrong =
+        let after_move = rest_of at in
+        let choice = first_of after_move in
+        let x = set_register 0 (t.register r) t in
+        let near_x = near_with (t.register r) t near in
+        let is5 : t.register 5 ≡ which = near.holds 5 omega omega ∙ is.0 in
+        step_alu_reg I.mov 0 r (first_of at) (omega, omega only small) refl (
+          step_if I.ne 5 (I.num k) (size_of I.leave) (past (unless I.ne 5 (I.num k) I.leave) (past (I.alu_reg I.mov 0 r) from))
+            (first_of choice) (omega, tt) (past-join _ _ _)
+            (λ holds. wrong (grind_qf only (holds, is5)) _ x (rest_of after_move) near_x)
+            λ fails.
+              let is_it : which ≡ k = grind_qf only (fails, is5) in
+              leaves _ (asked which u) s x last others (rest_of choice) called
+                (near_x.alike, near.holds r small.0 small.1 ∙ sym (right is_it)) goes_back)
+
+    answer_runs : (from : ℕ) (t : Core) → At linked.text answer from → IsNear t → From goal w from t
+    unfolding answer
+    answer_runs from t at near =
+        offers from 1 0 _ t at omega near (λ is_it. rw is_it refl) λ not0 from1 t1 at1 near1.
+          offers from1 2 1 _ t1 at1 omega near1 (λ is_it. rw is_it refl) λ not1 from2 t2 at2 near2.
+            offers from2 6 2 _ t2 at2 omega near2 (λ is_it. rw is_it refl) λ not2 from3 t3 at3 near3.
+              let is_it : which ≡ 3 = omega only (is, not0, not1, not2) in
+              step_alu_reg I.mov 0 7 (first_of at3) omega refl (
+                leaves _ (asked which u) s _ last others (first_of (rest_of at3)) called
+                  ((near_with (t3.register 7) t3 near3).alike,
+                    near3.holds 7 omega omega ∙ rw is_it refl)
+                  goes_back)
+
+  -- The whole routine
+  pub division_runs : (from : ℕ) (s : Core) (last : Saved) (others : List Saved)
+      → At linked.text division from
+      → IsQuestion s.register
+      → s.register 5 < 4
+      → s.calls ≡ last ∷ others
+      → ((u : Values)
+          → Divided s.register u
+          → ((k : ℕ) → k < 9 → u k < 2 ^ 64)
+          → (x : Core) → Answers (asked (s.register 5) u) last others s x → From goal w last.back x)
+      → From goal w from s
+  unfolding division
+  division_runs from s last others at question small called rest =
+      divides s.register question from s (first_of at) (λ _ _. refl) λ t (u, held, divided, only). assume_words λ words.
+        answer_runs (s.register 5) u s last others called (divided.same, small)
+          (rest u divided λ k below. omega only (words.register k, held k below)) _ t
+          (rest_of at) (record { alike = only; holds = λ k _ below. held k below })

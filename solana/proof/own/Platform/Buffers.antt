@@ -1,0 +1,247 @@
+-- What MIR does with the buffer of a system call, and what is then in the machine's memory
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleDenotation.Platform use Buffer
+from RattleFunction.Agreement use Agree, Encodes, IsPublic, IsWellFormed
+from RattleFunction.Operations use IsShared
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use PointsInto, by_equality, by_test, load_reads, store_writes
+from RattleFunction.Proofs.Frame use InFrame, Start, no_slots
+from RattleFunction.Proofs.Moves use frame_after_store, has_reached_bytes, loaded_from, mapped_done, public_is_shared
+from RattleLanguage.Bytes use Bytes, end_of, in_range, range
+from RattleLanguage.MemoryOp use MemoryOp, load, store
+from RattleLanguage.Options use all
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use BlockId, Byte, Pointer, Provenance, byte, no_provenance, uninit
+from RattleMachine.Proofs.Progress use Goes, load_goes, plain_load, plain_store
+from RattleMachine.World use World, fill_buffers, perform_plain, send_buffers
+from RattleMemory.Memory use Block, Memory, MemoryChoice, load_bytes, perform_memory, store_bytes
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleMiniProof.Whole.Formed use ArePlaced, outside_start, store_keeps_form
+from RattleMiniProof.Whole.Worlds use comes, is_done, is_undefined
+from RattleThreads.Kernel use bytes_in
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleThreads.Proofs.Sharing.Recorded use done_injective
+from RattleThreads.Proofs.Sharing.Buffers use
+    are_bytes, as_bytes, byte_listed, bytes_length, merged, once_loaded, sends_actual, sent_as, store_of_nothing
+from SolanaMachine.Machine use written
+from SolanaMachine.Story use byte_of
+from native.Bool use leb, ltb
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub with_bytes : (setting : Setting) (memory : Memory) (bytes new : ℕ → ℕ)
+    → IsWellFormed setting memory bytes
+    → ((address : ℕ) → new address < 256)
+    → ((address n : ℕ) → setting.image.bytes address ≡ some n → new address ≡ n)
+    → IsWellFormed setting memory new
+with_bytes _ _ _ _ formed are_small has_image = record {
+  has_bytes = are_small;
+  has_image = has_image;
+  is_mapped = formed.is_mapped;
+  image_is_apart = formed.image_is_apart;
+  cache_is_apart = formed.cache_is_apart;
+  has_statics = formed.has_statics;
+  are_disjoint = formed.are_disjoint;
+  owns_stack = formed.owns_stack;
+}
+
+was_possible : (world : World) (o : MemoryOp) (choice : MemoryChoice o)
+    → Goes (perform_plain x86_64 0 o choice world)
+    → ¬ (perform_memory x86_64 o choice world.memory ≡ impossible)
+was_possible world o choice goes never = (rw never at goes).is_possible
+
+mod _ (Describes : Provenance → Type 0) (setting : Setting) (world : World) (bytes : ℕ → ℕ)
+    (formed : IsWellFormed setting world.memory bytes) (placed : ArePlaced setting world.memory)
+    (stack_is_low : end_of setting.stack ≤ outside_start) (pointer : Pointer) (size : ℕ)
+    (is_public : IsPublic Describes world.memory pointer.provenance) where
+  is_shared : IsShared world.memory pointer
+  is_shared = public_is_shared Describes world.memory pointer is_public
+
+  -- The buffer is the program's own.
+  abbrev pub IsLow : Type 0
+  IsLow = 0 < size → pointer.address + size ≤ outside_start
+
+  reached_is_low : (id : BlockId) (block : Block)
+      → PointsInto world.memory pointer size (id, block)
+      → 0 < size
+      → pointer.address + size ≤ outside_start
+  reached_is_low id block points is_positive =
+      let (real, reached) = has_reached_bytes world.memory pointer size id block is_shared points in
+      let last = reached (pointer.address + (size - 1)) (grind_qf only is_positive) in
+      let low = (placed.each id block points.1).3 real in
+      grind_qf only (last, low, is_positive)
+
+  abbrev buffer : Buffer
+  buffer = record { start = pointer; size = size }
+
+  -- The bytes that MIR sends are the machine's, if we choose what it sends for those that aren't set.
+  pub data Sends : Type 0 where
+    cant_send : send_buffers x86_64 0 bytes [ record { start = pointer; size = size } ] world ≡ undefined → Sends
+    sends : (after : World)
+        → send_buffers x86_64 0 bytes [ record { start = pointer; size = size } ] world
+          ≡ done ([ bytes_in bytes pointer.address size ], after)
+        → after.memory ≡ world.memory
+        → after.sleepers ≡ world.sleepers
+        → after.trace ≡ world.trace
+        → IsLow
+        → Sends
+
+  pub sending : Agree Describes world.memory bytes → Sends
+  sending agree =
+      elim (comes world (load pointer size 1) tt _ refl
+          (was_possible world (load pointer size 1) tt (plain_load x86_64 0 world pointer size 1))) [
+        | is_undefined never ↦ cant_send (rw never refl)
+        | is_done answer after moved went same_sleepers same_trace ↦
+            let (loaded, was_loaded, same) =
+              mapped_done (load_bytes world.memory pointer size 1) _ _ moved in
+            let is_answer : loaded ≡ answer = ap (λ (it : Bytes × Memory). it.0) same in
+            let same_bytes =
+              sends_actual size pointer.address answer (λ i. bytes (pointer.address + i)) bytes
+                λ index address inside is_at.
+                  let (id, block, _, found, has, is_byte) =
+                    loaded_from world.memory pointer size 1 loaded is_shared was_loaded index inside in
+                  let stands = agree id block (pointer.address + index) found has in
+                  let here = is_byte ∙ ap (λ (it : Bytes). it index) is_answer in
+                  one_byte (answer index) address (pointer.address + index) is_at (rw here at stands) in
+            sends after
+              (rw went (ap (λ (sent : List ℕ). done ([ sent ], after)) same_bytes))
+              (sym (ap (λ (it : Bytes × Memory). it.1) same)) same_sleepers same_trace
+              λ is_positive.
+                let (id, block, points, _) =
+                  load_reads world.memory pointer size 1 loaded is_positive was_loaded in
+                reached_is_low id block points is_positive
+      ]
+    where
+      one_byte : (it : Byte) (address place : ℕ)
+          → address ≡ place
+          → Encodes Describes world.memory it (bytes place)
+          → sent_as it (bytes place) ≡ bytes address
+      one_byte uninit address place same _ =
+          mod-eq_of_lt (formed.has_bytes place) ∙ ap bytes (sym same)
+      one_byte (byte n _) address place same (is_n, _) = sym is_n ∙ ap bytes (sym same)
+
+  -- ---- What a call answers
+
+  mod _ {start : Start setting} (frame : InFrame start Describes no_slots world.memory bytes)
+      (new : List ℕ) (has_size : length new ≡ size) (are_small : all (λ n. ltb n 256) new ≡ true) where
+    abbrev pub filled_bytes : ℕ → ℕ
+    filled_bytes = written pointer.address size (byte_of new) bytes
+
+    pub record Holds (memory : Memory) : Type 0 where
+      pub is_formed : IsWellFormed setting memory filled_bytes
+      pub are_placed : ArePlaced setting memory
+      pub in_frame : InFrame start Describes no_slots memory filled_bytes
+      pub is_low : IsLow
+
+    pub data Fills : Type 0 where
+      cant_fill : fill_buffers x86_64 0 [ record { start = pointer; size = size } ] [ new ] world ≡ undefined
+          → Fills
+      fills : (after : World)
+          → fill_buffers x86_64 0 [ record { start = pointer; size = size } ] [ new ] world ≡ done after
+          → Holds after.memory
+          → after.sleepers ≡ world.sleepers
+          → after.trace ≡ world.trace
+          → Fills
+
+    abbrev merged_with : (old : Bytes) → Bytes
+    merged_with = merged 0 [ new ] world buffer []
+
+    new_here : (old : Bytes) (index : ℕ)
+        → index < length new
+        → merged_with old index ≡ byte (byte_of new index) no_provenance
+    new_here old index is_early =
+        let long = bytes_length new in
+        let inside : in_range (range 0 (length (as_bytes new))) index ≡ true =
+          grind_qf only (long, is_early) in
+        let same : index - 0 ≡ index = omega only in
+        rw (inside, same) (byte_listed new index is_early)
+
+    here_or_not : (address : ℕ)
+        → in_range (range pointer.address size) address ≡ true
+        → byte_of new (address - pointer.address) < 256
+    here_or_not address inside = small new (address - pointer.address) are_small
+      where
+        small : (list : List ℕ) (i : ℕ) → all (λ n. ltb n 256) list ≡ true → byte_of list i < 256
+        small [] _ _ = omega
+        small (_ ∷ _) zero each = grind_qf only each
+        small (_ ∷ rest) (suc i) each = small rest i (grind_qf only each)
+
+    unchanged : (address : ℕ)
+        → in_range (range pointer.address size) address ≡ false
+        → bytes address ≡ filled_bytes address
+    unchanged address elsewhere = rw elsewhere refl
+
+    kept : (old : Bytes) (memory : Memory)
+        → store_bytes world.memory pointer size 1 (merged_with old) ≡ done memory
+        → Holds memory
+    kept old memory stored =
+        let (still_formed, still_placed, spares) =
+          store_keeps_form setting world.memory bytes formed placed stack_is_low pointer size 1 (merged_with old) memory stored in
+        record {
+          is_formed =
+              with_bytes setting memory bytes filled_bytes still_formed
+                (λ address.
+                  by_test (in_range (range pointer.address size) address)
+                    (λ inside. rw inside (here_or_not address inside))
+                    λ elsewhere. rw elsewhere (formed.has_bytes address))
+                λ address n has.
+                  by_test (in_range (range pointer.address size) address)
+                    (λ inside. absurd (false≢true (sym (spares address inside) ∙ rw has refl)))
+                    λ elsewhere. rw elsewhere (formed.has_image address n has);
+          are_placed = still_placed;
+          in_frame =
+              by_equality size 0
+                (λ is_empty.
+                  let same : world.memory ≡ memory =
+                    done_injective (sym (store_of_nothing world.memory pointer size (merged_with old) (grind_qf only is_empty)) ∙ stored) in
+                  let same_bytes : bytes ≡ filled_bytes = λ i address.
+                    unchanged address (grind_qf only is_empty) i in
+                  subst (λ (it : Memory × (ℕ → ℕ)). InFrame start Describes no_slots it.0 it.1)
+                    (λ i. (same i, same_bytes i)) frame)
+                λ is_not.
+                  (frame_after_store frame formed pointer size 1 (merged_with old) memory filled_bytes is_shared
+                    (omega only is_not) stored
+                    (λ address inside.
+                      let index = address - pointer.address in
+                      let is_early : index < length new = grind_qf only (inside, has_size) in
+                      let is_listed = byte_listed new index is_early in
+                      rw (inside, new_here old index is_early) (refl, tt))
+                    λ address elsewhere. rw elsewhere refl).0;
+          is_low = λ is_positive.
+              let (id, block, points, _) =
+                store_writes world.memory pointer size 1 (merged_with old) memory is_positive stored in
+              reached_is_low id block points is_positive;
+        }
+
+    allowed :
+        leb (length (as_bytes new)) size && all is_byte (as_bytes new) ≡ true
+    allowed =
+        let long = bytes_length new ∙ has_size in
+        let small = are_bytes new ∙ are_small in
+        rw small (grind_qf only long)
+
+    pub filling : Fills
+    filling = by_load (load_bytes world.memory pointer size 1) refl
+      where
+        by_load : (loaded : Result Bytes) → load_bytes world.memory pointer size 1 ≡ loaded → Fills
+        by_load undefined went = cant_fill (once_loaded 0 [ new ] world buffer [] allowed undefined went)
+        by_load impossible went =
+            absurd ((rw went at (load_goes world.memory pointer size 1)).is_possible)
+        by_load (done old) went =
+            let is_filled = once_loaded 0 [ new ] world buffer [] allowed (done old) went in
+            let o = store pointer size 1 (merged_with old) in
+            elim (comes world o tt _ refl (was_possible world o tt (plain_store x86_64 0 world pointer size 1 (merged_with old)))) [
+              | is_undefined never ↦ cant_fill (is_filled ∙ rw never refl)
+              | is_done answer after moved stored same_sleepers same_trace ↦
+                  let (memory, was_stored, same) =
+                    mapped_done (store_bytes world.memory pointer size 1 (merged_with old)) _ _ moved in
+                  let is_after : memory ≡ after.memory = ap (λ (it : Unit {0} × Memory). it.1) same in
+                  fills after (is_filled ∙ rw stored refl)
+                    (subst Holds is_after (kept old memory was_stored))
+                    same_sleepers same_trace
+            ]

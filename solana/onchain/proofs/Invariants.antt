@@ -1,0 +1,108 @@
+-- What each loop keeps
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.onchain.crate.given
+from Rattle.onchain.specs.Calls use AllFine, infos, joined, metas, seed_words, signer_words
+from Rattle.onchain.specs.Input use count, entry, size_to, view_to
+from Rattle.onchain.specs.Naming use Adds, shown_named, shown_seeds
+from Rattle.onchain.specs.Shown use ArePlaced, IsContentsTo, IsHeads, shown
+from Rattle.onchain.specs.Steps use Leads, same
+from Rattle.onchain.specs.World use INPUT, World
+from native.List use get_elem?, length, take
+from std.List use map, ◌++◌
+from std.Path use ◌≡◌
+from Rattle.accounts.specs use views as shown_views
+from std.Option use some
+
+abbrev pub append {𝓁} : given.append-given {𝓁, _}
+append = record {
+  loop-i = λ now.
+      (now.i ≤ length now.bytes.now)
+      × (length now.sent.old ≡ 440)
+      × (take (now.at + now.i) now.sent.old ≡ take now.at now.args.sent.old ++ take now.i now.bytes.now);
+}
+
+abbrev pub ask {𝓁} : given.ask-given {𝓁, _}
+ask = record {
+  loop-i = λ now.
+      (now.i ≤ length now.words.now)
+      × (length now.sent ≡ 440)
+      × (take (8 * now.i) now.sent ≡ joined (take now.i now.words.now));
+}
+
+abbrev pub input-heads {𝓁} : given.input-heads-given {𝓁, _}
+input-heads = record {
+  loop-i = λ now.
+      (now.i ≤ now.count) × (INPUT ≤ now.at) × (now.at ≤ 2 ^ 62) × ArePlaced now.out.old now.i
+      × (AllFine now.io.now
+        × Leads now.io.old now.io.now same
+          (λ _ s. (now.count ≡ count s.world) × (now.at ≡ entry s.world now.i) × IsHeads s.world now.out.old now.i));
+}
+
+abbrev pub input-contents {𝓁} : (generics : _) → given.input-contents-given {𝓁, _} generics
+input-contents generics = record {
+  loop-i = λ now.
+      (now.i ≤ length now.heads.now)
+      × (AllFine now.io.now
+        × Leads now.io.old now.io.now same (λ _ s. IsContentsTo generics.EACH s.world now.heads.now now.out.old now.i));
+}
+
+abbrev pub invoking-push {𝓁} : given.invoking-push-given {𝓁, _}
+invoking-push = record {
+  loop-i = λ now.
+      (now.i ≤ length now.part.now)
+      × (take (now.at + now.i) now.m.old.bytes ≡ take now.at now.args.m.old.bytes ++ take now.i now.part.now);
+}
+
+abbrev pub invoking-infos {𝓁} : given.invoking-infos-given {𝓁, _}
+invoking-infos = record {
+  loop-i = λ now.
+      (now.i ≤ length now.accounts.now) × (now.m.old.size ≤ 1024)
+      × Adds now.args.m.old now.m.old (infos (take now.i (map shown_named now.accounts.now)));
+}
+
+abbrev pub invoking-metas {𝓁} : given.invoking-metas-given {𝓁, _}
+invoking-metas = record {
+  loop-i = λ now.
+      (now.i ≤ length now.accounts.now) × (now.m.old.size ≤ 1024)
+      × Adds now.args.m.old now.m.old (metas (take now.i (map shown_named now.accounts.now)));
+}
+
+abbrev pub invoking-signs {𝓁} : given.invoking-signs-given {𝓁, _}
+invoking-signs = record {
+  loop-i = λ now.
+      (now.i ≤ now.signers) × (now.m.old.size ≤ 1024)
+      × (now.next ≡ now.at + 16 * (now.each * now.i))
+      × (now.next ≤ now.at + 256 * now.i)
+      × Adds now.args.m.old now.m.old (signer_words now.at now.each now.i);
+}
+
+abbrev pub invoking-places {𝓁} : given.invoking-places-given {𝓁, _}
+invoking-places = record {
+  loop-i = λ now.
+      (now.i ≤ length now.seeds.now) × (now.m.old.size ≤ 1024)
+      × (now.next ≡ now.at + length (joined (take now.i (shown_seeds now.seeds.now))))
+      × (now.next ≤ now.at + 32 * now.i)
+      × Adds now.args.m.old now.m.old (seed_words now.at (take now.i (shown_seeds now.seeds.now)));
+}
+
+abbrev pub invoking-all {𝓁} : given.invoking-all-given {𝓁, _}
+invoking-all = record {
+  loop-i = λ now.
+      (now.i ≤ length now.seeds.now) × (now.m.old.size ≤ 1024)
+      × Adds now.args.m.old now.m.old (take now.i (shown_seeds now.seeds.now));
+}
+
+abbrev pub views-views {𝓁} : (generics : _) → given.views-views-given {𝓁, _} generics
+views-views generics = record {
+  loop-i = λ now.
+      (now.i ≤ length now.heads.now)
+      × ((w : World)
+        → IsContentsTo generics.EACH w now.heads.now now.contents.now (length now.heads.now)
+        → shown_views (take now.i now.out) ≡ map (view_to generics.EACH w) (map shown (take now.i now.heads.now)))
+      × ((i : ℕ) (v : _)
+        → i < now.i
+        → get_elem? now.out i ≡ some v
+        → (h : _) × (get_elem? now.heads.now i ≡ some h) × (length v.«data».now ≡ size_to generics.EACH h.place.long));
+}

@@ -1,0 +1,159 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== The machine keeps the return address, and the caller moves its frame's pointer back.
+from Rattle.assembler.specs.Instructions use Rsp
+---- becomes
+from RattleMiniProof.Machine.Placed use past-join
+from RattleMiniProof.Solana.Convention use HasLeft
+from RattleMiniProof.Solana.Instructions use step_alu
+use Solana.Isa as I
+from Rattle.assembler.specs.Machine use wrap
+from SolanaMachine.Machine use set_register
+==== 
+      → IsAt this (after_return home) back
+      → past (after_return home) back ≡ to
+---- becomes
+      → IsAt this (after_return this.plan home) back
+      → past (after_return this.plan home) back ≡ to
+==== 
+                called = called_as called (core_of this.host.chip start.cpu) shows.register refl;
+---- becomes
+                called = called_as called (core_of start.cpu) shows.register shows.calls refl;
+==== 
+              let top = has_top made.called (word_passing home.type) in
+---- becomes
+              let top = has_top made.called in
+==== 
+                          is_start made.called (word_passing home.type) home.type callee
+                            valid.well_formed (home_facts this target home is_home)
+---- becomes
+                          is_start made.called valid.well_formed (word_passing home.type) home.type
+                            (home_facts this target home is_home)
+==== 
+            ++ call_code this.host.places this.plan word it.passed home
+            ++ after_return home))
+---- becomes
+            ++ (call_code this.plan this.host.places word it.passed home
+              ++ after_return this.plan home)))
+==== 
+      let call_part = call_code this.host.places this.plan word laid.passed home in
+      let is_code : first ++ call_part ++ after_return home ≡ code = some-injective _ _ fourth in
+      let whole : IsAt this (first ++ call_part ++ after_return home) from = rw is_code at in
+---- becomes
+      let call_part = call_code this.plan this.host.places word laid.passed home in
+      let last = after_return this.plan home in
+      let is_code : first ++ (call_part ++ last) ≡ code = some-injective _ _ fourth in
+      let whole : IsAt this (first ++ (call_part ++ last)) from = rw is_code at in
+==== 
+                                (omega only (placed.2, this.host.places_fit _ placed.0 placed.1))
+---- becomes
+                                (omega only (placed.2,
+                                  this.host.is_aligned (function callee home.type 1) _ placed.0 refl
+                                    placed.1))
+==== 
+                                      size_of-join first (call_part ++ after_return home),
+                                      size_of-join call_part (after_return home)))
+---- becomes
+                                      size_of-join first (call_part ++ last),
+                                      size_of-join call_part last))
+==== 
+      let s = core_of this.host.chip now.cpu in
+      let first = core_of this.host.chip it.entry.cpu in
+---- becomes
+      let s = core_of now.cpu in
+      let first = core_of it.entry.cpu in
+==== 
+      let top = has_top it.called passing in
+---- becomes
+      let top = has_top it.called in
+==== 
+          (result_place this.host.setting (signature_with it.values passing) first it.home.type) in
+---- becomes
+          (result_place this.host.setting first it.values passing it.home.type) in
+==== 
+      let registers : HasRegisters this s = record {
+        rsp = returned.is_back.1 ∙ it.called.has_stack;
+        rbp = (cc only returned.keeps_registers) ∙ it.called.registers.rbp;
+        others = (cc only returned.keeps_registers) ∙ it.called.registers.others;
+      } in
+      let at_back : it.back ≡ this.host.chip.program_counter now.cpu.registers =
+        let rsp : first.register Rsp ≡ stack_pointer this - 8 = omega only it.called.has_stack in
+        sym (returned.is_back.0 ∙ rw rsp it.called.returns_to) in
+      let resumes : At this goal scope.frames (caller exit.result) h it.back s =
+---- becomes
+      let (last, caller_facts, same_calls) = it.called.was_called in
+      let is_back = subst (λ saved. HasLeft this.host.setting first saved _ s) same_calls returned.is_back in
+      let at_back : it.back ≡ now.cpu.registers.counter =
+        sym (is_back.address ∙ caller_facts.returns_to) in
+      let u = set_register 9 (wrap (s.register 9 + this.plan.size)) s in
+      let registers : HasRegisters this u = record {
+        pointer =
+            omega only (is_back.registers 9 refl, caller_facts.pointer, order.has_frame, order.is_low);
+        calls = is_back.calls;
+      } in
+      let resumes : At this goal scope.frames (caller exit.result) h it.back s =
+        let done = I.alu I.add I.frame this.plan.size in
+        let keeps = rest_of it.code in
+        let after : Code = elim (is_word it.home.type) [ true ↦ keep_result it.home | false ↦ nothing ] in
+        let ends = sym (past-join done after it.back) ∙ it.ends in
+        let resumes_after : At this goal scope.frames (caller exit.result) h (past done it.back) u =
+==== 
+              keeps_typed it.target it.home exit.result rest it.is_home (rw is at it.code)
+---- becomes
+              keeps_typed it.target it.home exit.result rest it.is_home (rw is at keeps)
+==== 
+                (subst⁻¹ (λ end. GoesOn this goal scope end rest) (rw is at it.ends) goes_on)
+---- becomes
+                (subst⁻¹ (λ end. GoesOn this goal scope end rest) (rw is at ends) goes_on)
+==== 
+              finishing {scope = scope} it.target it.home exit.result rest it.is_home
+                λ ty listed typed. at_address (omega only (rw is_not at it.ends, size_of-nothing)) (
+                  goes_on _ h s (record {
+---- becomes
+              finishing {scope = scope} it.target it.home exit.result rest it.is_home
+                λ ty listed typed. at_address (omega only (rw is_not at ends, size_of-nothing)) (
+                  goes_on _ h u (record {
+==== 
+                          grows in_frame unless_lent;
+                  }))
+        ] in
+---- becomes
+                          grows in_frame unless_lent;
+                  }))
+        ] in
+        record { from = step_alu I.add 9 this.plan.size (first_of it.code) omega refl resumes_after.from } in
+==== 
+              (this.host.chip.program_counter now.cpu.registers) s)
+          exit.is_returning
+---- becomes
+              now.cpu.registers.counter s)
+          exit.is_returning
+==== 
+                    (this.host.chip.program_counter now.cpu.registers) s)
+                (ap
+---- becomes
+                    now.cpu.registers.counter s)
+                (ap
+==== 
+from Solana.Calls use call_code, function_call
+---- becomes
+from Solana.Calls use after_return, call_code, function_call, keep_result
+from RattleMini.Code use nothing
+==== 
+from RattleMiniProof.Control.Returned use HasReturned, Made, after_return, caller_of, site_of
+---- becomes
+from RattleMiniProof.Control.Returned use HasReturned, Made, caller_of, site_of
+==== 
+from std.Path use ap, fun_ext, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+---- becomes
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+==== 
+  after_call to now (it, exit) counts goes_on =
+---- becomes
+  unfolding after_return
+  after_call to now (it, exit) counts goes_on =
+==== System calls need this too.
+  blocks_are_above : {memory : Memory} {bytes : ℕ → ℕ}
+---- becomes
+  pub blocks_are_above : {memory : Memory} {bytes : ℕ → ℕ}

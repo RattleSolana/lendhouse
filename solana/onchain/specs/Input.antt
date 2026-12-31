@@ -1,0 +1,127 @@
+-- Where Solana puts what it gives a program, from the address `INPUT` on: the number of accounts (8), then each of them,
+-- then the length of the instruction (8), the instruction, and the program's own key (32).
+--
+-- An account starts with 255, or with the place of an earlier account that it repeats; then it has 8 bytes in all. Else
+-- they are that byte, whether it signs (1), can be written (1) and runs (1), a gap (4), its key (32), its owner (32), its
+-- lamports (8), the length of its data (8), the data, 10 KiB to grow, up to 7 bytes to a multiple of 8, and 8 more.
+--
+-- This is trusted, as it is how Solana describes it. ../../stamp/test.py and the kernel's tests run on a real validator.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from Rattle.onchain.specs.Calls use Place
+from Rattle.onchain.specs.World use INPUT, World, number, read
+from solana.Chain use Key, View
+from native.Bool use eqb, leb
+from native.List use get_or
+from std.Bool use Bool, cond, false, not
+from std.List use List, [], map, ◌++◌, ◌∷◌
+
+abbrev pub count : World → ℕ
+count w = number w INPUT
+
+abbrev pub is_new : World → (at : ℕ) → Bool
+is_new w at = eqb (w at) 255
+
+-- To the next multiple of 8
+abbrev pub rounded : ℕ → ℕ
+rounded n = (n + 7) / 8 * 8
+
+abbrev pub after : World → (at : ℕ) → ℕ
+after w at = cond (is_new w at) (rounded (at + 88 + number w (at + 80) + 10240) + 8) (at + 8)
+
+-- Where the entry number `n` stands
+abbrev pub entry : World → ℕ → ℕ
+entry w zero = INPUT + 8
+entry w (suc n) = after w (entry w n)
+
+-- Where the first `n` accounts start. One that repeats another starts where that does.
+abbrev pub starts : World → ℕ → List ℕ
+starts w zero = []
+starts w (suc n) =
+    let before = starts w n in
+    let at = entry w n in
+    before ++ [ cond (is_new w at) at (get_or before (w at) 0) ]
+
+-- What stands before an account's data
+pub record Head : Type 0 where
+  pub place : Place
+  pub key : Key
+  pub owner : Key
+  pub lamports : ℕ
+
+abbrev pub is_set : ℕ → Bool
+is_set byte = not (eqb byte 0)
+
+abbrev pub head : World → (start : ℕ) → Head
+head w start = record {
+  place = record {
+    start = start;
+    long = number w (start + 80);
+    signer = is_set (w (start + 1));
+    writable = is_set (w (start + 2));
+    runs = is_set (w (start + 3));
+  };
+  key = read w 32 (start + 8);
+  owner = read w 32 (start + 40);
+  lamports = number w (start + 72);
+}
+
+abbrev pub heads : World → ℕ → List Head
+heads w n = map (head w) (starts w n)
+
+-- What a program sees of an account's data: all of it, or none if that is more than `limit`, which is the most that it
+-- reads. So a longer one, such as a program, is there without its data.
+abbrev pub size_to : (limit long : ℕ) → ℕ
+size_to limit long = cond (leb long limit) long 0
+
+abbrev pub view_to : (limit : ℕ) → World → Head → View
+view_to limit w h = record {
+  key = h.key;
+  owner = h.owner;
+  signer = h.place.signer;
+  writable = h.place.writable;
+  lamports = h.lamports;
+  bytes = read w (size_to limit h.place.long) (h.place.start + 88);
+}
+
+abbrev pub views_to : (limit : ℕ) → World → List View
+views_to limit w = map (view_to limit w) (heads w (count w))
+
+-- What a pool takes with all its settings. A program that reads longer accounts has a limit of its own, and one whose accounts
+-- outgrow this can't be proved: `Fits` in its proofs fails.
+abbrev pub LIMIT : ℕ
+LIMIT = 336
+
+abbrev pub shown_size : ℕ → ℕ
+shown_size = size_to LIMIT
+
+abbrev pub view : World → Head → View
+view = view_to LIMIT
+
+abbrev pub views : World → List View
+views = views_to LIMIT
+
+-- The instruction and the program
+abbrev pub instruction : World → List ℕ
+instruction w = let at = entry w (count w) in read w (number w at) (at + 8)
+
+abbrev pub program_at : World → ℕ
+program_at w = let at = entry w (count w) in at + 8 + number w at
+
+abbrev pub program : World → Key
+program w = read w 32 (program_at w)
+
+-- ---- The accounts by their places
+
+abbrev pub accounts : World → List Head
+accounts w = heads w (count w)
+
+abbrev pub nobody : Head
+nobody = record {
+  place = record { start = INPUT; long = 0; signer = false; writable = false; runs = false };
+  key = [];
+  owner = [];
+  lamports = 0;
+}
+
+abbrev pub there : List Head → ℕ → Head
+there hs i = get_or hs i nobody

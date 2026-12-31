@@ -1,0 +1,148 @@
+-- What the proofs of both kernels say of Solana: accounts, what the code sees of them, token accounts
+-- and derived addresses
+from Prim.Native.Nat use ℕ, ◌<◌
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌≡◌
+
+from solana.Bytes use field, piece
+
+abbrev pub Key : Type 0
+Key = List ℕ
+
+-- What is stored at an address. An account that isn't `funded` has no lamports, and it is gone when the
+-- transaction ends.
+pub record Stored : Type 0 where
+  pub owner : Key
+  pub funded : Bool
+  pub bytes : List ℕ
+
+abbrev pub Chain : Type 0
+Chain = Key → Stored
+
+-- What the code sees of an account
+pub record View : Type 0 where
+  pub key : Key
+  pub owner : Key
+  pub signer : Bool
+  pub writable : Bool
+  pub lamports : ℕ
+  pub bytes : List ℕ
+
+abbrev pub stored : View → Stored
+stored v = record { owner = v.owner; funded = ltb 0 v.lamports; bytes = v.bytes }
+
+-- No account is there twice.
+abbrev pub Distinct : List View → Type 0
+Distinct vs =
+    (i j : ℕ) (a b : View) → get_elem? vs i ≡ some a → get_elem? vs j ≡ some b → a.key ≡ b.key → i ≡ j
+
+abbrev pub Seeing : Chain → List View → Type 0
+Seeing C vs = (i : ℕ) (v : View) → get_elem? vs i ≡ some v → C v.key ≡ stored v
+
+-- A token account's balance
+abbrev pub balance : Stored → ℕ
+balance a = field 8 64 a.bytes
+
+-- A token account of `mint` that only `authority` can take from: it has no delegate, and nobody else may close it.
+-- The token program keeps other things too, which the size tells apart, and it can still make a token
+-- account of one that isn't initialized.
+pub record Sealed (token mint authority : Key) (a : Stored) : Type 0 where
+  pub owner : a.owner ≡ token
+  pub size : length a.bytes ≡ 165
+  pub initialized : 0 < field 1 108 a.bytes
+  pub of-mint : piece 0 32 a.bytes ≡ mint
+  pub held : piece 32 32 a.bytes ≡ authority
+  pub no-delegate : field 4 72 a.bytes ≡ 0
+  pub no-closer : field 4 129 a.bytes ≡ 0
+
+-- What a program has to check of a token program's accounts: a mint, a vault, and an account that somebody
+-- pays from or into. Neither of the last two is frozen, or holds native SOL.
+pub record IsMint (token : Key) (v : View) : Type 0 where
+  pub owner : v.owner ≡ token
+  pub size : length v.bytes ≡ 82
+  pub initialized : field 1 45 v.bytes ≡ 1
+
+pub record IsVault (token mint authority : Key) (v : View) : Type 0 where
+  pub sealed : Sealed token mint authority (stored v)
+  pub active : field 1 108 v.bytes ≡ 1
+  pub not-native : field 4 109 v.bytes ≡ 0
+
+pub record IsPurse (token mint holder : Key) (v : View) : Type 0 where
+  pub owner : v.owner ≡ token
+  pub size : length v.bytes ≡ 165
+  pub of-mint : piece 0 32 v.bytes ≡ mint
+  pub held : piece 32 32 v.bytes ≡ holder
+  pub active : field 1 108 v.bytes ≡ 1
+  pub not-native : field 4 109 v.bytes ≡ 0
+
+-- `derive of bump` is the program's address for the account `of`, if the runtime allows it.
+abbrev pub Derivation : Type 0
+Derivation = Key → ℕ → Option Key
+
+-- The next two are assumed of the addresses for the accounts that `P` holds of, which are those that
+-- the program has on the chain. They would be false of all keys: there are more keys than addresses.
+
+-- Only the program can sign for an address that it derives, so none is ever a signer.
+abbrev pub Unsigned : Derivation → (Key → Type 0) → List View → Type 0
+Unsigned derive P vs =
+    (i : ℕ) (v : View) (of : Key) (bump : ℕ)
+    → P of
+    → get_elem? vs i ≡ some v
+    → v.signer ≡ true
+    → derive of bump ≡ some v.key
+    → ⊥
+
+-- No two accounts have the same authority.
+abbrev pub Unshared : Derivation → (Key → Type 0) → Type 0
+Unshared derive P = (a b h : Key) (x y : ℕ) → P a → P b → derive a x ≡ some h → derive b y ≡ some h → a ≡ b
+
+pub same-view : {o : Option View} {a b : View} → o ≡ some a → o ≡ some b → a ≡ b
+same-view h g = grind_qf (h, g)
+
+pub empty_differs : {y : ℕ} {ys : List ℕ} → [] ≡ y ∷ ys → ⊥
+empty_differs e = absurd grind
+
+pub same_head : {x y : ℕ} → eqb x y ≡ true → x ≡ y
+same_head h = grind_qf
+
+pub heads_differ : {x y : ℕ} {xs ys : List ℕ} → eqb x y ≡ false → x ∷ xs ≡ y ∷ ys → ⊥
+heads_differ {x} {y} h e = let f : x ≡ y = ap (λ l. get_or l 0 0) e in absurd (grind_qf (h, f))
+
+unfoldable pub same-key? : (a b : Key) → (a ≡ b) ⊎ (a ≡ b → ⊥)
+same-key? [] [] = inl refl
+same-key? [] (y ∷ ys) = inr empty_differs
+same-key? (x ∷ xs) [] = inr λ e. empty_differs (sym e)
+same-key? (x ∷ xs) (y ∷ ys) = go (eqb x y) refl (same-key? xs ys)
+  where
+    go : (b : Bool)
+        → eqb x y ≡ b
+        → (xs ≡ ys) ⊎ (xs ≡ ys → ⊥)
+        → (x ∷ xs ≡ y ∷ ys) ⊎ (x ∷ xs ≡ y ∷ ys → ⊥)
+    go true h (inl r) = inl (rw (same_head h, r) refl)
+    go true h (inr r) = inr λ e. r (ap (λ l. drop 1 l) e)
+    go false h r = inr (heads_differ h)
+
+-- What has happened on the chain since the program was deployed: its instructions, each with the accounts
+-- that it saw, its bytes and its effects, of type `E`, and the time between them, in which others act.
+-- Each entry has the clock and the chain that it led to. A log says nothing of whether that was allowed.
+pub data Log (E : Type 0) : ℕ → Chain → Type 0 where
+  begun : (now : ℕ) (C : Chain) → Log E now C
+  ran : {now : ℕ} {C : Chain} → Log E now C → (vs : List View) (ix : List ℕ) (out : E) (C' : Chain) → Log E now C'
+  waited : {now : ℕ} {C : Chain} → Log E now C → (now' : ℕ) (C' : Chain) → Log E now' C'
+
+-- That `L'` has one entry more than `L`
+pub data Next {E : Type 0} {now : ℕ} {C : Chain} (L : Log E now C) : {now' : ℕ} {C' : Chain} → Log E now' C' → Type 0 where
+  by-run : (vs : List View) (ix : List ℕ) (out : E) (C' : Chain) → Next L (ran L vs ix out C')
+  by-time : (now' : ℕ) (C' : Chain) → Next L (waited L now' C')
+
+-- The key of the token program, `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`
+abbrev pub TOKEN : Key
+TOKEN = [
+    6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237, 95, 91, 55,
+    145, 58, 140, 245, 133, 126, 255, 0, 169
+  ]

@@ -1,0 +1,241 @@
+-- No portfolio has a listing or a pool twice: an entry that isn't empty is all that its portfolio
+-- has of its asset. Section 3 of docs/kernel.md, and property 1 of §12.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Lists use some_injective
+from lendhouse.Spec use
+    Entry, Op, Portfolio, World, amountIn, borrow, borrows, clearAll, deposit, deposits, donate-listing,
+    donate-pool, emptyPortfolio, isEmpty, leave, liquidates, mark, marks, open-portfolio, open-stake, put,
+    quote-listing, quote-pool, redeem, redeems, reflag, repay, repays, settle, step, sumOf, supplies, supply, tick,
+    wantsFlag, withdraw, withdraws, writeOff
+from lendhouse.Sums use Everywhere, everywhere_append, everywhere_set, get_set_same, sumOf_set
+from lendhouse.Inv use Inv, amountIn_same, sumOf_leave
+from lendhouse.Ops use bind_spec, entry_le, guard_spec, liquidate_is
+from lendhouse.Isolation use get_set_other
+from lendhouse.Resets use reset_apart
+from lendhouse.Bounds use Live, live_inv, next, resets, start
+
+abbrev pub Single : List Entry → Type 0
+Single es = (i : ℕ) (x : Entry) → get_elem? es i ≡ some x → 0 < x.amount → sumOf (amountIn x.asset) es ≡ x.amount
+
+pub record Singles (p : Portfolio) : Type 0 where
+  pub held : Single p.held
+  pub debts : Single p.debts
+
+mine : (n : ℕ) (e : Entry) → amountIn e.asset (record e { amount = n }) ≡ n
+mine n e = grind_qf
+
+-- What changing the entry at `slot` has to keep.
+set_single : (es : List Entry) (slot : ℕ) (e new : Entry)
+    → get_elem? es slot ≡ some e
+    → (0 < new.amount → sumOf (amountIn new.asset) (set es slot new) ≡ new.amount)
+    → ((i : ℕ) (x : Entry)
+      → get_elem? es i ≡ some x
+      → (some slot ≡ some i → ⊥)
+      → 0 < x.amount
+      → sumOf (amountIn x.asset) (set es slot new) ≤ x.amount)
+    → Single (set es slot new)
+set_single es slot e new was here there i x h pos = go (eqb slot i) refl
+  where
+    go : (c : Bool) → eqb slot i ≡ c → sumOf (amountIn x.asset) (set es slot new) ≡ x.amount
+    go true same =
+        let at : slot ≡ i = grind_qf in
+        let is : x ≡ new =
+            some_injective
+              (sym h ∙ subst (λ j. get_elem? (set es slot new) j ≡ some new) at (get_set_same es slot e new was)) in
+        rw is (here (subst (λ y. 0 < y.amount) is pos))
+    go false other =
+        let apart : some slot ≡ some i → ⊥ = λ s. grind_qf (some_injective s) in
+        let old = sym (get_set_other es slot i new apart) ∙ h in
+        omega (there i x old apart pos, entry_le (set es slot new) i x h)
+
+of_other : (j k n : ℕ) → eqb k j ≡ false → amountIn j (record { asset = k; amount = n }) ≡ 0
+of_other j k n h = rw h refl
+
+add_single : (es : List Entry) (slot k a : ℕ) (e : Entry)
+    → Single es
+    → get_elem? es slot ≡ some e
+    → (e.amount ≡ 0) ⊎ (e.asset ≡ k)
+    → sumOf (amountIn k) (set es slot (record { asset = k; amount = 0 })) ≡ 0
+    → Single (set es slot (record { asset = k; amount = e.amount + a }))
+add_single es slot k a e S at same none-else =
+    set_single es slot e new at (λ pos. all) λ i x old apart pos. there i x old apart pos (eqb k x.asset) refl
+  where
+    new : Entry
+    new = record { asset = k; amount = e.amount + a }
+
+    blank : Entry
+    blank = record { asset = k; amount = 0 }
+
+    all : sumOf (amountIn k) (set es slot new) ≡ e.amount + a
+    all =
+        omega (sumOf_set (amountIn k) es slot e new at, sumOf_set (amountIn k) es slot e blank at, none-else,
+          amountIn_same k (e.amount + a), amountIn_same k 0)
+
+    was-none : (j : ℕ) → eqb k j ≡ false → amountIn j e ≡ 0
+    was-none j h = grind_qf
+
+    there : (i : ℕ) (x : Entry)
+        → get_elem? es i ≡ some x
+        → (some slot ≡ some i → ⊥)
+        → 0 < x.amount
+        → (c : Bool)
+        → eqb k x.asset ≡ c
+        → sumOf (amountIn x.asset) (set es slot new) ≤ x.amount
+    there i x old apart pos true h =
+        let is : k ≡ x.asset = grind_qf in
+        let part = entry_le (set es slot blank) i x (get_set_other es slot i blank apart ∙ old) in
+        absurd
+          (omega (subst (λ j. x.amount ≤ sumOf (amountIn j) (set es slot blank)) (sym is) part, none-else, pos))
+    there i x old apart pos false h =
+        omega (sumOf_set (amountIn x.asset) es slot e new at, S i x old pos, was-none x.asset h,
+          of_other x.asset k (e.amount + a) h)
+
+put_single : (es es' : List Entry) (slot k a : ℕ) → Single es → put es slot k a ≡ some es' → Single es'
+unfolding put
+put_single es es' slot k a S h =
+    let e = bind_spec (get_elem? es slot) _ h in
+    let g = guard_spec _ e.2 in
+    subst Single (some_injective g.1) (add_single es slot k a e.0 S e.1 (one e.0 _ g.0) (two e.0 _ g.0))
+  where
+    one : (e : Entry) (n : ℕ) → (eqb e.amount 0 || eqb e.asset k) && eqb n 0 ≡ true → (e.amount ≡ 0) ⊎ (e.asset ≡ k)
+    one e n h = grind
+
+    two : (e : Entry) (n : ℕ) → (eqb e.amount 0 || eqb e.asset k) && eqb n 0 ≡ true → n ≡ 0
+    two e n h = grind
+
+leave_single : (es : List Entry) (slot : ℕ) (e : Entry) (a : ℕ)
+    → Single es
+    → get_elem? es slot ≡ some e
+    → a ≤ e.amount
+    → Single (leave es slot e a)
+leave_single es slot e a S at le =
+    set_single es slot e (record e { amount = a }) at
+      (λ pos.
+        omega (sumOf_leave (amountIn e.asset) es slot e a at, S slot e at (omega (pos, le)), mine e.amount e,
+          mine a e))
+      λ i x old apart pos.
+        omega (sumOf_leave (amountIn x.asset) es slot e a at, S i x old pos, less (eqb e.asset x.asset))
+  where
+    less : (c : Bool) → cond c a 0 ≤ cond c e.amount 0
+    less true = le
+    less false = omega
+
+clear_single : (es : List Entry) → Single (clearAll es)
+clear_single [] i x h pos = grind
+clear_single (e ∷ es) zero x h pos = absurd grind
+clear_single (e ∷ es) (suc i) x h pos = absurd (none es i x h pos)
+  where
+    none : (es : List Entry) (i : ℕ) (x : Entry) → get_elem? (clearAll es) i ≡ some x → 0 < x.amount → ⊥
+    none [] i x h pos = grind
+    none (e ∷ es) zero x h pos = grind
+    none (e ∷ es) (suc i) x h pos = none es i x h pos
+
+-- Portfolios
+
+empty_singles : Singles emptyPortfolio
+empty_singles = record {
+  held = λ i x h pos. none emptyPortfolio.held i x refl h pos;
+  debts = λ i x h pos. none emptyPortfolio.debts i x refl h pos;
+}
+  where
+    nothing : (es : List Entry) (i : ℕ) (x : Entry) → isEmpty es ≡ true → get_elem? es i ≡ some x → x.amount ≡ 0
+    nothing [] i x e h = grind
+    nothing (y ∷ es) zero x e h = grind
+    nothing (y ∷ es) (suc i) x e h = nothing es i x grind h
+
+    none : (es : List Entry) (i : ℕ) (x : Entry)
+        → isEmpty es ≡ true
+        → get_elem? es i ≡ some x
+        → 0 < x.amount
+        → sumOf (amountIn x.asset) es ≡ x.amount
+    none [] i x e h pos = grind
+    none (y ∷ es) zero x e h pos = grind
+    none (y ∷ es) (suc i) x e h pos = absurd (omega (nothing es i x grind h, pos))
+
+settle_singles : (w : World) (i : ℕ) (p : Portfolio)
+    → Everywhere Singles w.portfolios
+    → Singles p
+    → Everywhere Singles (settle w i p).portfolios
+unfolding settle writeOff reflag
+settle_singles w i p all s = go (isEmpty p.held)
+  where
+    go : (c : Bool)
+        → Everywhere Singles (cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).portfolios
+    go true =
+        everywhere_set Singles w.portfolios i _ all (record { held = s.held; debts = clear_single p.debts })
+    go false = everywhere_set Singles w.portfolios i _ all (record { held = s.held; debts = s.debts })
+
+step_singles : (op : Op) {w w' : World}
+    → Inv w
+    → Everywhere Singles w.portfolios
+    → step op w ≡ some w'
+    → Everywhere Singles w'.portfolios
+unfolding step supply redeem deposit withdraw borrow repay mark reflag
+step_singles open-portfolio {w} I all h =
+    rw (sym (some_injective h)) (everywhere_append Singles w.portfolios emptyPortfolio all empty_singles)
+step_singles (open-stake k) I all h = rw (sym (some_injective h)) all
+step_singles (supplies i a least) {w} I all h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in rw (sym (some_injective (guard_spec _ s.2).1)) all
+step_singles (redeems i n least) {w} I all h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in rw (sym (some_injective (guard_spec _ s.2).1)) all
+step_singles (deposits i slot k a) {w} I all h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot k a) _ p.2 in
+    let s = all i p.0 p.1 in
+    rw (sym (some_injective (guard_spec _ held.2).1))
+      (everywhere_set Singles w.portfolios i _ all
+        (record { held = put_single p.0.held _ slot k a s.held held.1; debts = s.debts }))
+step_singles (borrows i slot k a) {w} I all h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let debts = bind_spec (put p.0.debts slot k _) _ p.2 in
+    let s = all i p.0 p.1 in
+    rw (sym (some_injective (guard_spec _ debts.2).1))
+      (everywhere_set Singles w.portfolios i _ all
+        (record { held = s.held; debts = put_single p.0.debts _ slot k _ s.debts debts.1 }))
+step_singles (withdraws i slot a) {w} I all h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    let s = all i p.0 p.1 in
+    rw (sym (some_injective (guard_spec _ e.2).1))
+      (everywhere_set Singles w.portfolios i _ all
+        (record { held = leave_single p.0.held slot e.0 _ s.held e.1 omega; debts = s.debts }))
+step_singles (repays i slot limit) {w} I all h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    let s = all i p.0 p.1 in
+    rw (sym (some_injective (guard_spec _ e.2).1))
+      (everywhere_set Singles w.portfolios i _ all
+        (record { held = s.held; debts = leave_single p.0.debts slot e.0 _ s.debts e.1 omega }))
+step_singles (liquidates i dslot cslot limit least) {w} I all h =
+    let L = liquidate_is i dslot cslot limit least h in
+    let s = all i L.p L.at-p in
+    rw L.result
+      (settle_singles _ i _ all
+        (record {
+          held = leave_single L.p.held cslot L.c _ s.held L.at-c omega;
+          debts = leave_single L.p.debts dslot L.d _ s.debts L.at-d omega;
+        }))
+step_singles (marks i fl) {w} I all h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let s = all i p.0 p.1 in
+    rw (sym (some_injective (guard_spec _ p.2).1))
+      (everywhere_set Singles w.portfolios i _ all (record { held = s.held; debts = s.debts }))
+step_singles (quote-listing k q) I all h = rw (sym (some_injective h)) all
+step_singles (quote-pool k q) I all h = rw (sym (some_injective h)) all
+step_singles (donate-listing k a) I all h = rw (sym (some_injective h)) all
+step_singles (donate-pool k a) I all h = rw (sym (some_injective h)) all
+step_singles (tick t) I all h = rw (sym (some_injective (guard_spec _ h).1)) all
+
+pub live_single : {w : World} → Live w → Everywhere Singles w.portfolios
+live_single (start s v) i p h = absurd (grind (s.portfolios, h))
+live_single (next op r h) i p at =
+    step_singles op (live_inv r) (live_single r) h i p at
+live_single (resets l r) i p at = live_single l i p (rw (sym (reset_apart r).0) at)

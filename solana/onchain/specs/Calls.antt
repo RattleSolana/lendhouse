@@ -1,0 +1,253 @@
+-- The calls of Solana that a program makes, by the exact bytes that it sends for them.
+--
+-- Everything that a call points to is among those bytes or in the input, so nothing about a call is left unsaid.
+-- Each starts with the call's five arguments. The rest follows from `HEAP + 40` on.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.onchain.specs.World use Ask, HEAP, INPUT, World, number, read
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use request
+from solana.Bytes use bytes-of
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub word : ℕ → List ℕ
+word = bytes-of 8
+
+abbrev pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (part ∷ parts) = part ++ joined parts
+
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+-- `sol_get_clock_sysvar`: the clock goes to `HEAP + 40`. Its first 8 bytes are the slot, and its last 8, from
+-- 32 on, the time in seconds.
+abbrev pub CLOCK : ℕ
+CLOCK = 3580583913
+
+abbrev pub clock_words : List (List ℕ)
+clock_words = [ word (HEAP + 40), word 0, word 0, word 0, word 0 ]
+
+-- `sol_get_sysvar`: 8 bytes of `SysvarLastRestartS1ot1111111111111111111111`, from its byte 0 on, go to `HEAP + 72`.
+-- They are the slot of the last restart, or 0 if there was none.
+abbrev pub SYSVAR : ℕ
+SYSVAR = 331461893
+
+abbrev pub restart_words : List (List ℕ)
+restart_words = [
+    word (HEAP + 40), word (HEAP + 72), word 0, word 8, word 0,
+    [ 6, 167, 213, 23, 25, 6, 221, 225 ], [ 205, 63, 148, 125, 202, 180, 200, 244 ],
+    [ 244, 245, 27, 173, 15, 152, 19, 184 ], [ 0, 210, 137, 71, 31, 192, 0, 0 ]
+  ]
+
+-- "vault", the bump, and two bytes that nothing uses
+abbrev pub vault_name : (bump : ℕ) → List ℕ
+vault_name bump = [ 118, 97, 117, 108, 116, bump, 0, 0 ]
+
+-- `sol_create_program_address`: the address of `program` for the seeds "vault", the key at `asset` and the bump goes to
+-- `HEAP + 96`.
+abbrev pub CREATE : ℕ
+CREATE = 2474062396
+
+abbrev pub create_words : (asset program bump : ℕ) → List (List ℕ)
+create_words asset program bump = [
+    word (HEAP + 40), word 3, word program, word (HEAP + 96), word 0,
+    -- The three seeds, each as where it is and how long
+    word (HEAP + 88), word 5, word asset, word 32, word (HEAP + 93), word 1,
+    vault_name bump
+  ]
+
+-- `sol_try_find_program_address`: the address of `program` with the highest bump that gives one goes to `HEAP + 96`, and
+-- that bump after it. The seeds are the first `long` bytes of `name`, the key at `first`, and if `both` the key at
+-- `second`.
+abbrev pub FIND : ℕ
+FIND = 1213221432
+
+abbrev pub find_words : (name : List ℕ) (long first second : ℕ) (both : Bool) (program : ℕ) → List (List ℕ)
+find_words name long first second both program = [
+    word (HEAP + 40), word 3, word program, word (HEAP + 96), word (HEAP + 128),
+    word (HEAP + 88), word long, word first, word 32, word second, word (cond both 32 0),
+    name
+  ]
+
+abbrev pub found : World → List ℕ × ℕ
+found w = (read w 32 (HEAP + 96), w (HEAP + 128))
+
+-- An account in the input: where it starts, the length of its data, and its flags
+pub record Place : Type 0 where
+  pub start : ℕ
+  pub long : ℕ
+  pub signer : Bool
+  pub writable : Bool
+  pub runs : Bool
+
+-- `sol_invoke_signed_c`: the program at `tokens` runs a `Transfer` of `amount` from `from` to `to`, for `authority`. If
+-- `signs`, then the caller signs for the address of the seeds "vault", the key at `asset` and the bump.
+abbrev pub INVOKE : ℕ
+INVOKE = 2720767109
+
+pub record Payment : Type 0 where
+  pub tokens : Place
+  pub from : Place
+  pub to : Place
+  pub authority : Place
+  pub amount : ℕ
+  pub signs : Bool
+  pub asset : ℕ
+  pub bump : ℕ
+
+abbrev pub flags : (first second third : Bool) → List ℕ
+flags first second third = [ bit first, bit second, bit third, 0, 0, 0, 0, 0 ]
+
+-- An account as the callee's instruction names it: its key, whether it may be written, and whether it signs
+abbrev pub meta_words : Place → (writable signer : Bool) → List (List ℕ)
+meta_words p writable signer = [ word (p.start + 8), flags writable signer false ]
+
+-- An account as the caller has it: its key, lamports, data with its length, owner, an epoch that nothing uses, and flags
+abbrev pub info_words : Place → List (List ℕ)
+info_words p = [
+    word (p.start + 8), word (p.start + 72), word p.long, word (p.start + 88), word (p.start + 40), word 0,
+    flags p.signer p.writable p.runs
+  ]
+
+abbrev pub invoke_words : Payment → List (List ℕ)
+invoke_words p =
+    [
+      word (HEAP + 40), word (HEAP + 128), word 4, word (cond p.signs (HEAP + 400) 0), word (bit p.signs),
+      -- The instruction: its program, its 3 accounts at `HEAP + 80` and its 9 bytes at `HEAP + 424`
+      word (p.tokens.start + 8), word (HEAP + 80), word 3, word (HEAP + 424), word 9
+    ]
+    ++ (meta_words p.from true false ++ (meta_words p.to true false ++ (meta_words p.authority false true
+    ++ (info_words p.from ++ (info_words p.to ++ (info_words p.authority ++ (info_words p.tokens
+    ++ [
+      -- From `HEAP + 352` on, the three seeds, and then where they are and how many
+      word (HEAP + 416), word 5, word p.asset, word 32, word (HEAP + 421), word 1,
+      word (HEAP + 352), word 3,
+      vault_name p.bump,
+      -- At `HEAP + 424`: 3 for `Transfer`, and the amount
+      3 ∷ word p.amount
+    ])))))))
+
+-- ---- Any other call of a program
+
+-- An account for the called program, and whether it may write it there and whether it signs
+pub record Named : Type 0 where
+  pub place : Place
+  pub writable : Bool
+  pub signer : Bool
+
+-- The caller signs for `signers` of its addresses. Each has `each` seeds, one address after the other in `seeds`. An
+-- empty seed changes nothing.
+pub record Call : Type 0 where
+  pub program : Place
+  pub accounts : List Named
+  pub bytes : List ℕ
+  pub signers : ℕ
+  pub each : ℕ
+  pub seeds : List (List ℕ)
+
+abbrev pub infos : List Named → List (List ℕ)
+infos [] = []
+infos (n ∷ rest) = info_words n.place ++ infos rest
+
+abbrev pub metas : List Named → List (List ℕ)
+metas [] = []
+metas (n ∷ rest) = meta_words n.place n.writable n.signer ++ metas rest
+
+-- Where the seeds of each signer are listed, and how many they are
+abbrev pub signer_words : (seeds_at each : ℕ) → (signers : ℕ) → List (List ℕ)
+signer_words at each zero = []
+signer_words at each (suc n) = signer_words at each n ++ [ word (at + 16 * (each * n)), word each ]
+
+-- Where each seed is, and how long
+abbrev pub seed_words : (at : ℕ) → List (List ℕ) → List (List ℕ)
+seed_words at [] = []
+seed_words at (seed ∷ rest) = word at ∷ (word (length seed) ∷ seed_words (at + length seed) rest)
+
+-- The parts stand one after the other, from `HEAP` on: the arguments and the instruction (80), the accounts as the caller
+-- has them (56 each, the program last), as the callee names them (16 each), the signers (16 each), their seeds (16 each),
+-- the bytes, and what the seeds are.
+abbrev pub signers_at : (accounts : ℕ) → ℕ
+signers_at accounts = HEAP + 136 + 56 * accounts + 16 * accounts
+
+abbrev pub bytes_at : (accounts signers seeds : ℕ) → ℕ
+bytes_at accounts signers seeds = signers_at accounts + 16 * signers + 16 * seeds
+
+abbrev pub first_words : Place → (accounts bytes signers seeds : ℕ) → List (List ℕ)
+first_words program accounts bytes signers seeds = [
+    word (HEAP + 40), word (HEAP + 80), word (accounts + 1), word (signers_at accounts), word signers,
+    word (program.start + 8), word (HEAP + 136 + 56 * accounts), word accounts,
+    word (bytes_at accounts signers seeds), word bytes
+  ]
+
+abbrev pub call_words : Call → List (List ℕ)
+call_words c =
+    first_words c.program (length c.accounts) (length c.bytes) c.signers (length c.seeds)
+    ++ (infos c.accounts
+    ++ (info_words c.program
+    ++ (metas c.accounts
+    ++ (signer_words (signers_at (length c.accounts) + 16 * c.signers) c.each c.signers
+    ++ (seed_words (bytes_at (length c.accounts) c.signers (length c.seeds) + length c.bytes) c.seeds
+    ++ (c.bytes ∷ c.seeds))))))
+
+-- ---- What a program may ask
+
+abbrev pub IsAddress : ℕ → Type 0
+IsAddress a = (INPUT ≤ a) × (a < 2 ^ 63)
+
+abbrev pub Placed : Place → Type 0
+Placed p = (INPUT ≤ p.start) × (p.start ≤ 2 ^ 62) × (p.long < 2 ^ 64)
+
+pub record Payable (p : Payment) : Type 0 where
+  pub tokens : Placed p.tokens
+  pub from : Placed p.from
+  pub to : Placed p.to
+  pub authority : Placed p.authority
+  pub amount : p.amount < 2 ^ 64
+  pub asset : IsAddress p.asset
+  pub bump : p.bump < 256
+
+abbrev pub AllPlaced : List Named → Type 0
+AllPlaced [] = Unit {0}
+AllPlaced (n ∷ rest) = Placed n.place × AllPlaced rest
+
+-- A seed has at most 32 bytes.
+abbrev pub AreShort : List (List ℕ) → Type 0
+AreShort [] = Unit {0}
+AreShort (seed ∷ rest) = (length seed ≤ 32) × AreShort rest
+
+pub record Callable (c : Call) : Type 0 where
+  pub program : Placed c.program
+  pub accounts : AllPlaced c.accounts
+  pub few : (length c.accounts ≤ 16) × (c.signers ≤ 16) × (c.each ≤ 16) × (length c.seeds ≤ 64)
+  pub bytes : length c.bytes ≤ 1024
+  pub short : AreShort c.seeds
+
+abbrev pub asks : (hash : ℕ) → List (List ℕ) → Exchange → Type 0
+asks hash words call = call.request ≡ request "write" [ hash, length (joined words) ] [ joined words ]
+
+-- Each call that a program makes is one of these. None is about the program's own memory, which is below the heap.
+pub data Fine (call : Exchange) : Type 0 where
+  reads : (size address : ℕ) → HEAP ≤ address → call.request ≡ request "pread64" [ 0, size, address ] [] → Fine call
+  writes : (bytes : List ℕ) (address : ℕ)
+      → HEAP ≤ address
+      → call.request ≡ request "pwrite64" [ 0, length bytes, address ] [ bytes ]
+      → Fine call
+  gets_clock : asks CLOCK clock_words call → Fine call
+  gets_restart : asks SYSVAR restart_words call → Fine call
+  creates : (asset program bump : ℕ) → IsAddress asset → IsAddress program → bump < 256
+      → asks CREATE (create_words asset program bump) call
+      → Fine call
+  finds : (name : List ℕ) (long first second : ℕ) (both : Bool) (program : ℕ) → length name ≡ 8 → long ≤ 8
+      → IsAddress first → IsAddress second → IsAddress program
+      → asks FIND (find_words name long first second both program) call
+      → Fine call
+  invokes : (c : Call) → Callable c → asks INVOKE (call_words c) call → Fine call
+  pays : (p : Payment) → Payable p → asks INVOKE (invoke_words p) call → Fine call
+
+abbrev pub AllFine : List Exchange → Type 0
+AllFine [] = Unit {0}
+AllFine (call ∷ calls) = Fine call × AllFine calls

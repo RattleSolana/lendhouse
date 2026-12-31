@@ -1,0 +1,25 @@
+-- Parts of this are Rattle's, from its compiler/backend/refinement/behavior, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- A program with what its loader gives it. Solana gives no arguments and no environment.
+
+from RattleLanguage.Options use find
+from RattleLanguage.Syntax use StaticId
+from RattleLinuxInputs.Inputs use Inputs, input_statics
+from RattleMini.Source use Source
+from native.Bool use eqb
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub no_inputs : Inputs
+no_inputs = record { arguments = []; environment = [] }
+
+abbrev pub loader_ids : List StaticId
+loader_ids = [ 2000, 2002, 2001 ]
+
+abbrev pub as_loaded : Source → Source
+as_loaded source = record source {
+  statics = λ id. elim (find (λ it. eqb it.id id) (input_statics no_inputs)) [
+    | some it ↦ some it
+    | none ↦ source.statics id
+  ];
+}

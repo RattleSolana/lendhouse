@@ -1,0 +1,250 @@
+-- What stands in the memory for a call tells the call: its program, its accounts, its bytes and who signs. So what is
+-- assumed of every `Call` that could have been sent is assumed of the one that was.
+
+from Keeps.Calls use IsCall
+from Keeps.Memory use read_same
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.onchain.specs.Calls use
+    AllPlaced, Call, Callable, Named, Place, Placed, bit, bytes_at, call_words, first_words, flags, info_words, infos, joined,
+    meta_words, metas, seed_words, signer_words, signers_at, word
+from Rattle.onchain.specs.World use Ask, HEAP, World, read
+from SolanaMachine.Runs use Asked
+from solana.Bytes use bytes-of, number, number_bytes
+from native.List use drop, get_or, length, length-append
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The row `xs` stands at `s`.
+abbrev pub Row : World → ℕ → List ℕ → Type 0
+Row m s xs = read m (length xs) s ≡ xs
+
+parted : {m : World} (s : ℕ) (a b : List ℕ) → Row m s (a ++ b) → Row m s a × Row m (s + length a) b
+parted {m} s [] b R = let same : s ≡ s + 0 = omega in (refl, subst (λ s. Row m s b) same R)
+parted {m} s (x ∷ a) b R =
+    let (A, B) = parted {m = m} (suc s) a b (ap (drop 1) R) in
+    let same : suc s + length a ≡ s + suc (length a) = omega in
+    (ap₂ ◌∷◌ (ap (λ l. get_or l 0 0) R) A, subst (λ s. Row m s b) same B)
+
+same_row : {m : World} (s : ℕ) (a b : List ℕ) → Row m s a → Row m s b → length a ≡ length b → a ≡ b
+same_row {m} s a b A B long = sym A ∙ ap (λ n. read m n s) long ∙ B
+
+-- Two rows at one place that start with parts of the same length
+pub first_same : {m : World} (s : ℕ) (a a' b b' : List ℕ)
+    → length a ≡ length a'
+    → Row m s (a ++ b)
+    → Row m s (a' ++ b')
+    → (a ≡ a') × Row m (s + length a) b × Row m (s + length a) b'
+first_same {m} s a a' b b' long R R' =
+    let (A, B) = parted {m = m} s a b R in
+    let (A', B') = parted {m = m} s a' b' R' in
+    (same_row {m = m} s a a' A A' long, B, subst (λ n. Row m (s + n) b') (sym long) B')
+
+same_number : (n m : ℕ) → n < 2 ^ 64 → m < 2 ^ 64 → word n ≡ word m → n ≡ m
+same_number n m low low' same = sym (number_bytes 8 n low) ∙ ap number same ∙ number_bytes 8 m low'
+
+pub word_same : {m : World} (s n n' : ℕ) (b b' : List ℕ)
+    → n < 2 ^ 64
+    → n' < 2 ^ 64
+    → Row m s (word n ++ b)
+    → Row m s (word n' ++ b')
+    → (n ≡ n') × Row m (s + 8) b × Row m (s + 8) b'
+word_same {m} s n n' b b' low low' R R' =
+    let (same, B, B') = first_same {m = m} s (word n) (word n') b b' refl R R' in (same_number n n' low low' same, B, B')
+
+same_bit : (a b : Bool) → bit a ≡ bit b → a ≡ b
+same_bit true true _ = refl
+same_bit false false _ = refl
+same_bit true false is = absurd (omega is)
+same_bit false true is = absurd (omega is)
+
+same_flags : (a b c a' b' c' : Bool) → flags a b c ≡ flags a' b' c' → (a ≡ a') × (b ≡ b')
+same_flags a b c a' b' c' is =
+    (same_bit a a' (ap (λ l. get_or l 0 0) is), same_bit b b' (ap (λ l. get_or l 1 0) is))
+
+-- Two rows that go on together from somewhere
+abbrev Rest : World → List ℕ → List ℕ → Type 0
+Rest m b b' = (s : ℕ) × Row m s b × Row m s b'
+
+info_same : {m : World} (s : ℕ) (p p' : Place) (b b' : List (List ℕ))
+    → Placed p
+    → Placed p'
+    → Row m s (joined (info_words p ++ b))
+    → Row m s (joined (info_words p' ++ b'))
+    → (p.start ≡ p'.start) × (p.signer ≡ p'.signer) × Rest m (joined b) (joined b')
+info_same {m} s p p' b b' P P' R R' =
+    let (key, R1, R1') = word_same {m = m} s (p.start + 8) (p'.start + 8) _ _ (omega only P.1) (omega only P'.1) R R' in
+    let (_, R2, R2') = first_same {m = m} (s + 8) (word (p.start + 72)) (word (p'.start + 72)) _ _ refl R1 R1' in
+    let (_, R3, R3') = first_same {m = m} (s + 8 + 8) (word p.long) (word p'.long) _ _ refl R2 R2' in
+    let (_, R4, R4') = first_same {m = m} (s + 8 + 8 + 8) (word (p.start + 88)) (word (p'.start + 88)) _ _ refl R3 R3' in
+    let (_, R5, R5') = first_same {m = m} (s + 8 + 8 + 8 + 8) (word (p.start + 40)) (word (p'.start + 40)) _ _ refl R4 R4' in
+    let (_, R6, R6') = first_same {m = m} (s + 8 + 8 + 8 + 8 + 8) (word 0) (word 0) _ _ refl R5 R5' in
+    let (its, R7, R7') =
+      first_same {m = m} (s + 8 + 8 + 8 + 8 + 8 + 8) (flags p.signer p.writable p.runs) (flags p'.signer p'.writable p'.runs) _ _ refl
+        R6 R6' in
+    (omega only key, (same_flags p.signer p.writable p.runs p'.signer p'.writable p'.runs its).0, (_, R7, R7'))
+
+-- The accounts, as far as anything is assumed of them
+abbrev pub SameInfos : List Named → List Named → Type 0
+SameInfos [] [] = Unit {0}
+SameInfos (n ∷ ns) (n' ∷ ns') =
+    ((n.place.start ≡ n'.place.start) × (n.place.signer ≡ n'.place.signer)) × SameInfos ns ns'
+SameInfos _ _ = ⊥
+
+abbrev pub SameMetas : List Named → List Named → Type 0
+SameMetas [] [] = Unit {0}
+SameMetas (n ∷ ns) (n' ∷ ns') = ((n.writable ≡ n'.writable) × (n.signer ≡ n'.signer)) × SameMetas ns ns'
+SameMetas _ _ = ⊥
+
+infos_same : {m : World} (s : ℕ) (ns ns' : List Named) (b b' : List (List ℕ))
+    → length ns ≡ length ns'
+    → AllPlaced ns
+    → AllPlaced ns'
+    → Row m s (joined (infos ns ++ b))
+    → Row m s (joined (infos ns' ++ b'))
+    → SameInfos ns ns' × Rest m (joined b) (joined b')
+infos_same s [] [] b b' long P P' R R' = (tt, (s, R, R'))
+infos_same s [] (_ ∷ _) b b' long P P' R R' = absurd (omega long)
+infos_same s (_ ∷ _) [] b b' long P P' R R' = absurd (omega long)
+infos_same {m} s (n ∷ ns) (n' ∷ ns') b b' long P P' R R' =
+    let (start, signer, (t, T, T')) =
+      info_same {m = m} s n.place n'.place (infos ns ++ b) (infos ns' ++ b') P.0 P'.0 R R' in
+    let (rest, last) = infos_same {m = m} t ns ns' b b' (omega only long) P.1 P'.1 T T' in
+    (((start, signer), rest), last)
+
+metas_same : {m : World} (s : ℕ) (ns ns' : List Named) (b b' : List (List ℕ))
+    → length ns ≡ length ns'
+    → Row m s (joined (metas ns ++ b))
+    → Row m s (joined (metas ns' ++ b'))
+    → SameMetas ns ns' × Rest m (joined b) (joined b')
+metas_same s [] [] b b' long R R' = (tt, (s, R, R'))
+metas_same s [] (_ ∷ _) b b' long R R' = absurd (omega long)
+metas_same s (_ ∷ _) [] b b' long R R' = absurd (omega long)
+metas_same {m} s (n ∷ ns) (n' ∷ ns') b b' long R R' =
+    let (_, T, T') = first_same {m = m} s (word (n.place.start + 8)) (word (n'.place.start + 8)) _ _ refl R R' in
+    let (its, U, U') =
+      first_same {m = m} (s + 8) (flags n.writable n.signer false) (flags n'.writable n'.signer false) _ _ refl T T' in
+    let (rest, last) = metas_same {m = m} (s + 8 + 8) ns ns' b b' (omega only long) U U' in
+    ((same_flags n.writable n.signer false n'.writable n'.signer false its, rest), last)
+
+-- What stands between them and the bytes is as long for both.
+joined_both : (xs ys : List (List ℕ)) → joined (xs ++ ys) ≡ joined xs ++ joined ys
+joined_both [] ys = refl
+joined_both (x ∷ xs) ys = ap (λ l. x ++ l) (joined_both xs ys) ∙ moved x (joined xs) (joined ys)
+  where
+    moved : (a b c : List ℕ) → a ++ (b ++ c) ≡ (a ++ b) ++ c
+    moved [] b c = refl
+    moved (x ∷ a) b c = ap (λ l. x ∷ l) (moved a b c)
+
+signers_long : (at each n : ℕ) → length (joined (signer_words at each n)) ≡ 16 * n
+signers_long at each zero = refl
+signers_long at each (suc n) =
+    let last : List (List ℕ) = [ word (at + 16 * (each * n)), word each ] in
+    ap length (joined_both (signer_words at each n) last)
+      ∙ length-append (joined (signer_words at each n)) (joined last) ∙ omega only (signers_long at each n)
+
+seeds_long : (at : ℕ) (seeds : List (List ℕ)) → length (joined (seed_words at seeds)) ≡ 16 * length seeds
+seeds_long at [] = refl
+seeds_long at (seed ∷ rest) = omega only (seeds_long (at + length seed) rest)
+
+skip : {m : World} (s : ℕ) (a a' b b' : List (List ℕ))
+    → length (joined a) ≡ length (joined a')
+    → Row m s (joined (a ++ b))
+    → Row m s (joined (a' ++ b'))
+    → Rest m (joined b) (joined b')
+skip {m} s a a' b b' long R R' =
+    let S = first_same {m = m} s (joined a) (joined a') (joined b) (joined b') long (subst (Row m s) (joined_both a b) R)
+      (subst (Row m s) (joined_both a' b') R') in
+    (s + length (joined a), S.1, S.2)
+
+pub record SameCall (c c' : Call) : Type 0 where
+  pub program : c.program.start ≡ c'.program.start
+  pub infos : SameInfos c.accounts c'.accounts
+  pub metas : SameMetas c.accounts c'.accounts
+  pub bytes : c.bytes ≡ c'.bytes
+  pub signers : c.signers ≡ c'.signers
+
+-- The parts of a call from the bytes backwards
+abbrev from_bytes : Call → List (List ℕ)
+from_bytes c = c.bytes ∷ c.seeds
+
+abbrev its_seeds : Call → List (List ℕ)
+its_seeds c = seed_words (bytes_at (length c.accounts) c.signers (length c.seeds) + length c.bytes) c.seeds
+
+abbrev its_signers : Call → List (List ℕ)
+its_signers c = signer_words (signers_at (length c.accounts) + 16 * c.signers) c.each c.signers
+
+abbrev from_seeds : Call → List (List ℕ)
+from_seeds c = its_seeds c ++ from_bytes c
+
+abbrev from_signers : Call → List (List ℕ)
+from_signers c = its_signers c ++ from_seeds c
+
+abbrev from_metas : Call → List (List ℕ)
+from_metas c = metas c.accounts ++ from_signers c
+
+pub same_call : {m : World} (c c' : Call)
+    → Callable c
+    → Callable c'
+    → Row m HEAP (joined (call_words c))
+    → Row m HEAP (joined (call_words c'))
+    → SameCall c c'
+same_call {m} c c' able able' R R' =
+    let n = length c.accounts in
+    let n' = length c'.accounts in
+    let k = length c.seeds in
+    let k' = length c'.seeds in
+    let (few, few_signers, _, few_seeds) = able.few in
+    let (few', few_signers', _, few_seeds') = able'.few in
+    let (_, R1, R1') = first_same {m = m} HEAP (word (HEAP + 40)) (word (HEAP + 40)) _ _ refl R R' in
+    let (_, R2, R2') = first_same {m = m} (HEAP + 8) (word (HEAP + 80)) (word (HEAP + 80)) _ _ refl R1 R1' in
+    let (_, R3, R3') = first_same {m = m} (HEAP + 16) (word (n + 1)) (word (n' + 1)) _ _ refl R2 R2' in
+    let (_, R4, R4') = first_same {m = m} (HEAP + 24) (word (signers_at n)) (word (signers_at n')) _ _ refl R3 R3' in
+    let (signers, R5, R5') = word_same {m = m} (HEAP + 32) c.signers c'.signers _ _ (omega only few_signers) (omega only few_signers') R4 R4' in
+    let (program, R6, R6') = word_same {m = m} (HEAP + 40) (c.program.start + 8) (c'.program.start + 8) _ _
+      (omega only able.program.1) (omega only able'.program.1) R5 R5' in
+    let (_, R7, R7') = first_same {m = m} (HEAP + 48) (word (HEAP + 136 + 56 * n)) (word (HEAP + 136 + 56 * n')) _ _ refl R6 R6' in
+    let (accounts, R8, R8') = word_same {m = m} (HEAP + 56) n n' _ _ (omega only few) (omega only few') R7 R7' in
+    let (where_bytes, R9, R9') = word_same {m = m} (HEAP + 64) (bytes_at n c.signers k) (bytes_at n' c'.signers k') _ _
+      (omega only (few, few_signers, few_seeds)) (omega only (few', few_signers', few_seeds')) R8 R8' in
+    let (long, R10, R10') = word_same {m = m} (HEAP + 72) (length c.bytes) (length c'.bytes) _ _ (omega only able.bytes) (omega only able'.bytes)
+      R9 R9' in
+    let seeds : k ≡ k' = omega only (where_bytes, accounts, signers) in
+    let (same_infos, (s1, S1, S1')) =
+      infos_same {m = m} (HEAP + 80) c.accounts c'.accounts (info_words c.program ++ from_metas c) (info_words c'.program ++ from_metas c')
+        accounts able.accounts able'.accounts R10 R10' in
+    let (_, _, (s2, S2, S2')) =
+      info_same {m = m} s1 c.program c'.program (from_metas c) (from_metas c') able.program able'.program S1 S1' in
+    let (same_metas, (s3, S3, S3')) = metas_same {m = m} s2 c.accounts c'.accounts (from_signers c) (from_signers c') accounts S2 S2' in
+    let signers_as_long : length (joined (its_signers c)) ≡ length (joined (its_signers c')) =
+      omega only (signers, signers_long (signers_at n + 16 * c.signers) c.each c.signers,
+        signers_long (signers_at n' + 16 * c'.signers) c'.each c'.signers) in
+    let seeds_as_long : length (joined (its_seeds c)) ≡ length (joined (its_seeds c')) =
+      omega only (seeds, seeds_long (bytes_at n c.signers k + length c.bytes) c.seeds,
+        seeds_long (bytes_at n' c'.signers k' + length c'.bytes) c'.seeds) in
+    let (s4, S4, S4') = skip {m = m} s3 (its_signers c) (its_signers c') (from_seeds c) (from_seeds c') signers_as_long S3 S3' in
+    let (s5, S5, S5') = skip {m = m} s4 (its_seeds c) (its_seeds c') (from_bytes c) (from_bytes c') seeds_as_long S4 S4' in
+    record {
+      program = omega only program;
+      infos = same_infos;
+      metas = same_metas;
+      bytes = (first_same {m = m} s5 c.bytes c'.bytes (joined c.seeds) (joined c'.seeds) long S5 S5').0;
+      signers = signers;
+    }
+
+-- ---- Of one call of Solana's machine, there is one `Ask`, but for the memory below the heap.
+
+pub same_memory : {it it' : Ask} {after : World} {call : Asked}
+    → IsCall it after call
+    → IsCall it' after call
+    → (a : ℕ) → HEAP ≤ a → it'.before a ≡ it.before a
+same_memory one other a high = sym (other.before a high) ∙ one.before a high
+
+-- What was sent for both stands in the memory of the first.
+pub sent_there : {it it' : Ask} {after : World} {call : Asked}
+    → IsCall it after call
+    → IsCall it' after call
+    → Row it.before HEAP it'.words
+sent_there {it} {it'} one other =
+    sym (read_same {w = it.before} {w' = it'.before} (length it'.words) HEAP
+      (λ a high _. same_memory {it = it} {it' = it'} one other a high)) ∙ other.sent

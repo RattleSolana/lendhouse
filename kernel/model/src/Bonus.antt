@@ -1,0 +1,304 @@
+-- Lenders don't pay the liquidators' bonus.
+--
+-- `leastProceeds` is what a portfolio could still pay if nobody got more than the least bonus, and `wholeTotal` is
+-- what it owes, at whole prices. The difference is what lenders are short of. A liquidation never makes that larger,
+-- but for rounding: whoever gets more than the least bonus gets it from collateral that nobody is owed.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use leb
+from native.List use get_elem?
+from native.Nat use
+    add-mul, div-mul-le_self, le-div_iff_mul-le, le_trans, lt_of_mul-lt-mul_right, mul-le-mul_left,
+    mul-le-mul_right, mul_assoc, mul_comm, mul_right_comm
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Spec use
+    BPS, Entry, Listing, PRICE-ONE, Payment, Pool, Portfolio, Terms, World, accrue, ceilDiv, debtPrice, fresh,
+    insolvent, isEmpty, lastPrice, leastProceeds, leave, lenientPrice, liquidatable, owed-by, owedAt, pay,
+    proceeds, salePrice, seizure, spareBonus, strictPrice, sumOf, termsFor, value, wholeCost, wholeTotal
+from lendhouse.Arith use ceilDiv_bounds, ceilDiv_mono, div_mono, sumOf_mono
+from lendhouse.Health use Valid, debt_le_last, fresh_lenient
+from lendhouse.Inv use Inv, accrue_pres, sumOf_leave
+from lendhouse.Isolation use accrue_same, valid_same
+from lendhouse.Liquidation use
+    ceil_add_floor, ceil_le, floor_le_ceil, last_seizure, owed_pos, owed_split, pay_cost, seizure_worth, strict_le_sale
+from lendhouse.Ops use Liquidated, after-liquidation, bought, cleared_le, nothing_costs, owed_none, seizure_le, sumOf_empty
+
+-- Paying `n + 1` atoms of a debt lifts at least the value of that, but for one atom's.
+cost_drop : (price last before after n : ℕ)
+    → price ≤ last
+    → after + n ≤ before
+    → ceilDiv (after * last) PRICE-ONE + suc n * price / PRICE-ONE
+      ≤ ceilDiv (before * last) PRICE-ONE + ceilDiv price PRICE-ONE
+cost_drop price last before after n less h =
+    let whole : ceilDiv (after * last) PRICE-ONE + n * last / PRICE-ONE ≤ ceilDiv (before * last) PRICE-ONE =
+      le_trans (ceil_add_floor (after * last) (n * last) PRICE-ONE omega)
+        (ceilDiv_mono PRICE-ONE (omega (add-mul after n last, mul-le-mul_right last h)))
+    in
+    omega (whole, ap (λ m. m / PRICE-ONE) (add-mul n 1 price), floor_le_ceil (n * price) price PRICE-ONE omega,
+      div_mono PRICE-ONE (mul-le-mul_left n less))
+
+-- Taking `got`, which was sold at `F / BPS` of the value `v`, lowers what the collateral would pay with a bonus of `n`
+-- by no more than this part of `v`.
+proceeds_drop : (price n left got v F : ℕ)
+    → got * price ≤ v * F / BPS * PRICE-ONE
+    → value price (left + got) * BPS / (BPS + n) ≤ value price left * BPS / (BPS + n) + ceilDiv (v * F) (BPS + n)
+proceeds_drop price n left got v F h =
+    let u : ℕ = v * F / BPS in
+    let one : value price (left + got) ≤ value price left + u =
+      omega (ap (λ x. x / PRICE-ONE) (add-mul left got price),
+        floor_le_ceil (left * price) (got * price) PRICE-ONE omega,
+        ceil_le (got * price) PRICE-ONE u omega h)
+    in
+    le_trans (div_mono (BPS + n) (mul-le-mul_right BPS one))
+      (omega (ap (λ x. x / (BPS + n)) (add-mul (value price left) u BPS),
+        floor_le_ceil (value price left * BPS) (u * BPS) (BPS + n) omega,
+        ceilDiv_mono (BPS + n) (div-mul-le_self (v * F) BPS)))
+
+-- Sold for no more than the bonus that is counted, the collateral loses no more than what is paid.
+drop_small : (v F L : ℕ) → 0 < L → F ≤ L → ceilDiv (v * F) L ≤ v
+drop_small v F L pos h = ceil_le (v * F) L v pos (mul-le-mul_left v h)
+
+-- A larger bonus, but within what is there beyond the debts `C`: then so much stays there. `D` is what the
+-- collateral loses, `P'` what is left of `P`, and `v` was paid.
+spare_covers : (C C' P P' D v F L r : ℕ)
+    → 0 < L
+    → C ≤ P
+    → F ≤ L * P / C
+    → 0 < C
+    → D ≡ ceilDiv (v * F) L
+    → P ≤ P' + D
+    → C' + v ≤ C + r
+    → C' ≤ P' + r + 1
+spare_covers C C' P P' D v F L r pos covers within owes D-is held debts = go (leb v C) refl
+  where
+    -- D * C < v * P + C, in units of L
+    part : D * C ≤ v * P + C
+    part =
+        let a : F * C ≤ L * P = le_trans (mul-le-mul_right C within) (div-mul-le_self (L * P) C) in
+        let b : D * L < v * F + L = subst (λ n. n * L < v * F + L) (sym D-is) (ceilDiv_bounds (v * F) L pos).1 in
+        let c : D * L * C ≤ (v * F + L) * C = mul-le-mul_right C (omega b) in
+        let d : v * (F * C) ≤ v * (L * P) = mul-le-mul_left v a in
+        let e : D * C * L ≤ (v * P + C) * L =
+          omega (c, d, mul_right_comm D L C, add-mul (v * F) L C, mul_assoc v F C, add-mul (v * P) C L,
+            mul_assoc v P L, mul_comm P L, mul_comm C L)
+        in
+        cancel e
+      where
+        cancel : {x y : ℕ} → x * L ≤ y * L → x ≤ y
+        cancel {x} {y} h =
+            let lt : x * L < (y + 1) * L = omega (h, add-mul y 1 L, pos) in
+            omega (lt_of_mul-lt-mul_right L lt)
+
+    go : (c : Bool) → leb v C ≡ c → C' ≤ P' + r + 1
+    go false h = let more : C < v = grind_qf h in omega (more, debts)
+    go true h =
+        let less : v ≤ C = grind_qf h in
+        let rest : C - v + v ≡ C = omega less in
+        -- P * C = P * (C - v) + P * v, and P * (C - v) is at least C * (C - v)
+        let a : C * (C - v) ≤ P * (C - v) = mul-le-mul_right (C - v) covers in
+        let b : P * C ≡ (C - v) * P + v * P = ap (λ n. P * n) (sym rest) ∙ mul_comm P (C - v + v) ∙ add-mul (C - v) v P in
+        let c : (D + (C - v)) * C ≤ (P + 1) * C =
+          omega (part, a, b, add-mul D (C - v) C, add-mul P 1 C, mul_comm P (C - v), mul_comm C (C - v))
+        in
+        let d : D + (C - v) ≤ P + 1 =
+          let lt : (D + (C - v)) * C < (P + 2) * C = omega (c, add-mul P 1 C, add-mul P 2 C, owes) in
+          omega (lt_of_mul-lt-mul_right C lt)
+        in
+        omega (d, held, debts, less)
+
+-- A larger bonus leaves less.
+less_bonus : (x : ℕ) {least bonus : ℕ} → least ≤ bonus → x / (BPS + bonus) ≤ x / (BPS + least)
+less_bonus x {least} {bonus} h =
+    (le-div_iff_mul-le {k = BPS + least} omega).1
+      (le_trans (mul-le-mul_left (x / (BPS + bonus)) (omega h)) (div-mul-le_self x (BPS + bonus)))
+
+-- The three bonuses that `terms` gives
+pub data Rate (w : World) (p : Portfolio) (l : Listing) (bonus : ℕ) : Type 0 where
+  none-due : bonus ≡ 0 → Rate w p l bonus
+  whole : insolvent w p ≡ false → bonus ≡ l.bonus → Rate w p l bonus
+  spare : insolvent w p ≡ true
+      → bonus ≡ spareBonus l.bonus l.leastBonus (leastProceeds w p) (wholeTotal w p)
+      → Rate w p l bonus
+
+pub rate_of : (w : World) (p : Portfolio) (l : Listing) (d i : Bool)
+    → liquidatable w p ≡ d
+    → insolvent w p ≡ i
+    → Rate w p l
+      (cond d (cond i (spareBonus l.bonus l.leastBonus (leastProceeds w p) (wholeTotal w p)) l.bonus) 0)
+rate_of w p l false i _ _ = none-due refl
+rate_of w p l true false _ is = whole is refl
+rate_of w p l true true _ is = spare is refl
+
+-- What a portfolio is short of doesn't grow by more than the price of an atom of the debt, and one more unit.
+-- `w` is accrued, and `p` is not yet settled.
+pub no_dearer : {w : World}
+    → Valid w
+    → Inv w
+    → (p : Portfolio) (dslot : ℕ) (d : Entry) (cslot : ℕ) (c : Entry) (t : Terms)
+    → get_elem? p.debts dslot ≡ some d
+    → get_elem? p.held cslot ≡ some c
+    → fresh (w.listings c.asset).quote (w.listings c.asset).maxAge w.now ≡ true
+    → Rate w p (w.listings c.asset) t.bonus
+    → 0 < (pay (w.pools d.asset).index d.amount t.most).cleared
+    → let p' : Portfolio = after-liquidation w p dslot d cslot c t in
+      wholeTotal w p'
+      ≤ leastProceeds w p' + (wholeTotal w p - leastProceeds w p) + ceilDiv (debtPrice (w.pools d.asset) w.now) PRICE-ONE + 1
+unfolding insolvent proceeds wholeTotal leastProceeds spareBonus
+no_dearer {w} V I p dslot d cslot c t at at' is-fresh rate pays =
+    elim (last_seizure (p.flag && isEmpty (leave p.debts dslot d (d.amount - r.cleared))) r.cost q t.bonus (salePrice l w.now) c.amount) [
+      | inr (last, _) ↦ omega (sumOf_empty f p'.debts free (cleared last))
+      | inl same ↦ by-rate same rate
+    ]
+  where
+    b : Pool
+    b = w.pools d.asset
+
+    l : Listing
+    l = w.listings c.asset
+
+    q : ℕ
+    q = debtPrice b w.now
+
+    r : Payment
+    r = pay b.index d.amount t.most
+
+    got : ℕ
+    got = bought w p dslot d c t
+
+    v : ℕ
+    v = r.cost * q / PRICE-ONE
+
+    p' : Portfolio
+    p' = after-liquidation w p dslot d cslot c t
+
+    F : ℕ
+    F = BPS + t.bonus
+
+    f : Entry → ℕ
+    f = wholeCost w
+
+    free : (e : Entry) → e.amount ≡ 0 → f e ≡ 0
+    free e z = nothing_costs _ _ (owed_none (w.pools e.asset).index e.amount z)
+
+    cleared : {a c : Bool} → a && c ≡ true → c ≡ true
+    cleared h = grind h
+
+    some-cost : 0 < r.cost
+    some-cost =
+        omega (pay_cost b.index d.amount t.most, owed_pos b.index r.cleared (I.from-one d.asset) pays)
+
+    debts : wholeTotal w p' + v ≤ wholeTotal w p + ceilDiv q PRICE-ONE
+    debts = omega (sumOf_leave f p.debts dslot d (d.amount - r.cleared) at, one r.cost refl)
+      where
+        one : (n : ℕ)
+            → r.cost ≡ n
+            → f (record d { amount = d.amount - r.cleared }) + n * q / PRICE-ONE ≤ f d + ceilDiv q PRICE-ONE
+        one zero e = absurd (omega (e, some-cost))
+        one (suc n) e =
+            cost_drop q (lastPrice b.quote b.maxPrice) (owedAt b.index d.amount) (owedAt b.index (d.amount - r.cleared)) n
+              (debt_le_last b w.now)
+              (omega (e, pay_cost b.index d.amount t.most, owed_split b.index d.amount r.cleared
+                (cleared_le b.index d.amount t.most (I.from-one d.asset))))
+
+    -- What the collateral would pay at bonuses of `n`
+    paying : (Listing → ℕ) → Entry → ℕ
+    paying n e =
+        value (lenientPrice (w.listings e.asset) w.now) e.amount * BPS / (BPS + n (w.listings e.asset))
+
+    held : (n : Listing → ℕ)
+        → got ≡ seizure false r.cost q t.bonus (salePrice l w.now) c.amount
+        → sumOf (paying n) p.held ≤ sumOf (paying n) p'.held + ceilDiv (v * F) (BPS + n l)
+    held n same = omega (sumOf_leave (paying n) p.held cslot c (c.amount - got) at', one)
+      where
+        one : paying n c ≤ paying n (record c { amount = c.amount - got }) + ceilDiv (v * F) (BPS + n l)
+        one =
+            let le : got ≤ c.amount = seizure_le _ _ _ _ _ _ in
+            let all : c.amount - got + got ≡ c.amount = omega in
+            rw (fresh_lenient (V.listing c.asset) w.now is-fresh)
+              (subst
+                (λ m. value (strictPrice l w.now) m * BPS / (BPS + n l)
+                  ≤ value (strictPrice l w.now) (c.amount - got) * BPS / (BPS + n l) + ceilDiv (v * F) (BPS + n l))
+                all
+                (proceeds_drop (strictPrice l w.now) (n l) (c.amount - got) got v F
+                  (le_trans (mul-le-mul_left got (strict_le_sale l w.now))
+                    (rw same (seizure_worth r.cost q t.bonus (salePrice l w.now) c.amount)))))
+
+    Fine : Type 0
+    Fine =
+        wholeTotal w p' ≤ leastProceeds w p' + (wholeTotal w p - leastProceeds w p) + ceilDiv q PRICE-ONE + 1
+
+    small : got ≡ seizure false r.cost q t.bonus (salePrice l w.now) c.amount → t.bonus ≤ l.leastBonus → Fine
+    small same h =
+        omega (debts, held (λ l. l.leastBonus) same, drop_small v F (BPS + l.leastBonus) omega (omega h))
+
+    by-rate : got ≡ seizure false r.cost q t.bonus (salePrice l w.now) c.amount → Rate w p l t.bonus → Fine
+    by-rate same (none-due is) = small same (omega is)
+    by-rate same (whole is e) =
+        let pays-all = solvent is in
+        let more : sumOf (paying (λ l. l.bonus)) p'.held ≤ leastProceeds w p' =
+          sumOf_mono _ _ p'.held λ e. less_bonus (value (lenientPrice (w.listings e.asset) w.now) e.amount * BPS)
+            (V.listing e.asset).least in
+        omega (debts, held (λ l. l.bonus) same, drop_small v F (BPS + l.bonus) omega (omega e), pays-all, more)
+      where
+        solvent : insolvent w p ≡ false → wholeTotal w p ≤ sumOf (paying (λ l. l.bonus)) p.held
+        solvent h = grind_qf
+    by-rate same (spare is e) = go (leb (t.bonus) l.leastBonus) refl
+      where
+        go : (k : Bool) → leb t.bonus l.leastBonus ≡ k → Fine
+        go true h = small same (grind_qf h)
+        go false h =
+            let more : l.leastBonus < t.bonus = grind_qf h in
+            let most : F ≤ (BPS + l.leastBonus) * P / C = omega (e, more) in
+            let beyond : BPS + l.leastBonus < (BPS + l.leastBonus) * P / C = omega (most, more) in
+            let enough : C ≤ P = covers (BPS + l.leastBonus) beyond in
+            omega (spare_covers C (wholeTotal w p') P (leastProceeds w p') _ v F (BPS + l.leastBonus)
+              (ceilDiv q PRICE-ONE) omega enough most owes refl (held (λ l. l.leastBonus) same) debts)
+          where
+            C : ℕ
+            C = wholeTotal w p
+
+            P : ℕ
+            P = leastProceeds w p
+
+            owes : 0 < C
+            owes = grind_qf is
+
+            covers : (L : ℕ) → L < L * P / C → C ≤ P
+            covers L h = by-test (leb C P) refl
+              where
+                by-test : (k : Bool) → leb C P ≡ k → C ≤ P
+                by-test true k = grind_qf k
+                by-test false k =
+                    let less : P < C = grind_qf k in
+                    let a : (L + 1) * C ≤ L * P =
+                      le_trans (mul-le-mul_right C (omega h)) (div-mul-le_self (L * P) C) in
+                    let b : L * P ≤ L * C = mul-le-mul_left L (omega less) in
+                    absurd (omega (a, b, add-mul L 1 C, owes))
+
+-- The same about the operation itself: what lenders are short of, before and after.
+pub liquidation_no_dearer : {w w' : World} {i dslot cslot limit least : ℕ}
+    → Valid w
+    → Inv w
+    → (L : Liquidated w w' i dslot cslot limit least)
+    → let a : World = accrue (owed-by L.p) w in
+      let p' : Portfolio = after-liquidation a L.p dslot L.d cslot L.c L.t in
+      wholeTotal a p'
+      ≤ leastProceeds a p' + (wholeTotal a L.p - leastProceeds a L.p)
+        + ceilDiv (debtPrice (a.pools L.d.asset) w.now) PRICE-ONE
+        + 1
+unfolding termsFor
+liquidation_no_dearer {w} {dslot = dslot} {cslot = cslot} V I L =
+    let a : World = accrue (owed-by L.p) w in
+    no_dearer (valid_same V (accrue_same (owed-by L.p) w)) (accrue_pres (owed-by L.p) w I) L.p dslot L.d cslot L.c L.t
+      L.at-d L.at-c L.fresh-held
+      (subst (Rate a L.p (w.listings L.c.asset)) (sym (ap (λ (t : Terms). t.bonus) L.t-is))
+        (rate_of a L.p (w.listings L.c.asset) _ _ refl refl))
+      L.pays
+
+-- However little the collateral is worth, a liquidator gets the least bonus of it, so that there is one.
+pub least_bonus : (bonus least proceeds costs : ℕ) → least ≤ bonus → least ≤ spareBonus bonus least proceeds costs
+unfolding spareBonus
+least_bonus bonus least proceeds costs le = omega le

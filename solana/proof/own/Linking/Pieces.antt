@@ -1,0 +1,252 @@
+-- Parts of this are Rattle's, from its bootstrap/proof/src/Link/Pieces.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- What the linker's pieces are, together.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.object.specs.Code use little_endian
+from Rattle.object.specs.Lemmas.Relocate use length-little_endian
+from RattleLanguage.Options use bind, only_if, repeat
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use StaticId
+from RattleLemmas.Lists use flat_map
+from RattleMini.Code use Code, bytes_of, is_valid, size_of
+from RattleMini.Item use Item, function_item
+from RattleMini.Linker use pack
+from RattleMini.Linker.Directory use Entry
+from RattleMini.Program use main_callee
+from RattleMini.Source use Source
+from RattleMiniProof.Linking.Rows use AreLaid, IsWhole, Yield, are_laid
+from Solana.Linker use
+    Layout, Row, all_rows, code_start, constants, define, first_offset, fits, functions, functions_start, image_start,
+    is_complete, piece, places, row_bytes, row_piece, rows, start
+from SolanaMachine.Loading use Program
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length, length-append
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The lowest byte comes first.
+abbrev pub bytes_in : (word : ℕ) → List ℕ
+bytes_in = little_endian 8
+
+abbrev pub bytes_from : (pieces : List (List ℕ)) → List ℕ
+bytes_from = flat_map (flat_map bytes_in)
+
+pub record Pieces : Type 0 where
+  pub start : List ℕ
+  pub constants : List (List ℕ)
+  pub functions : List (List ℕ)
+
+-- A page of zeros comes first, so that nothing is at null.
+abbrev pub program_from : Pieces → Program
+program_from pieces = record {
+  constants = repeat image_start 0 ++ bytes_from pieces.constants;
+  code = flat_map bytes_in pieces.start ++ bytes_from pieces.functions;
+}
+
+pub record ArePieces (source : Source) (ids : List StaticId) (layout : Layout) (pieces : Pieces)
+    : Type 0 where
+  pub starts : piece source ids layout 0 ≡ some pieces.start
+  pub constants_count : length pieces.constants ≡ length (constants layout)
+  pub functions_count : length pieces.functions ≡ length (functions layout)
+  pub each : (index : ℕ)
+      → index < length pieces.constants + length pieces.functions
+      → piece source ids layout (suc index)
+        ≡ some (get_or (pieces.constants ++ pieces.functions) index [])
+
+-- ---- Packing, from Rattle's `RattleMiniProof.Link.Pieces` (Apache-2.0)
+
+abbrev word_of : (a b c d e f g h : ℕ) → ℕ
+word_of a b c d e f g h =
+    ((((((h * 256 + g) * 256 + f) * 256 + e) * 256 + d) * 256 + c) * 256 + b) * 256 + a
+
+same_bytes : (a b c d e f g h : ℕ)
+    → max (max (max a b) (max c d)) (max (max e f) (max g h)) < 256
+    → bytes_in (word_of a b c d e f g h) ≡ [ a, b, c, d, e, f, g, h ]
+unfolding little_endian
+same_bytes a b c d e f g h small = ap₂ ◌∷◌ (omega only small) (
+    ap₂ ◌∷◌ (omega only small) (
+      ap₂ ◌∷◌ (omega only small) (
+        ap₂ ◌∷◌ (omega only small) (
+          ap₂ ◌∷◌ (omega only small) (
+            ap₂ ◌∷◌ (omega only small)
+              (ap₂ ◌∷◌ (omega only small) (ap₂ ◌∷◌ (omega only small) refl)))))))
+
+unpacks : (bytes words : List ℕ) → pack bytes ≡ some words → flat_map bytes_in words ≡ bytes
+unfolding pack
+unpacks [] words = λ found. ap (flat_map bytes_in) (sym (some-injective [] words found))
+unpacks (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ rest) words = by_test (unpacks rest) _ refl
+  where
+    by_test :
+        ((later : List ℕ) → pack rest ≡ some later → flat_map bytes_in later ≡ rest)
+        → (small : Bool) → ltb (max (max (max a b) (max c d)) (max (max e f) (max g h))) 256 ≡ small
+        → (elim small as (λ _. Option (List ℕ)) [
+          | true ↦ bind (pack rest) λ later. some (word_of a b c d e f g h ∷ later)
+          | false ↦ none
+        ])
+          ≡ some words
+        → flat_map bytes_in words ≡ a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ rest
+    by_test others true small found =
+        let (later, has_later, same) = bind_found (pack rest) _ found in
+        ap (flat_map bytes_in) (sym (some-injective _ words same))
+        ∙ ap₂ ◌++◌ (same_bytes a b c d e f g h (grind_qf only small)) (others later has_later)
+    by_test _ false _ never = absurd (cc only never)
+unpacks _ _ = λ never. absurd (cc only never)
+
+whole_words : (words : List ℕ) → IsWhole (flat_map bytes_in words)
+whole_words [] = (0, refl)
+whole_words (n ∷ rest) =
+    let (count, long) = whole_words rest in
+    (suc count,
+      omega only (length-append (bytes_in n) (flat_map bytes_in rest), length-little_endian 8 n, long))
+
+are_whole : (bytes words : List ℕ) → pack bytes ≡ some words → IsWhole bytes
+are_whole bytes words packs = subst IsWhole (unpacks bytes words packs) (whole_words words)
+
+-- ---- The rows
+
+length-rows : (entries : List Entry) (end : ℕ)
+    → length (rows entries end) ≡ length entries
+length-rows [] _ = refl
+length-rows (_ ∷ rest) end = ap suc (length-rows rest end)
+
+mod _ (define : Item → (offset : ℕ) → Option (List ℕ)) where
+  abbrev Gives : List Row → List (List ℕ) → Type 0
+  Gives all pieces =
+      (index : ℕ)
+      → index < length pieces
+      → bind (get_elem? all index) (λ it. bind (row_bytes define it) pack)
+        ≡ some (get_or pieces index [])
+
+  all_yield : (all : List Row) (pieces : List (List ℕ))
+      → length pieces ≡ length all
+      → Gives all pieces
+      → Yield define all (bytes_from pieces)
+  all_yield [] [] _ _ = refl
+  all_yield (it ∷ rest) (words ∷ later) long gives =
+      let (own, has_own, packs) = bind_found (row_bytes define it) pack (gives 0 omega) in
+      (own, bytes_from later, has_own, are_whole own words packs,
+        all_yield rest later (omega only long) λ i inside. gives (suc i) (omega only inside),
+        ap (λ bytes. bytes ++ bytes_from later) (unpacks own words packs))
+  all_yield [] (_ ∷ _) never _ = absurd (omega only never)
+  all_yield (_ ∷ _) [] never _ = absurd (omega only never)
+
+  both_yield : (xs ys : List Row) (cs ds : List (List ℕ))
+      → length cs ≡ length xs
+      → length ds ≡ length ys
+      → Gives (xs ++ ys) (cs ++ ds)
+      → Yield define xs (bytes_from cs) × Yield define ys (bytes_from ds)
+  both_yield [] ys [] ds _ long gives = (refl, all_yield ys ds long gives)
+  both_yield (it ∷ rest) ys (words ∷ later) ds long same gives =
+      let (own, has_own, packs) = bind_found (row_bytes define it) pack (gives 0 omega) in
+      let (first, second) =
+        both_yield rest ys later ds (omega only long) same λ i inside. gives (suc i) (omega only inside) in
+      ((own, bytes_from later, has_own, are_whole own words packs, first,
+          ap (λ bytes. bytes ++ bytes_from later) (unpacks own words packs)),
+        second)
+  both_yield [] _ (_ ∷ _) _ never _ _ = absurd (omega only never)
+  both_yield (_ ∷ _) _ [] _ never _ _ = absurd (omega only never)
+
+-- ---- The program
+
+mod _ (source : Source) (ids : List StaticId) (layout : Layout) (pieces : Pieces) where
+  abbrev pub defined : Item → (offset : ℕ) → Option (List ℕ)
+  defined = define source ids (places layout)
+
+  pub record IsLinked : Type 0 where
+    pub start_code : Code
+    pub has_start : start source ids (places layout) ≡ some start_code
+    pub start_bytes : flat_map bytes_in pieces.start ≡ bytes_of start_code
+    pub start_size : size_of start_code ≡ 48
+    pub start_is_valid : is_valid start_code ≡ true
+    pub is_complete : is_complete source ids (places layout) ≡ true
+    pub constants_laid : AreLaid defined (constants layout) 0 layout.constants_end (bytes_from pieces.constants)
+    pub functions_laid :
+        AreLaid defined (functions layout) functions_start layout.code_end (bytes_from pieces.functions)
+    pub constants_fit : image_start + layout.constants_end ≤ code_start
+    pub code_fits : layout.code_end < 2 ^ 33 - 2 ^ 20
+
+  pub is_linked : ArePieces source ids layout pieces → IsLinked
+  unfolding piece fits all_rows row_piece start
+  is_linked are =
+      let ready = fits layout && is_complete source ids (places layout) in
+      let (_, checked, more) = bind_found (only_if ready tt) _ are.starts in
+      let (passes, _) = only_if_found ready tt checked in
+      let (code, has_start, own) = bind_found (start source ids (places layout)) _ more in
+      let (bytes, sized, packs) = bind_found (only_if (eqb (size_of code) 48) (bytes_of code)) pack own in
+      let (is_long, same) = only_if_found (eqb (size_of code) 48) (bytes_of code) sized in
+      let (first, second) =
+        both_yield defined (rows (constants layout) layout.constants_end)
+          (rows (functions layout) layout.code_end) pieces.constants pieces.functions
+          (are.constants_count ∙ sym (length-rows (constants layout) layout.constants_end))
+          (are.functions_count ∙ sym (length-rows (functions layout) layout.code_end))
+          λ index inside.
+            are.each index (omega only (inside, length-append pieces.constants pieces.functions)) in
+      let starts : first_offset (constants layout) layout.constants_end ≡ 0 = grind_qf only passes in
+      let follows : first_offset (functions layout) layout.code_end ≡ functions_start =
+        grind_qf only passes in
+      record {
+        start_code = code;
+        has_start = has_start;
+        start_bytes = unpacks bytes pieces.start packs ∙ sym same;
+        start_size = grind_qf only is_long;
+        start_is_valid =
+            let (offset, _, made) = bind_found (places layout (function_item (main_callee source))) _ has_start in
+            let (valid, is_made) = only_if_found _ _ made in subst (λ it. is_valid it ≡ true) is_made valid;
+        is_complete = grind_qf only passes;
+        constants_laid =
+            subst
+              (λ from. AreLaid defined (constants layout) from layout.constants_end
+                (bytes_from pieces.constants))
+              starts (are_laid defined (constants layout) layout.constants_end _ first);
+        functions_laid =
+            subst
+              (λ from. AreLaid defined (functions layout) from layout.code_end
+                (bytes_from pieces.functions))
+              follows (are_laid defined (functions layout) layout.code_end _ second);
+        constants_fit = grind_qf only passes;
+        code_fits = grind_qf only passes;
+      }
+
+-- ---- Each piece holds by computing. This puts them together.
+
+mod _ (source : Source) (ids : List StaticId) (layout : Layout) where
+  abbrev pub AreEach : (from : ℕ) → List (List ℕ) → Type 0
+  AreEach _ [] = Unit {0}
+  AreEach from (words ∷ rest) =
+      (piece source ids layout (suc from) ≡ some words) × AreEach (suc from) rest
+
+  each_of : (from : ℕ) (pieces : List (List ℕ))
+      → AreEach from pieces
+      → (index : ℕ)
+      → index < length pieces
+      → piece source ids layout (suc (from + index)) ≡ some (get_or pieces index [])
+  each_of _ [] _ _ never = absurd (omega only never)
+  each_of from (words ∷ _) (first, _) zero _ =
+      let same : from ≡ from + 0 = omega in
+      subst (λ at. piece source ids layout (suc at) ≡ some words) same first
+  each_of from (_ ∷ rest) (_, others) (suc index) inside =
+      let same : suc from + index ≡ from + suc index = omega in
+      subst (λ at. piece source ids layout (suc at) ≡ some (get_or rest index [])) same
+        (each_of (suc from) rest others index (omega only inside))
+
+  pub are_pieces : (pieces : Pieces)
+      → piece source ids layout 0 ≡ some pieces.start
+      → AreEach 0 (pieces.constants ++ pieces.functions)
+      → length pieces.constants ≡ length (constants layout)
+      → length pieces.functions ≡ length (functions layout)
+      → ArePieces source ids layout pieces
+  are_pieces pieces starts each constants_count functions_count = record {
+    starts = starts;
+    constants_count = constants_count;
+    functions_count = functions_count;
+    each = λ index inside.
+        let is_index : 0 + index ≡ index = omega in
+        subst
+          (λ at. piece source ids layout (suc at) ≡ some (get_or (pieces.constants ++ pieces.functions) index []))
+          is_index
+          (each_of 0 (pieces.constants ++ pieces.functions) each index
+            (omega only (inside, length-append pieces.constants pieces.functions)));
+  }

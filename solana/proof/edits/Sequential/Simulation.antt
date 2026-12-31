@@ -1,0 +1,44 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== nothing updates the cache
+    -- It reads or updates one word of the cache, during a call.
+    by_cache : {now : State processor} {access : Access} {callee : Callee} (depth : ℕ)
+        → is_cache_word setting.image access ≡ true
+        → get_elem? now.frames depth ≡ some call_frame
+        → (next : (tables : processor.Tables) → TablesGrow now.tables tables → processor.Tables)
+        → ((tables : processor.Tables) (grown : TablesGrow now.tables tables)
+            → ((next tables grown ≡ tables)
+                ⊎ the_cache.Update (record { callee = callee }) tables (next tables grown))
+              × Executes
+                  (atomic access)
+                  (with_tables now tables)
+                  λ cpu. HoldsTables (next tables grown) cpu.bytes)
+        → ((tables : processor.Tables) (cpu : Cpu processor.Registers)
+              (grown : TablesGrow now.tables tables)
+            → processor.Step setting.image (atomic access) (with_tables now tables).cpu cpu
+            → Reaches Goal (record (after_instruction now cpu) { tables = next tables grown }))
+        → Reaches Goal now
+---- becomes
+
+==== nothing is atomic
+    -- The thread synchronizes, both sides make the access, and it synchronizes again.
+    by_atomic : {now : State processor} {access : Access}
+        → IsAtomic setting now.memory now.thread access
+        → InSync now
+        → ((before : State processor) (thread : Thread) (memory : Memory)
+            → Synchronizes now before
+            → perform_atomic before.thread before.memory ≡ done (thread, memory)
+            → Executes
+                (atomic access)
+                before
+                λ cpu. InSync (record before { memory = memory; cpu = cpu }))
+        → ((before after : State processor) (thread : Thread) (memory : Memory)
+              (cpu : Cpu processor.Registers)
+            → Synchronizes now before
+            → perform_atomic before.thread before.memory ≡ done (thread, memory)
+            → processor.Step setting.image (atomic access) before.cpu cpu
+            → Synchronizes (after_instruction (after_step before thread memory) cpu) after
+            → Reaches Goal after)
+        → Reaches Goal now
+---- becomes

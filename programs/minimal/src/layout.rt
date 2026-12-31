@@ -1,0 +1,252 @@
+//! Where the circle's account has what. ../model/src/Book.antt has the same as a table.
+
+use accounts::bytes::*;
+use crate::codes;
+use kernel::ledger::*;
+
+ghost { use Rattle.kernel.types as kernel_types };
+ghost {
+  from minimal.Book use
+      head-in as head_in, listing-at as listing_at, pool-at as pool_at, quote-in as quote_in, said, seat-in as seat_in
+};
+ghost { from minimal.Turns use new-seat as new_seat };
+ghost { from minimal.Writing use Rewrites, seat-at as seat_at, with-quotes as with_quotes, with-settings as with_settings };
+ghost { from lendhouse.Spec use update };
+ghost { from lendhouse.Local use price-of as price_of };
+ghost { from native.List use length };
+
+pub const TAG: u64 = 0x656c_6372_6963;
+pub const SIZE: usize = 1384;
+pub const SEATS: u64 = 16;
+
+pub const COLLATERAL_VAULT: usize = 40;
+pub const CASH_VAULT: usize = 72;
+pub const BUMP: usize = 104;
+/// Where the settings stand in the account
+pub const SETTINGS: usize = 120;
+pub const COLLATERAL_QUOTE: usize = 304;
+pub const CASH_QUOTE: usize = 328;
+/// After the seats
+const ROOM: usize = 1376;
+
+/// What a member has. The seat's key isn't here.
+#[derive(Clone, Copy)]
+pub struct Seat {
+    pub held: u64,
+    pub debt: u64,
+    pub shares: u64,
+    pub flag: bool,
+}
+
+pub const NO_SEAT: Seat = Seat { held: 0, debt: 0, shares: 0, flag: false };
+
+/// Where the seat of this number starts
+pub fn seat_start(place: usize) -> usize
+    requires { place < 16 }
+    ensures { result ≡ seat_at place }
+{
+    352 + 64 * place
+}
+
+pub fn read_seat(raw: &[u8], place: usize) -> Seat
+    requires { (length raw.now ≡ 1384) × (place < 16) }
+    ensures { specs.seat (seat_in raw.now place).who result ≡ seat_in raw.now place }
+{
+    let at = seat_start(place);
+    Seat {
+        held: read_u64(raw, at + 32),
+        debt: read_u64(raw, at + 40),
+        shares: read_u64(raw, at + 48),
+        flag: read_u64(raw, at + 56) == 1,
+    }
+}
+
+/// Stores what a member has. Whose seat it is stays.
+pub fn write_seat(raw: &mut [u8], place: usize, seat: Seat)
+    requires { specs.Circle raw.old × (place < 16) }
+    ensures {
+        Rewrites raw.new (head_in raw.old) (update (seat_in raw.old) place (specs.seat (seat_in raw.old place).who seat))
+    }
+{
+    let at = seat_start(place);
+    write_u64(raw, at + 32, seat.held);
+    write_u64(raw, at + 40, seat.debt);
+    write_u64(raw, at + 48, seat.shares);
+    write_u64(raw, at + 56, if seat.flag { 1 } else { 0 });
+}
+
+/// Gives an empty seat to somebody.
+pub fn write_new_seat(raw: &mut [u8], place: usize, who: &Key)
+    requires { specs.Circle raw.old × (place < 16) }
+    ensures { Rewrites raw.new (head_in raw.old) (update (seat_in raw.old) place (new_seat who.now)) }
+{
+    write(raw, seat_start(place), who);
+    write_seat(raw, place, NO_SEAT);
+}
+
+/// A collateral that nobody has any of yet, with the settings that stand at `at`. Members liquidate for one another, so
+/// the bonus of a loan that is almost under water may go down to nothing.
+pub fn read_listing(raw: &[u8], at: usize) -> Listing
+    requires { at + 104 ≤ length raw.now }
+    ensures { (q : _) → specs.listing q result ≡ listing_at at raw.now q 0 }
+{
+    Listing {
+        weights: Weights {
+            initial: read_u16(raw, at),
+            maintenance: read_u16(raw, at + 2),
+            bonus: read_u16(raw, at + 4),
+            least_bonus: 0,
+        },
+        limits: Limits { max_price: read_u64(raw, at + 24), max_age: read_u64(raw, at + 32), expiry: read_u64(raw, at + 40) },
+        cap: read_u64(raw, at + 48),
+        total: 0,
+    }
+}
+
+/// A pool that nobody has lent to yet, with the settings that stand at `at`. Members know one another, so nothing limits
+/// how fast they may leave.
+pub fn read_new_pool(raw: &[u8], at: usize, now: u64) -> Pool
+    requires { at + 104 ≤ length raw.now }
+    ensures { (q : _) → specs.pool q result ≡ pool_at at raw.now q (specs.nothing_yet now) }
+{
+    Pool {
+        terms: Terms {
+            weight: read_u16(raw, at + 6),
+            curve: Curve {
+                base: read_u32(raw, at + 12),
+                kink: read_u16(raw, at + 8),
+                slope_1: read_u32(raw, at + 16),
+                slope_2: read_u32(raw, at + 20),
+            },
+            debt_cap: read_u64(raw, at + 56),
+            loss_limit: read_u64(raw, at + 64),
+            min_debt: read_u64(raw, at + 72),
+            cut: read_u16(raw, at + 10),
+            outflow: u64::MAX,
+            window: 1,
+        },
+        limits: Limits { max_price: read_u64(raw, at + 80), max_age: read_u64(raw, at + 88), expiry: read_u64(raw, at + 96) },
+        cash: 0,
+        performing: 0,
+        flagged: 0,
+        lost: 0,
+        reserve: 0,
+        index: ONE,
+        shares: 0,
+        last_time: now,
+        room: u64::MAX,
+    }
+}
+
+/// The listing and the pool of the circle
+pub fn read_book(raw: &[u8]) -> Result<(Listing, Pool), u64>
+    requires { length raw.now ≡ 1384 }
+    ensures {
+        (b : kernel_types.ledger-Listing × kernel_types.ledger-Pool)
+        → result ≡ Ok b
+        → (specs.listing (quote_in 304 raw.now) b.0 ≡ (head_in raw.now).listing)
+          × (specs.pool (quote_in 328 raw.now) b.1 ≡ (head_in raw.now).pool)
+          × specs.Sound b.1
+    }
+{
+    let listing = Listing { total: read_u64(raw, 224), ..read_listing(raw, SETTINGS) };
+    let pool = Pool {
+        cash: read_u64(raw, 232),
+        performing: read_u64(raw, 240),
+        flagged: read_u64(raw, 248),
+        lost: read_u64(raw, 256),
+        index: read_u64(raw, 264),
+        shares: read_u64(raw, 272),
+        reserve: read_u128(raw, 288),
+        room: read_u64(raw, ROOM),
+        ..read_new_pool(raw, SETTINGS, read_u64(raw, 280))
+    };
+    check(pool.sound(), codes::STORED_STATE)?;
+    Ok((listing, pool))
+}
+
+/// What the quote that stands at `at` is worth now. One that nobody has given yet has no price.
+pub fn read_price(raw: &[u8], at: usize, limits: Limits, now: u64) -> Price
+    requires { at + 24 ≤ length raw.now }
+    ensures {
+        (specs.price result ≡ price_of (quote_in at raw.now) limits.max_price limits.max_age limits.expiry now)
+        × (result.high < kernel_types.ledger-PRICE_BOUND) × (result.last < kernel_types.ledger-PRICE_BOUND)
+    }
+{
+    let quote = Quote { low: read_u64(raw, at), high: read_u64(raw, at + 8), time: read_u64(raw, at + 16), settled: true };
+    limits.price(Some(quote), now)
+}
+
+pub fn sensible(low: u64, high: u64) -> bool
+    ensures { result ≡ true ↔ ((0 < low) × (low ≤ high) × (high < kernel_types.ledger-PRICE_BOUND)) }
+{
+    0 < low && low <= high && high < PRICE_BOUND
+}
+
+/// What the kernel counts
+pub fn write_counts(raw: &mut [u8], total: u64, pool: &Pool)
+    requires { specs.Circle raw.old }
+    ensures { Rewrites raw.new (specs.saved total pool.now (head_in raw.old)) (seat_in raw.old) }
+{
+    write_u64(raw, 224, total);
+    write_u64(raw, 232, pool.cash);
+    write_u64(raw, 240, pool.performing);
+    write_u64(raw, 248, pool.flagged);
+    write_u64(raw, 256, pool.lost);
+    write_u64(raw, 264, pool.index);
+    write_u64(raw, 272, pool.shares);
+    write_u64(raw, 280, pool.last_time);
+    write_u128(raw, 288, pool.reserve);
+    write_u64(raw, ROOM, pool.room);
+}
+
+/// The prices of the collateral and of the cash, low and high
+pub fn write_quotes(raw: &mut [u8], low: u64, high: u64, cash_low: u64, cash_high: u64, now: u64)
+    requires { specs.Circle raw.old }
+    ensures { Rewrites raw.new (with_quotes (said low high now) (said cash_low cash_high now) (head_in raw.old)) (seat_in raw.old) }
+{
+    write_u64(raw, 304, low);
+    write_u64(raw, 312, high);
+    write_u64(raw, 320, now);
+    write_u64(raw, 328, cash_low);
+    write_u64(raw, 336, cash_high);
+    write_u64(raw, 344, now);
+}
+
+/// How many seats are taken
+pub fn write_count(raw: &mut [u8], count: u64)
+    requires { specs.Circle raw.old }
+    ensures { Rewrites raw.new (record (head_in raw.old) { count = count }) (seat_in raw.old) }
+{
+    write_u64(raw, 112, count);
+}
+
+/// The settings that stand in an instruction, as they are
+pub fn write_settings(raw: &mut [u8], data: &[u8])
+    requires { specs.Circle raw.old × (105 ≤ length «data».now) }
+    ensures { Rewrites raw.new (with_settings «data».now (head_in raw.old)) (seat_in raw.old) }
+{
+    write(raw, SETTINGS, &data[1..105]);
+}
+
+/// The parts of a new circle that never change, and that it has no members
+pub fn write_first(raw: &mut [u8], owner: &Key, collateral: &Key, cash: &Key, bump: u8)
+    requires { length raw.old ≡ 1384 }
+    ensures {
+        Rewrites raw.new
+          (record (head_in raw.new) {
+            owner = owner.now;
+            collateral-vault = collateral.now;
+            cash-vault = cash.now;
+            bump = bump;
+            count = 0;
+          }) (seat_in raw.new)
+    }
+{
+    write_u64(raw, 0, TAG);
+    write(raw, 8, owner);
+    write(raw, COLLATERAL_VAULT, collateral);
+    write(raw, CASH_VAULT, cash);
+    write(raw, BUMP, &[bump]);
+    write_u64(raw, 112, 0);
+}

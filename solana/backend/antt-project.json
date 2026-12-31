@@ -1,0 +1,31 @@
+{
+  "name": "Solana",
+  "mounts": {
+    "Rattle.assembler": "../../.toolchain/rattle/build/mounts/assembler",
+    "Rattle.base": "../../.toolchain/rattle/build/mounts/base",
+    "Rattle.limits": "../../.toolchain/rattle/build/mounts/limits",
+    "Rattle.link": "../../.toolchain/rattle/build/mounts/link",
+    "Rattle.object": "../../.toolchain/rattle/build/mounts/object",
+    "Rattle.runtime": "../../.toolchain/rattle/build/mounts/runtime",
+    "Rattle.x64_refinement": "../../.toolchain/rattle/build/mounts/x64_refinement",
+    "RattleBehavior": "../../.toolchain/rattle/compiler/backend/refinement/behavior",
+    "RattleDenotation": "../../.toolchain/rattle/logic/semantics/denotation",
+    "RattleGuarantees": "../../.toolchain/rattle/logic/guarantees",
+    "RattleIeee": "../../.toolchain/rattle/logic/semantics/ieee",
+    "RattleIntegers": "../../.toolchain/rattle/logic/semantics/integers",
+    "RattleLanguage": "../../.toolchain/rattle/logic/semantics/language",
+    "RattleLemmas": "../../.toolchain/rattle/compiler/lemmas",
+    "RattleLinux": "../../.toolchain/rattle/logic/linux/calls",
+    "RattleLinuxInputs": "../../.toolchain/rattle/logic/linux/inputs",
+    "RattleListing": "../../.toolchain/rattle/build/mounts/listing",
+    "RattleMachine": "../../.toolchain/rattle/logic/semantics/machine",
+    "RattleMini": "../../.toolchain/rattle/bootstrap/backend",
+    "native": "../../.toolchain/rattle/antt/lib/native",
+    "std": "../../.toolchain/rattle/antt/lib"
+  },
+  "native-extensions": [
+    "nat",
+    "char",
+    "string"
+  ]
+}

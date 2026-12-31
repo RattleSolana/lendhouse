@@ -1,0 +1,83 @@
+-- What the lending circle does on Solana, when it exits with 0: which calls it has made, and what the memory is that
+-- Solana takes the new accounts from.
+--
+-- `s` is the state in which Solana starts the program, and `answers k` the memory after the call number k of Solana.
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.onchain.specs.Calls use CLOCK, CREATE, IsAddress, Placed, clock_words, create_words
+from Rattle.onchain.specs.Input use Head, accounts, count, instruction, program, program_at, there, views_to
+from Rattle.onchain.specs.Paying use Settles, pays, writes
+from Rattle.onchain.specs.Steps use Answers, Leads, asking
+from Rattle.onchain.specs.World use HEAP, State, number, read
+from Rattle.std.specs.System.Io use Exchange
+from minimal.Accounts use Accepted
+from minimal.Book use SIZE
+from native.Bool use eqb
+from native.List use get_elem?, length
+from solana.Bytes use field
+from solana.Chain use Derivation, Key, TOKEN
+from solana.Transfer use Effects
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The place of the token program
+abbrev pub TOKENS : ℕ
+TOKENS = 5
+
+-- ---- What it asks of Solana before it decides: the clock, and for a new circle the address of its vaults' authority
+
+abbrev pub creates : List ℕ → Bool
+creates ix = eqb (length ix) 106 && eqb (field 1 0 ix) 0
+
+abbrev pub asks_address : (hs : List Head) (ix : List ℕ) (program : ℕ) → Answers → State → State
+asks_address hs ix program answers s =
+    cond (creates ix) (asking CREATE (create_words ((there hs 0).place.start + 8) program (field 1 105 ix)) answers s) s
+
+-- The address, if it is asked for in the state `s`
+abbrev pub answered : List ℕ → Answers → State → Option Key
+answered ix answers s = cond (creates ix) (some (read (answers (length s.asked)) 32 (HEAP + 96))) none
+
+abbrev pub asks_first : (hs : List Head) (ix : List ℕ) (program : ℕ) → Answers → State → State
+asks_first hs ix program answers s = asks_address hs ix program answers (asking CLOCK clock_words answers s)
+
+abbrev pub now : Answers → State → ℕ
+now answers s = number (answers (length s.asked)) (HEAP + 72)
+
+-- `derive` agrees with the one address that it asked for.
+abbrev pub Agrees : Derivation → (hs : List Head) (ix : List ℕ) → Answers → State → Type 0
+Agrees derive hs ix answers s =
+    (h : Head)
+    → get_elem? hs 0 ≡ some h
+    → creates ix ≡ true
+    → derive h.key (field 1 105 ix) ≡ some (read (answers (length s.asked + 1)) 32 (HEAP + 96))
+
+-- ---- All of it
+
+abbrev pub asked_first : Answers → State → State
+asked_first answers s = asks_first (accounts s.world) (instruction s.world) (program_at s.world) answers s
+
+abbrev pub paid_first : Effects → Answers → State → State
+paid_first e answers s = pays (accounts s.world) TOKENS e.first answers (asked_first answers s)
+
+abbrev pub paid : Effects → Answers → State → State
+paid e answers s = pays (accounts s.world) TOKENS e.second answers (paid_first e answers s)
+
+abbrev pub finish : Effects → Answers → State → State
+finish e answers s =
+    let last = paid e answers s in
+    record last { world = writes (accounts s.world) e.written (count s.world) last.world }
+
+-- The model accepts these effects, for the accounts and the instruction that Solana gave.
+pub record Did (e : Effects) (answers : Answers) (s : State) : Type 0 where
+  pub accepted : (derive : Derivation)
+      → Agrees derive (accounts s.world) (instruction s.world) answers s
+      → Accepted (program s.world) TOKEN derive (views_to SIZE s.world) (instruction s.world) (now answers s) e
+  pub first : Settles (accounts s.world) TOKENS e.first (asked_first answers s).world (paid_first e answers s).world
+  pub second : Settles (accounts s.world) TOKENS e.second (paid_first e answers s).world (paid e answers s).world
+  -- The accounts, and the program's key, are where a call may point.
+  pub placed : (i : ℕ) (h : Head) → get_elem? (accounts s.world) i ≡ some h → Placed h.place
+  pub reached : IsAddress (program_at s.world)
+
+abbrev pub Exits : (status : ℕ) → List Exchange → Type 0
+Exits status calls = 0 ≡ status → (e : Effects) × Leads [] calls (finish e) (Did e)

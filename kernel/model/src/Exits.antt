@@ -1,0 +1,170 @@
+-- Nobody is locked in, as far as the model goes: a debt can always be paid in full, collateral without
+-- debts can always leave, and a stake can be redeemed as far as the pool has the cash.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from native.Nat use le_refl, le_trans
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List
+from std.Option use some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Spec use
+    Entry, MAX-INDEX, ONE, Pool, Portfolio, Stake, U64MAX, World, accrue, accruePool, dropDebt, exitBook, free,
+    isEmpty, leave, mayLeave, nextIndex, only, owedAt, owing, pay, payIn, redeem, repay, roomAt, roomier, setPortfolio,
+    supply, withdraw
+from lendhouse.Sums use get_set_same, le_sumOf
+from lendhouse.Inv use Inv, accrue_pres, staked
+from lendhouse.Lists use some_injective
+from lendhouse.Ops use bind_spec, entry_le, guard_spec
+from lendhouse.Bounds use Live, MAX-DEBT, debts_are_owed, live_debt, live_inv, pay_fits
+
+-- What is left of a portfolio that has paid the debt `e` in full
+abbrev pub without-debt : Portfolio → ℕ → Entry → Portfolio
+without-debt p slot e =
+    let debts : List Entry = leave p.debts slot e 0 in
+    record p { debts = debts; flag = p.flag && not (isEmpty debts) }
+
+-- "Paying everything always works", whatever the pool's state, the prices and the flag. An offer of
+-- 2^64 - 1 atoms clears the debt, and `cost` is what it takes of that.
+pub repays_all : {w : World} (i slot : ℕ) (p : Portfolio) (e : Entry)
+    → Live w
+    → get_elem? w.portfolios i ≡ some p
+    → get_elem? p.debts slot ≡ some e
+    → 0 < e.amount
+    → repay w i slot U64MAX
+      ≡ some (setPortfolio
+        (payIn (accrue (only e.asset) w) p.flag e
+          (record { cleared = e.amount; cost = owedAt (nextIndex (w.pools e.asset) w.now) e.amount }))
+        i (without-debt p slot e))
+unfolding repay
+repays_all {w} i slot p e L at at-e more =
+    let nothing : e.amount - e.amount ≡ 0 = omega in
+    let some-left : ltb 0 e.amount ≡ true = grind_qf more in
+    rw (at, at-e, own, all, nothing, some-left) refl
+  where
+    b : Pool
+    b = accruePool w.now (w.pools e.asset)
+
+    own : eqb e.asset e.asset ≡ true
+    own = grind_qf
+
+    I : Inv (accrue (only e.asset) w)
+    I = accrue_pres (only e.asset) w (live_inv L)
+
+    mine : (accrue (only e.asset) w).pools e.asset ≡ b
+    mine = rw own refl
+
+    from : ONE ≤ b.index
+    from = subst (λ b. ONE ≤ b.index) mine (I.from-one e.asset)
+
+    to : b.index ≤ MAX-INDEX
+    to = subst (λ b. b.index ≤ MAX-INDEX) mine (I.to-max e.asset)
+
+    small : e.amount ≤ MAX-DEBT
+    small =
+        omega (entry_le p.debts slot e at-e, le_sumOf (owing e.asset) w.portfolios i p at,
+          debts_are_owed (live_inv L) e.asset, live_debt L e.asset)
+
+    all : pay b.index e.amount U64MAX ≡ record { cleared = e.amount; cost = owedAt b.index e.amount }
+    all = (pay_fits b.index e.amount U64MAX from to small (le_refl _)).2
+
+pub can_repay : {w : World} (i slot : ℕ) (p : Portfolio) (e : Entry)
+    → Live w
+    → get_elem? w.portfolios i ≡ some p
+    → get_elem? p.debts slot ≡ some e
+    → 0 < e.amount
+    → (w' : World)
+      × (p' : Portfolio)
+      × (repay w i slot U64MAX ≡ some w')
+      × (get_elem? w'.portfolios i ≡ some p')
+      × (get_elem? p'.debts slot ≡ some (record e { amount = 0 }))
+      × ((w'.pools e.asset).cash
+        ≡ (w.pools e.asset).cash + owedAt (nextIndex (w.pools e.asset) w.now) e.amount)
+can_repay {w} i slot p e L at at-e more =
+    (_, _, repays_all i slot p e L at at-e more, get_set_same w.portfolios i p _ at,
+      get_set_same p.debts slot e _ at-e, rw own (cash p.flag))
+  where
+    b : Pool
+    b = accruePool w.now (w.pools e.asset)
+
+    own : eqb e.asset e.asset ≡ true
+    own = grind_qf
+
+    cash : (f : Bool)
+        → (dropDebt f e.amount b).cash + owedAt b.index e.amount
+          ≡ (w.pools e.asset).cash + owedAt (nextIndex (w.pools e.asset) w.now) e.amount
+    cash true = refl
+    cash false = refl
+
+-- Without debts nothing keeps collateral in: no flag, price or other asset.
+pub can_withdraw : (w : World) (i slot a : ℕ) (p : Portfolio) (e : Entry)
+    → get_elem? w.portfolios i ≡ some p
+    → get_elem? p.held slot ≡ some e
+    → isEmpty p.debts ≡ true
+    → 0 < a
+    → a ≤ e.amount
+    → (w' : World) × (withdraw w i slot a ≡ some w')
+unfolding withdraw mayLeave
+can_withdraw w i slot a p e at at-e free more enough =
+    let positive : ltb 0 a ≡ true = grind_qf more in
+    let there : leb a e.amount ≡ true = grind_qf enough in
+    rw (at, at-e, free, positive, there) (_, refl)
+
+-- A lender leaves with the exit value of their shares, if the pool has that much cash and that much may still go.
+pub can_redeem : (w : World) (i n : ℕ) (s : Stake)
+    → get_elem? w.stakes i ≡ some s
+    → n ≤ s.shares
+    → let b : Pool = (accrue (only s.pool) w).pools s.pool in
+      let out : ℕ = n * (exitBook b / ONE) / b.shares in
+      0 < out
+    → out ≤ b.cash
+    → out ≤ b.room
+    → (w' : World) × (redeem w i n 0 ≡ some w')
+unfolding redeem
+can_redeem w i n s at staked more cash room =
+    let b : Pool = (accrue (only s.pool) w).pools s.pool in
+    let c1 : leb n s.shares ≡ true = grind_qf staked in
+    let c2 : ltb 0 (n * (exitBook b / ONE) / b.shares) ≡ true = grind_qf more in
+    let c3 : leb 0 (n * (exitBook b / ONE) / b.shares) ≡ true = grind_qf in
+    let c4 : leb (n * (exitBook b / ONE) / b.shares) b.cash ≡ true = grind_qf cash in
+    let c5 : leb (n * (exitBook b / ONE) / b.shares) b.room ≡ true = grind_qf room in
+    rw (at, c1, c2, c3, c4, c5) (_, refl)
+
+-- That a pool can pay this much, and may in this window
+abbrev Enough : ℕ → Pool → Type 0
+Enough a b = (a ≤ b.cash) × (a ≤ b.room)
+
+lent_stays : {w w1 : World} (i a least : ℕ) (s : Stake)
+    → get_elem? w.stakes i ≡ some s
+    → supply w i a least ≡ some w1
+    → a ≤ U64MAX
+    → Enough a ((accrue (only s.pool) w1).pools s.pool)
+unfolding supply roomAt roomier
+lent_stays {w} {w1} i a least s at h small =
+    let o = bind_spec (get_elem? w.stakes i) _ h in
+    let same : o.0 ≡ s = some_injective (sym o.1 ∙ at) in
+    let g = guard_spec _ o.2 in
+    let own : (k : ℕ) → eqb k k ≡ true = λ k. grind_qf in
+    subst (λ (s : Stake). Enough a ((accrue (only s.pool) w1).pools s.pool)) same
+      (rw (sym (some_injective g.1), own o.0.pool, own (w.now / (w.pools o.0.pool).window)) (omega, omega small))
+
+-- What somebody lends can leave again at once, whoever takes it: neither the cash nor the window can stop that. So
+-- one who has a claim on a pool that is lent out can make it their own stake, in one transaction and with little cash:
+-- they lend, leave with that cash by the claim, and do it again.
+pub lent_can_leave : {w w1 : World} (i j a least n : ℕ) (s t : Stake)
+    → get_elem? w.stakes i ≡ some s
+    → supply w i a least ≡ some w1
+    → get_elem? w1.stakes j ≡ some t
+    → t.pool ≡ s.pool
+    → n ≤ t.shares
+    → a ≤ U64MAX
+    → let b : Pool = (accrue (only t.pool) w1).pools t.pool in
+      let out : ℕ = n * (exitBook b / ONE) / b.shares in
+      0 < out
+    → out ≤ a
+    → (w' : World) × (redeem w1 j n 0 ≡ some w')
+lent_can_leave {w} {w1} i j a least n s t at h there same staked small more little =
+    let R : Enough a ((accrue (only t.pool) w1).pools t.pool) =
+      subst (λ k. Enough a ((accrue (only k) w1).pools k)) (sym same) (lent_stays i a least s at h small) in
+    can_redeem w1 j n t there staked more (le_trans little R.0) (le_trans little R.1)

@@ -1,0 +1,213 @@
+-- Reachable worlds of the cross-margin model, and the invariant for all of them.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from native.Nat use le_refl
+from std.Bool use false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use some
+from std.Path use refl, subst, sym, ◌≡◌
+
+from lendhouse.Lists use some_injective
+from lendhouse.Spec use
+    MAX-INDEX, ONE, Op, Quote, World, amountIn, borrows, deposits, donate-listing, donate-pool, emptyPortfolio,
+    holding, liquidates, marks, open-portfolio, open-stake, owing, quote-listing, quote-pool, redeems, repays,
+    step, sumOf, supplies, tick, update, withdraws
+from lendhouse.Sums use everywhere_append, sumOf_append
+from lendhouse.Inv use Backed, Inv, SharesOk, owingAs, staked
+from lendhouse.Ops use
+    at_update, borrow_pres, deposit_pres, guard_spec, liquidate_pres, mark_pres, redeem_pres, repay_pres,
+    sumOf_empty, supply_pres, withdraw_pres
+from lendhouse.Books use Reserved, quote_reserved
+
+-- What a book starts from.
+pub record Start (w : World) : Type 0 where
+  pub listing : (k : ℕ) → ((w.listings k).total ≡ 0) × ((w.listings k).vault ≡ 0)
+  pub debts : (k : ℕ)
+      → ((w.pools k).performing ≡ 0) × ((w.pools k).flagged ≡ 0) × ((w.pools k).lost ≡ 0)
+  pub lenders : (k : ℕ)
+      → ((w.pools k).cash ≡ 0) × ((w.pools k).shares ≡ 0) × ((w.pools k).vault ≡ 0)
+  pub index : (k : ℕ) → (w.pools k).index ≡ ONE
+  pub clock : (k : ℕ) → (w.pools k).lastTime ≤ w.now
+  pub reserve : (k : ℕ) → ((w.pools k).cut ≤ 5000) × ((w.pools k).reserve ≡ 0)
+  pub portfolios : w.portfolios ≡ []
+  pub stakes : w.stakes ≡ []
+
+pub start_inv : {w : World} → Start w → Inv w
+start_inv {w} s = record {
+  total = λ k. rw s.portfolios (s.listing k).0;
+  performing = λ k. rw s.portfolios (s.debts k).0;
+  flagged = λ k. rw s.portfolios (s.debts k).1;
+  shares = λ k. rw s.stakes (inl ((s.lenders k).1, refl));
+  cash = λ k. omega ((s.lenders k).0, (s.lenders k).2);
+  custody = λ k. omega ((s.listing k).0, (s.listing k).1);
+  capped = λ k. omega (s.listing k).0;
+  from-one = λ k. omega (s.index k);
+  to-max = λ k. omega (s.index k);
+  clock = s.clock;
+  reserve = λ k. record {
+    cut = (s.reserve k).0;
+    small = omega (s.reserve k).1;
+    backed = omega (s.reserve k).1;
+  };
+  backed = rw s.portfolios (λ j q h. grind);
+}
+
+pub open_pres : {w : World}
+    → Inv w
+    → Inv (record w { portfolios = w.portfolios ++ [ emptyPortfolio ] })
+open_pres {w} I = record {
+  total = λ k. omega (I.total k, sumOf_append (holding k) w.portfolios emptyPortfolio, holds k);
+  performing =
+      λ k. omega (I.performing k, sumOf_append (owingAs false k) w.portfolios emptyPortfolio, owes k);
+  flagged = λ k. omega (I.flagged k, sumOf_append (owingAs true k) w.portfolios emptyPortfolio);
+  shares = I.shares;
+  cash = I.cash;
+  custody = I.custody;
+  capped = I.capped;
+  from-one = I.from-one;
+  to-max = I.to-max;
+  clock = I.clock;
+  reserve = I.reserve;
+  backed =
+      everywhere_append Backed w.portfolios emptyPortfolio I.backed (record {
+        flag-owes = λ t. absurd grind;
+        debts-back = λ t. absurd grind;
+      });
+}
+  where
+    holds : (k : ℕ) → holding k emptyPortfolio ≡ 0
+    holds k = sumOf_empty (amountIn k) emptyPortfolio.held (λ e z. grind_qf) refl
+
+    owes : (k : ℕ) → owing k emptyPortfolio ≡ 0
+    owes k = sumOf_empty (amountIn k) emptyPortfolio.debts (λ e z. grind_qf) refl
+
+pub open-stake_pres : {w : World} (n : ℕ)
+    → Inv w
+    → Inv (record w { stakes = w.stakes ++ [ record { pool = n; shares = 0 } ] })
+open-stake_pres {w} n I = record {
+  total = I.total;
+  performing = I.performing;
+  flagged = I.flagged;
+  shares =
+      λ k.
+        subst (SharesOk (w.pools k).shares)
+          (omega (sumOf_append (staked k) w.stakes (record { pool = n; shares = 0 }), none k))
+          (I.shares k);
+  cash = I.cash;
+  custody = I.custody;
+  capped = I.capped;
+  from-one = I.from-one;
+  to-max = I.to-max;
+  clock = I.clock;
+  reserve = I.reserve;
+  backed = I.backed;
+}
+  where
+    none : (k : ℕ) → staked k (record { pool = n; shares = 0 }) ≡ 0
+    none k = grind_qf
+
+-- A change to a listing or a pool that leaves the books alone: a price, or a donation.
+listing_pres : {w : World} (k : ℕ) (q : Quote) (v : ℕ)
+    → (w.listings k).vault ≤ v
+    → Inv w
+    → Inv (record w {
+      listings =
+          update w.listings k
+            (record (w.listings k) { quote = q; vault = v });
+    })
+listing_pres {w} k q v up I = record {
+  total =
+      λ j.
+        at_update (λ j l. l.total ≡ sumOf (holding j) w.portfolios) w.listings k _ j (I.total k)
+          λ _. I.total j;
+  performing = I.performing;
+  flagged = I.flagged;
+  shares = I.shares;
+  cash = I.cash;
+  custody =
+      λ j. at_update (λ j l. l.total ≤ l.vault) w.listings k _ j (omega (I.custody k, up)) λ _. I.custody j;
+  capped = λ j. at_update (λ j l. l.total ≤ l.cap) w.listings k _ j (I.capped k) λ _. I.capped j;
+  from-one = I.from-one;
+  to-max = I.to-max;
+  clock = I.clock;
+  reserve = I.reserve;
+  backed = I.backed;
+}
+
+pool_pres : {w : World} (k : ℕ) (q : Quote) (v : ℕ)
+    → (w.pools k).vault ≤ v
+    → Inv w
+    → Inv (record w {
+      pools = update w.pools k (record (w.pools k) { quote = q; vault = v });
+    })
+pool_pres {w} k q v up I = record {
+  total = I.total;
+  performing =
+      λ j.
+        at_update (λ j b. b.performing ≡ sumOf (owingAs false j) w.portfolios) w.pools k _ j
+          (I.performing k) λ _. I.performing j;
+  flagged =
+      λ j.
+        at_update (λ j b. b.flagged ≡ sumOf (owingAs true j) w.portfolios) w.pools k _ j (I.flagged k)
+          λ _. I.flagged j;
+  shares =
+      λ j.
+        at_update (λ j b. SharesOk b.shares (sumOf (staked j) w.stakes)) w.pools k _ j (I.shares k)
+          λ _. I.shares j;
+  cash = λ j. at_update (λ j b. b.cash ≤ b.vault) w.pools k _ j (omega (I.cash k, up)) λ _. I.cash j;
+  custody = I.custody;
+  capped = I.capped;
+  from-one = λ j. at_update (λ j b. ONE ≤ b.index) w.pools k _ j (I.from-one k) λ _. I.from-one j;
+  to-max = λ j. at_update (λ j b. b.index ≤ MAX-INDEX) w.pools k _ j (I.to-max k) λ _. I.to-max j;
+  clock = λ j. at_update (λ j b. b.lastTime ≤ w.now) w.pools k _ j (I.clock k) λ _. I.clock j;
+  reserve = λ j. at_update (λ j b. Reserved b) w.pools k _ j (quote_reserved (w.pools k) q v (I.reserve k)) λ _. I.reserve j;
+  backed = I.backed;
+}
+
+tick_pres : {w : World} (t : ℕ) → w.now ≤ t → Inv w → Inv (record w { now = t })
+tick_pres t h I = record {
+  total = I.total;
+  performing = I.performing;
+  flagged = I.flagged;
+  shares = I.shares;
+  cash = I.cash;
+  custody = I.custody;
+  capped = I.capped;
+  from-one = I.from-one;
+  to-max = I.to-max;
+  clock = λ k. omega (I.clock k, h);
+  reserve = I.reserve;
+  backed = I.backed;
+}
+
+pub step_preserves : (op : Op) {w w' : World} → Inv w → step op w ≡ some w' → Inv w'
+unfolding step
+step_preserves open-portfolio I h = rw (sym (some_injective h)) (open_pres I)
+step_preserves (open-stake k) I h = rw (sym (some_injective h)) (open-stake_pres k I)
+step_preserves (supplies i a least) I h = supply_pres i a least I h
+step_preserves (redeems i n least) I h = redeem_pres i n least I h
+step_preserves (deposits i slot k a) I h = deposit_pres i slot k a I h
+step_preserves (borrows i slot k a) I h = borrow_pres i slot k a I h
+step_preserves (withdraws i slot a) I h = withdraw_pres i slot a I h
+step_preserves (repays i slot limit) I h = repay_pres i slot limit I h
+step_preserves (liquidates i d c limit least) I h = liquidate_pres i d c limit least I h
+step_preserves (marks i fl) I h = mark_pres i fl I h
+step_preserves (quote-listing k q) {w} I h =
+    rw (sym (some_injective h)) (listing_pres k q (w.listings k).vault (le_refl _) I)
+step_preserves (quote-pool k q) {w} I h =
+    rw (sym (some_injective h)) (pool_pres k q (w.pools k).vault (le_refl _) I)
+step_preserves (donate-listing k a) {w} I h =
+    rw (sym (some_injective h)) (listing_pres k (w.listings k).quote ((w.listings k).vault + a) omega I)
+step_preserves (donate-pool k a) {w} I h =
+    rw (sym (some_injective h)) (pool_pres k (w.pools k).quote ((w.pools k).vault + a) omega I)
+step_preserves (tick t) I h =
+    let g = guard_spec _ h in
+    rw (sym (some_injective g.1)) (tick_pres t grind_qf I)
+
+pub data Reachable : World → Type 0 where
+  start : {w : World} → Start w → Reachable w
+  next : {w w' : World} (op : Op) → Reachable w → step op w ≡ some w' → Reachable w'
+
+pub reachable_inv : {w : World} → Reachable w → Inv w
+reachable_inv (start s) = start_inv s
+reachable_inv (next op r h) = step_preserves op (reachable_inv r) h

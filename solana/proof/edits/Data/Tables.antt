@@ -1,0 +1,81 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== A datum is given with its bytes in the image, whose kind doesn't matter.
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use Mapped, image_of
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+---- becomes
+==== Its names
+from RattleFunction.Processor use Image, Routine
+---- becomes
+from RattleFunction.Processor use Image
+==== And these
+from RattleMiniProof.Data.Given use IsGiven
+from RattleMiniProof.Data.Loaded use address_in, is_at_address, is_in_image, is_mapped
+---- becomes
+from RattleMiniProof.Data.Given use Holds, IsGiven, address_in
+from RattleMiniProof.Data.Loaded use is_at_address, is_mapped
+==== The image is any that has the data.
+mod _ (mapped : Mapped) {program : Program} {places : Places} {is_listed : StaticId → Bool}
+    (given : IsGiven mapped program places is_listed) (space : Space)
+    (symbol_for : Routine → Option Symbol) where
+  abbrev image : Image
+  image = image_of mapped space symbol_for
+
+  abbrev base : ℕ
+  base = mapped.program.base
+
+---- becomes
+mod _ (image : Image) (base : ℕ) {program : Program} {places : Places} {is_listed : StaticId → Bool}
+    (given : IsGiven image.bytes base places program is_listed) where
+==== Its addresses
+  address = address_in mapped places
+---- becomes
+  address = address_in base places
+==== A table's chunks
+      let defines = given.table it offset found in
+      let (datum, is_datum, has_contents) =
+        bind_found (table_datum program.declarations it) _ defines.has_contents in
+      let (chunks, are_chunks, same) =
+        bind_found (table_chunks program.declarations it) _ is_datum in
+      let own : Datum = record { chunks = chunks; align = 8; is_writable = false } in
+      let (placed, each) =
+        is_in_image mapped places given space symbol_for (table_item it) offset own found refl
+          (record {
+            it = defines.it;
+            is_item = defines.is_item;
+            has_symbol = defines.has_symbol;
+            has_contents = ap (contents_of places) (some-injective _ _ same) ∙ has_contents;
+          }) in
+      (chunks, are_chunks, record { are_placed = placed; each = rw is_at each })
+---- becomes
+      let defines = given.table it offset found in
+      let (chunks, are_chunks, same) =
+        bind_found (table_chunks program.declarations it) _ defines.is_defined in
+      let own : Datum = record { chunks = chunks; align = 8; is_writable = false } in
+      let holds = subst (Holds image.bytes base places offset) (sym (some-injective own _ same)) defines.holds in
+      (chunks, are_chunks, record { are_placed = holds.are_placed; each = rw is_at holds.each })
+==== A pointer's place
+      (is_at_address mapped places item is_placed,
+---- becomes
+      (is_at_address base places item is_placed,
+==== And that it is low
+          is_word = omega only (is_small, is_mapped mapped places given item is_placed);
+---- becomes
+          is_word = omega only (is_small, is_mapped base places given item is_placed);
+==== The type
+image mapped.program.base places
+---- becomes
+image base places
+==== A descriptor's chunk
+        let (placed, each) =
+          is_in_image mapped places given space symbol_for (descriptor_item callee) offset
+            (descriptor_datum callee) found refl (given.descriptor callee offset found) in
+---- becomes
+        let holds = given.descriptor callee offset found in
+        let placed = holds.are_placed in
+==== Its bytes
+            (record { are_placed = placed; each = rw is_at each }) omega refl omega placed
+---- becomes
+            (record { are_placed = placed; each = rw is_at holds.each }) omega refl omega placed

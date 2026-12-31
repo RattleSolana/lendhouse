@@ -1,0 +1,551 @@
+-- Parts of this are Rattle's, from its compiler/backend/refinement/function/src/Proofs/Moves.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- MIR's operations on memory, and the code's instructions, keep a program's memory well formed.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleFunction.Agreement use IsWellFormed, block_is, has_byte, is_outside_mir, is_own, is_real, lies_on
+from RattleFunction.Operations use IsShared, is_writable
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use
+    Changes, PointsInto, any_at, any_found, by_equality, by_test, free_kills, set_changes, store_writes
+from RattleFunction.Proofs.Frame use block_found
+from RattleFunction.Proofs.Moves use from_done, has_reached_bytes
+from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, overlap, overwrite, range
+from RattleLanguage.Options use all, any, is_some
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use BlockId, Byte, Pointer, uninit
+use RattleMachine.History
+from RattleMemory.Memory use
+    Block, Memory, allocate, block_id, deallocate, has_address, is_clear_of, holds_static, is_stack, mark_exposed,
+    new_block, pages, pointer_into, stack, static, thread_local, store_bytes
+from RattleMemory.Result use done
+from native.Bool use ltb, of_all_below
+from native.List use get_elem?, length, set
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub is_false : (test : Bool) → ¬ (test ≡ true) → test ≡ false
+is_false true never = absurd (never refl)
+is_false false _ = refl
+
+pub set_elsewhere : {A : Type 0} (list : List A) (index other : ℕ) (new : A)
+    → ¬ (other ≡ index)
+    → get_elem? (set list index new) other ≡ get_elem? list other
+set_elsewhere [] _ _ _ _ = refl
+set_elsewhere (_ ∷ _) zero zero _ differs = absurd (differs refl)
+set_elsewhere (_ ∷ _) zero (suc _) _ _ = refl
+set_elsewhere (_ ∷ _) (suc _) zero _ _ = refl
+set_elsewhere (_ ∷ rest) (suc index) (suc other) new differs =
+    set_elsewhere rest index other new λ same. differs (ap suc same)
+
+pub append_elsewhere : {A : Type 0} (list : List A) (new : A) (other : ℕ)
+    → ¬ (other ≡ length list)
+    → get_elem? (list ++ [ new ]) other ≡ get_elem? list other
+append_elsewhere [] _ zero differs = absurd (differs refl)
+append_elsewhere [] _ (suc _) _ = refl
+append_elsewhere (_ ∷ _) _ zero _ = refl
+append_elsewhere (_ ∷ rest) new (suc other) differs =
+    append_elsewhere rest new other λ same. differs (ap suc same)
+
+pub append_here : {A : Type 0} (list : List A) (new : A) → get_elem? (list ++ [ new ]) (length list) ≡ some new
+append_here [] _ = refl
+append_here (_ ∷ rest) new = append_here rest new
+
+pub all_at : {A : Type 0} (test : A → Bool) (list : List A) (index : ℕ) (a : A)
+    → get_elem? list index ≡ some a
+    → all test list ≡ true
+    → test a ≡ true
+all_at _ [] _ a never _ = absurd (none-ne-some a never)
+all_at test (first ∷ rest) zero a found passes = grind_qf only (ap test (some-injective first a found), passes)
+all_at test (first ∷ rest) (suc index) a found passes =
+    all_at test rest index a found (grind_qf only passes)
+
+-- What a block may become, other than larger
+abbrev pub changed : Block → (contents : ℕ → Byte) → (exposed live : Bool) → Block
+changed old contents exposed live = record old { contents = contents; exposed = exposed; live = live }
+
+mod _ (setting : Setting) (memory : Memory) (bytes : ℕ → ℕ)
+    (formed : IsWellFormed setting memory bytes) where
+  mod _ (id : BlockId) (old : Block) (contents : ℕ → Byte) (exposed live : Bool)
+      (found : get_elem? memory id ≡ some old)
+      (was_live : live ≡ true → old.live ≡ true) where
+    abbrev new : Block
+    new = changed old contents exposed live
+
+    abbrev after : Memory
+    after = set memory id new
+
+    changes : Changes memory id new after
+    changes = set_changes memory id old new found
+
+    -- Each block that is there now was there, or it is the new one.
+    data Origin (other : BlockId) (block : Block) : Type 0 where
+      stayed : get_elem? memory other ≡ some block → Origin other block
+      is_new : other ≡ id → new ≡ block → Origin other block
+
+    origin : (other : BlockId) (block : Block) → get_elem? after other ≡ some block → Origin other block
+    origin other block there =
+        by_equality other id
+          (λ same.
+            is_new same
+              (some-injective new block (sym changes.here ∙ ap (get_elem? after) (sym same) ∙ there)))
+          λ differs. stayed (sym (set_elsewhere memory id other new differs) ∙ there)
+
+    had_address : (address : ℕ) → has_address new address ≡ true → has_address old address ≡ true
+    had_address address has = grind_qf only (has, was_live (grind_qf only has))
+
+    had_byte : (address : ℕ) → has_byte address new ≡ true → has_byte address old ≡ true
+    had_byte address has = grind_qf only (has, had_address address (grind_qf only has))
+
+    had : (address : ℕ) (other : BlockId) (block : Block)
+        → get_elem? after other ≡ some block
+        → has_byte address block ≡ true
+        → (before : Block) × (get_elem? memory other ≡ some before)
+          × (has_byte address before ≡ true)
+          × (before.writable ≡ block.writable)
+    had address other block there has = elim (origin other block there) [
+      | stayed was ↦ (block, was, has, refl)
+      | is_new same it ↦ (old, ap (get_elem? memory) same ∙ found,
+          had_byte address (ap (has_byte address) it ∙ has), ap (λ (b : Block). b.writable) it)
+    ]
+
+    any_had : (address : ℕ) → any (has_byte address) after ≡ true → any (has_byte address) memory ≡ true
+    any_had address has =
+        let (other, block, there, passes) = any_found (has_byte address) after has in
+        let (before, was, had_it, _) = had address other block there passes in
+        any_at (has_byte address) memory other before was had_it
+
+    block_had : (address : ℕ) (other : BlockId)
+        → block_is (has_byte address) after other ≡ true
+        → block_is (has_byte address) memory other ≡ true
+    block_had address other has =
+        let (block, there, passes) = block_found (has_byte address) after other has in
+        let (before, was, had_it, _) = had address other block there passes in
+        grind_qf only (was, had_it)
+
+    pub still_formed : IsWellFormed setting after bytes
+    still_formed = record {
+      has_bytes = formed.has_bytes;
+      has_image = formed.has_image;
+      is_mapped = λ address mapped.
+          formed.is_mapped address (grind_qf only (mapped, any_had address));
+      image_is_apart = λ address outside.
+          let Written : Block → Bool = λ block. has_byte address block && block.writable in
+          let apart = formed.image_is_apart address outside in
+          is_false (in_range setting.stack address || any Written after) λ never.
+            by_test (in_range setting.stack address)
+              (λ on_stack. absurd (grind_qf only (on_stack, apart)))
+              λ off_stack.
+                let (other, block, there, passes) = any_found Written after (grind_qf only (never, off_stack)) in
+                let (before, was, had_it, same) = had address other block there (grind_qf only passes) in
+                absurd (grind_qf only (apart, any_at Written memory other before was
+                  (grind_qf only (had_it, same, passes))));
+      cache_is_apart = λ address cached.
+          let apart = formed.cache_is_apart address cached in
+          is_false (any (has_byte address) after || is_some (setting.image.bytes address))
+            λ never. grind_qf only (never, apart, any_had address);
+      has_statics = λ other block item there holds. elim (origin other block there) [
+        | stayed was ↦ formed.has_statics other block item was holds
+        | is_new same it ↦
+            let was = formed.has_statics id old item found (ap (holds_static item) it ∙ holds) in
+            (ap is_real (sym it) ∙ was.0,
+              ap (λ (b : Block). b.addresses.start) (sym it) ∙ was.1)
+      ];
+      are_disjoint = λ one other address both.
+          formed.are_disjoint one other address (
+            grind_qf only (both, block_had address one, block_had address other));
+      owns_stack = λ other block address there has on_stack. elim (origin other block there) [
+        | stayed was ↦ formed.owns_stack other block address was has on_stack
+        | is_new same it ↦
+            ap (is_own setting) (sym it)
+            ∙ formed.owns_stack id old address found
+                (had_address address (ap (λ (b : Block). has_address b address) it ∙ has)) on_stack
+      ];
+    }
+
+-- MIR has no byte from here on, and neither has the stack.
+abbrev pub outside_start : ℕ
+outside_start = 3 * 2 ^ 32
+
+-- This thread is alone, so every stack block is its own.
+pub record ArePlaced (setting : Setting) (memory : Memory) : Type 0 where
+  pub each : (id : BlockId) (block : Block)
+      → get_elem? memory id ≡ some block
+      → (0 < block.addresses.start)
+        × (is_stack block.kind ≡ true → lies_on setting.stack block.addresses ≡ true)
+        × (block.exposed ≡ true → is_real block ≡ true)
+        × (is_real block ≡ true → end_of block.addresses ≤ outside_start)
+
+-- What an access wrote is no constant.
+abbrev pub SparesImage : Setting → List History.Access → Type 0
+SparesImage setting touched =
+    (address : ℕ)
+    → any (λ (it : History.Access). it.writes && in_range it.location.addresses address) touched ≡ true
+    → is_outside_mir setting address ≡ false
+
+mod _ (setting : Setting) (memory : Memory) (bytes : ℕ → ℕ)
+    (formed : IsWellFormed setting memory bytes) (placed : ArePlaced setting memory)
+    (stack_is_low : end_of setting.stack ≤ outside_start) where
+  -- ---- MIR's operations
+
+  is_writable_there : (pointer : Pointer) (size align : ℕ) (new : Bytes) (after : Memory) (id : BlockId)
+      (block : Block)
+      → 0 < size
+      → store_bytes memory pointer size align new ≡ done after
+      → PointsInto memory pointer size (id, block)
+      → block.writable ≡ true
+  is_writable_there pointer size align new after id block is_positive went points =
+      grind_qf only (went, points, is_positive)
+
+  is_stack_there : (pointer : Pointer) (size : ℕ) (after : Memory) (id : BlockId) (block : Block)
+      → deallocate memory pointer size is_stack ≡ done after
+      → PointsInto memory pointer size (id, block)
+      → is_stack block.kind ≡ true
+  is_stack_there pointer size after id block went points = grind_qf only (went, points)
+
+  abbrev pub Spares : Range → Type 0
+  Spares part =
+      (address : ℕ) → in_range part address ≡ true → is_outside_mir setting address ≡ false
+
+  outside_is_low : (address : ℕ) → is_outside_mir setting address ≡ true → address < 2 ^ 47
+  outside_is_low address outside = grind_qf only (outside, formed.is_mapped address)
+
+  on_stack_is_spared : (part : Range) → lies_on setting.stack part ≡ true → Spares part
+  on_stack_is_spared part lies address inside =
+      is_false _ λ outside.
+        let low = outside_is_low address outside in
+        let apart = formed.image_is_apart address outside in
+        grind_qf only (lies, inside, low, apart)
+
+  block_is_spared : (pointer : Pointer) (size : ℕ) (id : BlockId) (block : Block)
+      → PointsInto memory pointer size (id, block)
+      → block.writable ≡ true
+      → Spares (range pointer.address size)
+  block_is_spared pointer size id block points writes address inside =
+      is_false _ λ outside.
+        let low = outside_is_low address outside in
+        let apart = formed.image_is_apart address outside in
+        let not_null = (placed.each id block points.1).0 in
+        let real : is_real block ≡ true = grind_qf only (points.2, inside, low, not_null) in
+        let is_shared : IsShared memory pointer =
+          λ other same. grind_qf only (some-injective id other (sym points.0 ∙ same), points.1, real) in
+        let reached = (has_reached_bytes memory pointer size id block is_shared points).1 address inside in
+        let Written : Block → Bool = λ own. has_byte address own && own.writable in
+        absurd (
+          grind_qf only
+            (apart, any_at Written memory id block points.1 (grind_qf only (reached, writes))))
+
+  set_places : (id : BlockId) (old new : Block)
+      → get_elem? memory id ≡ some old
+      → new.addresses ≡ old.addresses
+      → new.kind ≡ old.kind
+      → (new.exposed ≡ true → is_real old ≡ true)
+      → ArePlaced setting (set memory id new)
+  set_places id old new found same same_kind exposed_is_real = record {
+    each = λ other block there.
+        by_equality other id
+          (λ here.
+            let is_new : new ≡ block =
+              some-injective new block (
+                sym (set_changes memory id old new found).here
+                ∙ ap (get_elem? (set memory id new)) (sym here)
+                ∙ there) in
+            let was = placed.each id old found in
+            subst
+              (λ (it : Block).
+                (0 < it.addresses.start)
+                × (is_stack it.kind ≡ true → lies_on setting.stack it.addresses ≡ true)
+                × (it.exposed ≡ true → is_real it ≡ true)
+                × (is_real it ≡ true → end_of it.addresses ≤ outside_start))
+              is_new
+              (rw same (rw same_kind (was.0, was.1, exposed_is_real, was.3))))
+          λ differs.
+            placed.each other block (sym (set_elsewhere memory id other new differs) ∙ there);
+  }
+
+  pub store_keeps_form : (pointer : Pointer) (size align : ℕ) (new : Bytes) (after : Memory)
+      → store_bytes memory pointer size align new ≡ done after
+      → IsWellFormed setting after bytes × ArePlaced setting after
+        × Spares (range pointer.address size)
+  store_keeps_form pointer size align new after went =
+      by_equality size 0
+        (λ is_empty.
+          let same : memory ≡ after = grind_qf only (went, is_empty) in
+          (subst (λ it. IsWellFormed setting it bytes) same formed, subst (ArePlaced setting) same placed,
+            λ address inside. absurd (grind_qf only (inside, is_empty))))
+        λ is_not_empty.
+          let (id, block, points, same) =
+            store_writes memory pointer size align new after (omega only is_not_empty) went in
+          let new_contents = overwrite (range pointer.address size) new block.contents in
+          let writes : block.writable ≡ true =
+            is_writable_there pointer size align new after id block (omega only is_not_empty) went points in
+          (subst (λ it. IsWellFormed setting it bytes) same
+              (still_formed setting memory bytes formed id block new_contents block.exposed block.live
+                points.1 (λ it. it)),
+            subst (ArePlaced setting) same
+              (set_places id block (record block { contents = new_contents }) points.1 refl refl
+                (placed.each id block points.1).2),
+            block_is_spared pointer size id block points writes)
+
+  pub free_keeps_form : (pointer : Pointer) (size : ℕ) (after : Memory)
+      → deallocate memory pointer size is_stack ≡ done after
+      → IsWellFormed setting after bytes × ArePlaced setting after
+        × Spares (range pointer.address size)
+  free_keeps_form pointer size after went =
+      let (id, block, points, same) = free_kills memory pointer size after went in
+      let is_on_stack : is_stack block.kind ≡ true =
+        is_stack_there pointer size after id block went points in
+      (subst (λ it. IsWellFormed setting it bytes) same
+          (still_formed setting memory bytes formed id block block.contents block.exposed false
+            points.1 (λ never. absurd (false≢true never))),
+        subst (ArePlaced setting) same
+          (set_places id block (record block { live = false }) points.1 refl refl
+            (placed.each id block points.1).2),
+        λ address inside.
+          on_stack_is_spared block.addresses ((placed.each id block points.1).1 is_on_stack) address
+            (grind_qf only (points.2, inside)))
+
+  pub expose_keeps_form : (pointer : Pointer)
+      → IsShared memory pointer
+      → IsWellFormed setting (mark_exposed (block_id pointer) memory) bytes
+        × ArePlaced setting (mark_exposed (block_id pointer) memory)
+  expose_keeps_form pointer is_shared = by_id (block_id pointer) is_shared
+    where
+      by_block : (id : BlockId) (found : Option Block)
+          → get_elem? memory id ≡ found
+          → block_is is_real memory id ≡ true
+          → let after : Memory = elim found [
+              | some block ↦ set memory id (record block { exposed = true })
+              | none ↦ memory
+            ] in
+            IsWellFormed setting after bytes × ArePlaced setting after
+      by_block _ none _ _ = (formed, placed)
+      by_block id (some block) found shared =
+          let real : is_real block ≡ true = grind_qf only (found, shared) in
+          (still_formed setting memory bytes formed id block block.contents true block.live found
+              (λ it. it),
+            set_places id block (record block { exposed = true }) found refl refl
+              λ _. real)
+
+      by_id : (id : Option BlockId)
+          → ((own : BlockId) → id ≡ some own → block_is is_real memory own ≡ true)
+          → IsWellFormed setting (mark_exposed id memory) bytes
+            × ArePlaced setting (mark_exposed id memory)
+      by_id none _ = (formed, placed)
+      by_id (some id) shared = by_block id (get_elem? memory id) refl (shared id refl)
+
+  -- ---- A new block on the stack
+
+  allocated : (address size align : ℕ) (pointer : Pointer) (after : Memory)
+      → let new : Block = new_block stack (range address size) λ _. uninit in
+        allocate x86_64 new align memory ≡ done (pointer, after)
+        → (all (is_clear_of new.addresses) memory ≡ true) × (0 < address)
+          × (pointer ≡ pointer_into (length memory) address)
+          × (memory ++ [ new ] ≡ after)
+  allocated address size align pointer after went =
+      let new : Block = new_block stack (range address size) λ _. uninit in
+      by_test (all (is_clear_of new.addresses) memory)
+        (λ clear. by_test (ltb 0 address)
+          (λ positive.
+            let made : done (pointer_into (length memory) address, memory ++ [ new ]) ≡ done (pointer, after) =
+              grind_qf only (went, clear, positive) in
+            let same = from_done (pointer_into (length memory) address, memory ++ [ new ]) (pointer, after) made in
+            (clear, grind_qf only positive, sym (ap (λ (it : Pointer × Memory). it.0) same),
+              ap (λ (it : Pointer × Memory). it.1) same))
+          λ never. absurd (grind_qf only (went, never)))
+        λ never. absurd (grind_qf only (went, never))
+
+  mod _ (new : Block) (is_clear : all (is_clear_of new.addresses) memory ≡ true)
+      (is_new_stack : new.kind ≡ stack) (is_hidden : new.exposed ≡ false) (not_null : 0 < new.addresses.start)
+      (lies : lies_on setting.stack new.addresses ≡ true) where
+    abbrev larger : Memory
+    larger = memory ++ [ new ]
+
+    data FoundIn (other : BlockId) (block : Block) : Type 0 where
+      before_it : get_elem? memory other ≡ some block → FoundIn other block
+      is_it : other ≡ length memory → new ≡ block → FoundIn other block
+
+    found_in : (other : BlockId) (block : Block) → get_elem? larger other ≡ some block → FoundIn other block
+    found_in other block there =
+        by_equality other (length memory)
+          (λ same.
+            is_it same (
+              some-injective new block
+                (sym (append_here memory new) ∙ ap (get_elem? larger) (sym same) ∙ there)))
+          λ differs. before_it (sym (append_elsewhere memory new other differs) ∙ there)
+
+    any_in : (test : Block → Bool)
+        → any test larger ≡ true
+        → any test memory || test new ≡ true
+    any_in test passes =
+        let (other, block, there, holds) = any_found test larger passes in
+        elim (found_in other block there) [
+          | before_it was ↦ grind_qf only (any_at test memory other block was holds)
+          | is_it _ same ↦ grind_qf only (ap test same ∙ holds)
+        ]
+
+    clear_of_old : (other : BlockId) (block : Block) (address : ℕ)
+        → get_elem? memory other ≡ some block
+        → has_address block address ≡ true
+        → in_range new.addresses address ≡ false
+    clear_of_old other block address was has =
+        is_false (in_range new.addresses address) λ inside.
+          let clear = all_at (is_clear_of new.addresses) memory other block was is_clear in
+          let low : new.addresses.start ≤ address = grind_qf only inside in
+          let below : address - new.addresses.start < new.addresses.size = grind_qf only inside in
+          let overlaps : block.live && overlap block.addresses new.addresses ≡ true =
+            grind_qf only (inside, has) in
+          let each =
+            of_all_below new.addresses.size (λ i. not (has_address block (new.addresses.start + i)))
+              (rw overlaps at clear) (address - new.addresses.start) below in
+          let same : new.addresses.start + (address - new.addresses.start) ≡ address = omega only low in
+          absurd (false≢true (ap not (sym has) ∙ rw same at each))
+
+    is_mapped_below : 0 < setting.stack.size → end_of setting.stack ≤ 2 ^ 47
+    is_mapped_below some_room =
+        let last = end_of setting.stack - 1 in
+        let mapped = formed.is_mapped last (grind_qf only some_room) in
+        omega only (mapped.1, some_room)
+
+    on_the_stack : (address : ℕ) → has_byte address new ≡ true → in_range setting.stack address ≡ true
+    on_the_stack address has =
+        let own = is_mapped_below in grind_qf only (has, lies, not_null, own)
+
+    never_both : (other : BlockId) (block : Block) (address : ℕ)
+        → get_elem? memory other ≡ some block
+        → has_byte address block ≡ true
+        → ¬ (has_byte address new ≡ true)
+    never_both other block address was has has_new =
+        let clear = clear_of_old other block address was (grind_qf only has) in
+        grind_qf only (clear, has_new)
+
+    is_no_static : (block : Block) (item : StaticId)
+        → block.kind ≡ stack
+        → ¬ (holds_static item block ≡ true)
+    is_no_static record { kind = stack; .. } _ _ never = false≢true never
+    is_no_static record { kind = pages; .. } _ _ never = false≢true never
+    is_no_static record { kind = static _; .. } _ never _ = false≢true (ap is_stack never)
+    is_no_static record { kind = thread_local _ _; .. } _ _ never = false≢true never
+
+    larger_formed : IsWellFormed setting larger bytes
+    larger_formed = record {
+      has_bytes = formed.has_bytes;
+      has_image = formed.has_image;
+      is_mapped = λ address mapped.
+          formed.is_mapped address (
+            grind_qf only (mapped, any_in (has_byte address), on_the_stack address));
+      image_is_apart = λ address outside.
+          let apart = formed.image_is_apart address outside in
+          is_false _ λ never.
+            grind_qf only
+              (never, apart, on_the_stack address,
+                any_in λ block. has_byte address block && block.writable);
+      cache_is_apart = λ address cached.
+          let apart = formed.cache_is_apart address cached in
+          let elsewhere = formed.image_is_apart address (grind_qf only cached) in
+          is_false _ λ never.
+            grind_qf only (never, apart, elsewhere, any_in (has_byte address), on_the_stack address);
+      has_statics = λ other block item there holds. elim (found_in other block there) [
+        | before_it was ↦ formed.has_statics other block item was holds
+        | is_it _ same ↦
+            absurd (is_no_static new item is_new_stack (ap (holds_static item) same ∙ holds))
+      ];
+      are_disjoint = λ one other address both.
+          let (first, at_first, has_first) =
+            block_found (has_byte address) larger one (grind_qf only both) in
+          let (second, at_second, has_second) =
+            block_found (has_byte address) larger other (grind_qf only both) in
+          elim (found_in one first at_first) [
+            | before_it was ↦ elim (found_in other second at_second) [
+              | before_it was_too ↦
+                  formed.are_disjoint one other address
+                    (grind_qf only (was, was_too, has_first, has_second))
+              | is_it _ same ↦
+                  absurd (never_both one first address was has_first
+                    (ap (has_byte address) same ∙ has_second))
+            ]
+            | is_it here same ↦ elim (found_in other second at_second) [
+              | before_it was_too ↦
+                  absurd (never_both other second address was_too has_second
+                    (ap (has_byte address) same ∙ has_first))
+              | is_it here_too _ ↦ here ∙ sym here_too
+            ]
+          ];
+      owns_stack = λ other block address there has on_stack. elim (found_in other block there) [
+        | before_it was ↦ formed.owns_stack other block address was has on_stack
+        | is_it _ same ↦
+            ap (is_own setting) (sym same) ∙ ap₂ ◌&&◌ (ap is_stack is_new_stack) lies
+      ];
+    }
+
+    larger_placed : ArePlaced setting larger
+    larger_placed = record {
+      each = λ other block there. elim (found_in other block there) [
+        | before_it was ↦ placed.each other block was
+        | is_it _ same ↦
+            subst
+              (λ (it : Block).
+                (0 < it.addresses.start)
+                × (is_stack it.kind ≡ true → lies_on setting.stack it.addresses ≡ true)
+                × (it.exposed ≡ true → is_real it ≡ true)
+                × (is_real it ≡ true → end_of it.addresses ≤ outside_start))
+              same (not_null, λ _. lies, λ exposed. absurd (false≢true (sym is_hidden ∙ exposed)),
+                λ real. grind_qf only (real, lies, stack_is_low))
+      ];
+    }
+
+  pub allocate_keeps_form : (address size align : ℕ) (pointer : Pointer) (after : Memory)
+      → lies_on setting.stack (range address size) ≡ true
+      → allocate x86_64 (new_block stack (range address size) λ _. uninit) align memory
+        ≡ done (pointer, after)
+      → IsWellFormed setting after bytes × ArePlaced setting after
+        × (pointer ≡ pointer_into (length memory) address)
+        × Spares (range address size)
+  allocate_keeps_form address size align pointer after lies went =
+      let new : Block = new_block stack (range address size) λ _. uninit in
+      let (clear, not_null, same_pointer, same) = allocated address size align pointer after went in
+      (subst (λ it. IsWellFormed setting it bytes) same (larger_formed new clear refl refl not_null lies),
+        subst (ArePlaced setting) same (larger_placed new clear refl refl not_null lies), same_pointer,
+        on_stack_is_spared (range address size) lies)
+
+  -- ---- The code's writes
+
+  pub writes_keep_form : (touched : List History.Access) (after : ℕ → ℕ)
+      → SparesImage setting touched
+      → ((address : ℕ) → after address < 256)
+      → ((address : ℕ)
+          → (after address ≡ bytes address) ⊎ (is_writable setting memory touched address ≡ true))
+      → IsWellFormed setting memory after
+  writes_keep_form touched after spares are_bytes changes = record {
+    has_bytes = are_bytes;
+    has_image = λ address n has. elim (changes address) [
+      | inl same ↦ same ∙ formed.has_image address n has
+      | inr writable ↦
+          let outside : is_outside_mir setting address ≡ true = rw has refl in
+          let apart = formed.image_is_apart address outside in
+          absurd (grind_qf only (writable, apart, outside, spares address))
+    ];
+    is_mapped = formed.is_mapped;
+    image_is_apart = formed.image_is_apart;
+    cache_is_apart = formed.cache_is_apart;
+    has_statics = formed.has_statics;
+    are_disjoint = formed.are_disjoint;
+    owns_stack = formed.owns_stack;
+  }
+
+  -- The code can't write anywhere else.
+  pub writable_is_low : (touched : List History.Access) (address : ℕ)
+      → outside_start ≤ address
+      → is_writable setting memory touched address ≡ false
+  writable_is_low touched address high =
+      is_false _ λ writable.
+        by_test (any (has_byte address) memory)
+          (λ in_mir.
+            let (id, block, there, has) = any_found (has_byte address) memory in_mir in
+            let low = (placed.each id block there).3 (grind_qf only has) in
+            absurd (grind_qf only (low, has, high)))
+          λ not_there. absurd (grind_qf only (writable, not_there, high, stack_is_low))

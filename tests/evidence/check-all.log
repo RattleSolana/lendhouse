@@ -1,0 +1,826 @@
+== Version 0.1.0, 0 changed files, 30 December 2026
+== The kernel is alone, and each layer uses only those below it
+The layers hold, and 32 copies that break one are refused.
+The links of 14 documents lead somewhere.
+== The model, from a clean cache
+kernel/model: antt-project.json: 1 library checked together: 41 module(s), 1232 declaration(s) admitted, 0 not, in 5.03 s
+solana/accounts/model: antt-project.json: 1 library checked together: 6 module(s), 138 declaration(s) admitted, 0 not, in 0.30 s
+programs/minimal/model: antt-project.json: 1 library checked together: 12 module(s), 189 declaration(s) admitted, 0 not, in 2.34 s
+== Both kernels, without axioms
+checked: 11503 items
+native extensions enabled: nat; items that took an answer from native code: 5451
+passed
+== The table of theorems
+kernel: 122 theorems, and the contracts of 6 files
+solana/accounts: 0 theorems, and the contracts of 7 files
+programs/minimal: 10 theorems, and the contracts of 6 files
+== The model against the reference ledger
+borrow 156, deposit 250, donate_listing 26, donate_pool 23, liquidate 101, liquidate: flag cleared 12, liquidate: flagged 10, liquidate: limited 18, liquidate: paid by a reserve 2, liquidate: written off 10, mark 32, open_portfolio 36, open_stake 22, quote_listing 50, quote_pool 50, redeem 218, refused: a debt trades above its pool's max_price 73, refused: a named price isn't fresh 21, refused: asset is in another entry 11, refused: below min_debt 225, refused: buys no atom 11, refused: cash and debts above 2^62 24, refused: dead pool 1, refused: debt_cap 128, refused: entry holds another asset 6, refused: first supply too small 3, refused: less than least 19, refused: limit clears no share 18, refused: mints no share 37, refused: more shares than the stake has 86, refused: more than cash 243, refused: more than is held 127, refused: more than the window lets go 137, refused: no such object or entry 247, refused: not covered 22, refused: not healthy 250, refused: not insolvent 250, refused: not liquidatable 250, refused: nothing is owed 250, refused: pays nothing 2, refused: pool is closed 70, refused: portfolio is flagged 27, refused: price of a debt isn't fresh 91, refused: shares above 2^63 1, refused: the flag is so already 250, refused: total would pass cap 83, refused: zero amount 250, repay 88, reset_listing 101, reset_pool 94, supply 250, tick 50, withdraw 250
+antt-project.json: 1 library checked together: 1 module(s), 5025 declaration(s) admitted, 0 not, in 22.88 s
+passed
+== The reference ledgers by themselves
+      8 no property failed
+Ran 19 tests in 0.019s
+OK
+== Broken copies
+refused by the kernel's promises: a program passes another portfolio
+refused by the kernel's promises: a program leaves out collateral
+refused by the kernel's promises: a program leaves out a debt
+refused by the kernel's promises: a program charges no interest before a withdrawal
+refused by the kernel's promises: a program charges no interest before a loan
+refused by the kernel's promises: a program charges no interest on the pool that lends
+refused by the kernel's promises: a program charges no interest before a liquidation
+refused by the kernel's promises: a program charges no interest before a flag
+refused by the kernel's promises: a program charges no interest before a supply
+refused by the kernel's promises: a program charges no interest before a redemption
+refused by the kernel's promises: a program charges no interest before a payment
+refused by the kernel's promises: a program borrows from another pool
+refused by the kernel's promises: a program supplies for another stake
+refused by the kernel's promises: a program redeems another stake
+refused by the kernel's promises: a program goes on after a refused supply
+refused by the kernel's promises: a program goes on after a refused redemption
+refused by the kernel's promises: a program goes on after a refused deposit
+refused by the kernel's promises: a program goes on after a refused payment
+refused by the kernel's promises: a program goes on after a refused withdrawal
+refused by the kernel's promises: a program goes on after a refused loan
+refused by the kernel's promises: a program goes on after a refused liquidation
+refused by the kernel's promises: a program goes on after a refused flag
+refused by the kernel's promises: a program doesn't store the portfolio
+refused by the kernel's promises: a program doesn't store a pool
+refused by the kernel's promises: a program changes a pool besides
+refused by the kernel's promises: a program changes a stake besides
+refused by the kernel's promises: a program moves its clock besides
+refused by the kernel's promises: a program changes collateral at a loan
+refused by the kernel's promises: a program doesn't store less collateral after a withdrawal
+refused by the kernel's promises: a program doesn't store less collateral after a liquidation
+refused by the kernel's promises: a program doesn't store a supply
+refused by the kernel's promises: a program doesn't store a redemption
+refused by the kernel's promises: a program doesn't store a deposit
+refused by the kernel's promises: a program doesn't store a payment
+refused by the kernel's promises: a program deposits for another portfolio
+refused by the kernel's promises: a program pays for another portfolio
+refused by the kernel's promises: a program pays another debt
+refused by the kernel's promises: a program withdraws from another entry
+refused by the kernel's promises: a program seizes from another entry
+refused by the kernel's promises: a program changes collateral at a flag
+refused by the kernel's promises: a program changes more than the time
+refused by the kernel's promises: a program opens more than a portfolio
+refused by the kernel's promises: a program opens more than a stake
+refused by the kernel's promises: a program changes more than a listing's price
+refused by the kernel's promises: a program changes more than a pool's price
+refused by the kernel's promises: a program lets time go back
+refused by the kernel's promises: a program changes settings by itself
+refused by the kernel's promises: a program begins with debts
+refused by the kernel's promises: a program begins with any settings
+refused by the kernel's promises: a program's book is of another time
+refused by the kernel's promises: a program doesn't hold the tokens
+refused by the kernel's promises: a program counts the same tokens twice
+refused by the proofs of kernel/model: borrow while flagged
+refused by the proofs of kernel/model: a closed pool lends
+refused by the proofs of kernel/model: no health check
+refused by the proofs of kernel/model: healthy at a stale price
+refused by the proofs of kernel/model: a loan above the pool's limit
+refused by the proofs of kernel/model: no spare atom
+refused by the proofs of kernel/model: a flag goes once solvent
+refused by the proofs of kernel/model: unflag once solvent
+refused by the proofs of kernel/model: covered at a stale debt price
+refused by the proofs of kernel/model: supply to a closed pool
+refused by the proofs of kernel/model: no limit on shares
+refused by the proofs of kernel/model: flag a solvent portfolio
+refused by the proofs of kernel/model: collateral at the high price
+refused by the proofs of kernel/model: collateral without a limit
+refused by the proofs of kernel/model: a stale price counts for a loan
+refused by the proofs of kernel/model: expired prices still count
+refused by the proofs of kernel/model: stale collateral counts for nothing
+refused by the proofs of kernel/model: a stale debt counts for nothing
+refused by the proofs of kernel/model: a quote from the future
+refused by the proofs of kernel/model: `lost` doesn't close a pool
+refused by the proofs of kernel/model: borrow under the least debt
+refused by the proofs of kernel/model: no limit on debt
+refused by the proofs of kernel/model: no limit on collateral
+refused by the proofs of kernel/model: round a loan's shares down
+refused by the proofs of kernel/model: round a payment's cost down
+refused by the proofs of kernel/model: enter at the exit value
+refused by the proofs of kernel/model: leave at the entry value
+refused by the proofs of kernel/model: nobody's shares go to the first lender
+refused by the proofs of kernel/model: a bonus on the bonus
+refused by the proofs of kernel/model: liquidate a healthy portfolio
+refused by the proofs of kernel/model: a flagged portfolio gets stuck
+refused by the proofs of kernel/model: the last debt may buy nothing
+refused by the proofs of kernel/model: the last debt buys an atom without a flag
+refused by the proofs of kernel/model: a debt that isn't the last buys an atom
+refused by the proofs of kernel/model: a lying price counts without a limit for a loss
+refused by the proofs of kernel/model: a loss counts at the limit and no more
+refused by the proofs of kernel/model: liquidate at a stale debt price
+refused by the proofs of kernel/model: dust is left after a liquidation
+refused by the proofs of kernel/model: a write-off isn't recorded
+refused by the proofs of kernel/model: debts outlive the last collateral
+refused by the proofs of kernel/model: interest beyond the largest index
+refused by the proofs of kernel/model: two entries of one asset
+refused by the proofs of kernel/model: a price that jumped is fresh
+refused by the proofs of kernel/model: a payment without a limit
+refused by the proofs of kernel/model: a limit also for the insolvent
+refused by the proofs of kernel/model: a bonus for a flag alone
+refused by the proofs of kernel/model: a limit that rounds down
+refused by the proofs of kernel/model: a limit that leaves a speck
+refused by the proofs of kernel/model: a limit that buys nothing
+refused by the proofs of kernel/model: a limit that buys all
+refused by the proofs of kernel/model: a limit that aims at the maintenance weights
+refused by the proofs of kernel/model: `least` for less than was offered
+refused by the proofs of kernel/model: no pool saves
+refused by the proofs of kernel/model: debts with a flag save too
+refused by the proofs of kernel/model: newcomers pay for the reserve
+refused by the proofs of kernel/model: who leaves takes the reserve along
+refused by the proofs of kernel/model: the reserve pays for no flagged debt
+refused by the proofs of kernel/model: the reserve pays no loss
+refused by the proofs of kernel/model: the reserve is gone after a loss
+refused by the proofs of kernel/model: a pool's limit leaves the reserve out
+refused by the proofs of kernel/model: lenders pay for a bonus
+refused by the proofs of kernel/model: the spare bonus is all of it
+refused by the proofs of kernel/model: no least bonus
+refused by the proofs of kernel/model: collateral is sold for what it counts
+refused by the proofs of kernel/model: a limit on a debt's price hides a loss
+refused by the proofs of kernel/model: a flag by what collateral gives credit for
+refused by the proofs of kernel/model: a flag when all feeds have stopped
+refused by the proofs of kernel/model: a dead feed of collateral hides a loss
+refused by the proofs of kernel/model: one dead debt hides the others
+refused by the proofs of kernel/model: a loan beyond what may go
+refused by the proofs of kernel/model: an exit beyond what may go
+refused by the proofs of kernel/model: a loan leaves as much room
+refused by the proofs of kernel/model: an exit leaves as much room
+refused by the proofs of kernel/model: a supply makes no room
+refused by the proofs of kernel/model: a payment makes no room
+refused by the proofs of kernel/model: no window ever starts
+refused by the proofs of kernel/model: every second starts a window
+refused by the proofs of kernel/model: a window may have no length
+refused by the proofs of kernel/model: nothing is a jump
+refused by the proofs of kernel/model: a jump is settled at once
+refused by the proofs of kernel/model: any second observation settles
+refused by the proofs of kernel/model: a jump doesn't start the time again
+refused by the proofs of kernel/model: the reference creeps along
+refused by the proofs of kernel/model: the kernel reports no cost
+refused by the proofs of kernel/model: the kernel repays for nothing
+refused by the proofs of kernel/model: the kernel seizes at a stale price
+refused by the proofs of kernel/model: the kernel's flag stays behind
+refused by the proofs of kernel/model: the kernel leaves without a test
+refused by the proofs of kernel/model: the kernel counts stale collateral
+refused by the proofs of kernel/model: the kernel forgets the weight of a debt
+refused by the proofs of kernel/model: a cap below the collateral there
+refused by the proofs of kernel/model: a debt cap below the debts
+refused by the proofs of kernel/model: new settings of collateral that aren't valid
+refused by the proofs of kernel/model: new settings of a pool that aren't valid
+refused by the proofs of kernel/model: new settings before the interest
+refused by the proofs of kernel/model: new settings forget the losses
+refused by the proofs of kernel/model: new settings raise the index
+refused by the proofs of kernel/model: new settings start a window
+refused by the proofs of kernel/model: a lower limit waits for the next window
+refused by the proofs of programs/minimal/model: a circle takes invalid settings of collateral
+refused by the proofs of programs/minimal/model: a circle takes invalid settings of its pool
+refused by the proofs of programs/minimal/model: a circle's cap goes below the collateral there
+refused by the proofs of programs/minimal/model: a circle's debt cap goes below the debts
+refused by the proofs of programs/minimal/model: a circle changes settings before the interest
+refused by the proofs of programs/minimal/model: a circle takes a price of nothing
+refused by the proofs of programs/minimal/model: a circle takes any price of cash
+refused by the proofs of programs/minimal/model: a circle's prices look newer than they are
+refused by the proofs of programs/minimal/model: a circle has a seat too many
+refused by the proofs of programs/minimal/model: a new member gets another's seat
+refused by the proofs of programs/minimal/model: a member supplies before the interest
+refused by the proofs of programs/minimal/model: a member's supply is counted for more
+refused by the proofs of programs/minimal/model: a supply isn't paid for
+refused by the proofs of programs/minimal/model: a member leaves with shares that they keep
+refused by the proofs of programs/minimal/model: a member withdraws, and the circle counts it still
+refused by the proofs of programs/minimal/model: a debt grows by no interest at a withdrawal
+refused by the proofs of programs/minimal/model: a loan before the interest
+refused by the proofs of programs/minimal/model: a circle doesn't store the pool that lent
+refused by the proofs of programs/minimal/model: a payment for less than it costs
+refused by the proofs of programs/minimal/model: one member liquidates themselves
+refused by the proofs of programs/minimal/model: a liquidation before the interest
+refused by the proofs of programs/minimal/model: a liquidator gets more than is seized
+refused by the proofs of programs/minimal/model: a liquidator doesn't pay
+refused by the proofs of programs/minimal/model: a circle flags anybody
+refused by the proofs of programs/minimal/model: a circle flags before the interest
+refused by the proofs of programs/minimal/model: a circle doesn't count a flagged debt
+refused by the proofs of programs/minimal/model: a circle in another program's account
+refused by the proofs of programs/minimal/model: a circle is created twice
+refused by the proofs of programs/minimal/model: a circle without lamports
+refused by the proofs of programs/minimal/model: a circle whose vaults are one
+refused by the proofs of programs/minimal/model: a circle whose collateral is anybody's
+refused by the proofs of programs/minimal/model: a circle whose cash is anybody's
+refused by the proofs of programs/minimal/model: a circle whose vaults are another circle's
+refused by the proofs of programs/minimal/model: a circle begins with invalid collateral
+refused by the proofs of programs/minimal/model: a circle begins with an invalid pool
+refused by the proofs of programs/minimal/model: a circle doesn't store its head
+refused by the proofs of programs/minimal/model: a circle doesn't store its seats
+refused by the proofs of programs/minimal/model: a circle moves no tokens
+refused by the proofs of programs/minimal/model: another vault pays
+refused by the proofs of programs/minimal/model: another vault is paid
+refused by the proofs of programs/minimal/model: another program's tokens
+192 faults
+All checks passed.
+== The compiler and the machine, from a clean cache
+antt-project.json: 1 library checked together: 6 module(s), 64 declaration(s) admitted, 0 not, in 2.84 s
+antt-project.json: 1 library checked together: 12 module(s), 167 declaration(s) admitted, 0 not, in 2.66 s
+== The model of the machine, against Solana's own VM
+18561 steps of 300 programs, 56 kinds of instruction, {'Err': 42, 'Ok': 258} at the end: 0 wrong
+== The proof
+antt-project.json: 1 library checked together: 166 module(s), 2535 declaration(s) admitted, 0 not, in 21.42 s
+src/Theorem.antt: 3 declaration(s) admitted, 0 rejected, 0 with holes; from the cache ON TRUST, neither elaborated nor checked again (--no-cache checks everything): 1298 of 1298 imported module(s) whole (77895 kernel item(s)), 3 of 3 declaration group(s) of this file; native code enabled (nat, char, string: "native-extensions" in the project file): it answered in the checks of 36 of the kernel item(s) this session admitted, and the items admitted on trust had no check in it; 691 module(s) taken from the cache import an extension's module themselves: the runs that cached them, and those that cached what rests on them, checked with native code enabled
+== Both kernels, without axioms
+checked: 78003 items
+native extensions enabled: nat, char, string; items that took an answer from native code: 42433
+passed
+== Broken copies
+ok    nothing: accepted
+ok    a read from the wrong place: refused by Platform/Reading.antt
+ok    a write that gives another result: refused by Platform/Writing.antt
+ok    a call whose failure is ignored: refused by Platform/Asking.antt
+ok    arguments one word further on: refused by Platform/Asking.antt
+ok    another register for the hash: refused by Platform/Asking.antt
+ok    a request for four words: refused by Platform/Asking.antt
+ok    an account's description outside of what is sent: refused by Platform/Asking.antt
+ok    requests to any address: refused by Platform/Reading.antt, Platform/Writing.antt
+ok    a frame that is given back too far: refused by Functions.antt
+ok    no room kept for the frame: refused by Functions.antt
+ok    an argument from the register before: refused by Functions.antt
+ok    a result in the wrong place: refused by Functions.antt
+ok    a check of the stack the wrong way round: refused by Functions.antt
+13 faults, each refused
+The backend's proof holds.
+== The code of the kernel and of the programs keeps its contracts
+== The kernel as a Rust crate, against the reference ledger
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.66s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.44s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.13s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.54s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+== The programs for Solana that are proved down to their bytes, and their tests
+== The program keeps its contract, says Rattle
+== The claim, from its source
+== The program's MIR, from its proof
+== The program for Solana
+21 items 15.0 s
+code 6672 data 4216 15.8 s
+== The claim keeps every call outside of the program's memory
+== The backend's proof, for exactly this program
+1314 modules, 15776 definitions
+== All of it together, without axioms
+6444 of 7259 modules, 3915 MiB
+== The claim is the one of the source
+febc97cfdc51069d64580b4506232f05e05fd2f9e92e40dd6e1400f921fed8a1  stamp.so
+accepted by AnTT's kernel: both
+WORK/stamp/stamp.so meets solana/stamp/claim/Wanted.antt, whenever it exits
+== The program keeps its contract, says Rattle
+== The claim, from its source
+== The program's MIR, from its proof
+== The program for Solana
+215 items 17.0 s
+code 277960 data 4344 18.9 s
+== The claim keeps every call outside of the program's memory
+1356 of 1371 modules, 133 MiB
+== The backend's proof, for exactly this program
+1319 modules, 15776 definitions
+== All of it together, without axioms
+7375 of 8258 modules, 4039 MiB
+== The claim is the one of the source
+58cd4ce03fa36f62509c95159a2b06b72712c7ad4c69d5a8a4a415a14735876e  minimal.so
+accepted by AnTT's kernel: both
+WORK/minimal/minimal.so meets programs/minimal/solana/claim/Wanted.antt, whenever it exits
+stamp/stamp.so: OK
+minimal/minimal.so: OK
+eight bytes: as wanted, 1089 compute units
+more bytes: as wanted, 1089 compute units
+read-only: as wanted, 272 compute units
+too small: as wanted, 289 compute units
+empty: as wanted, 289 compute units
+lowest byte of the length is 0: as wanted, 289 compute units
+another program's account: as wanted, 1070 compute units
+two accounts: as wanted, 1089 compute units
+no account: as wanted, 240 compute units
+no account, and an input that ends too early: as wanted, 184 compute units
+all 10 calls of febc97cfdc51069d64580b4506232f05e05fd2f9e92e40dd6e1400f921fed8a1 were right
+deployed 58cd4ce03fa36f62509c95159a2b06b72712c7ad4c69d5a8a4a415a14735876e, 282480 bytes, for 1966951680 lamports
+warning: unused `Result` that must be used
+   --> src/bin/validator.rs:751:5
+    |
+751 |     (0..4).map(|_| r.handle(&airdrop)).find(|x| x.is_ok()).expect("payer airdrop: not confirmed in 4 attempts");
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this `Result` may be an `Err` variant, which should be handled
+    = note: `#[warn(unused_must_use)]` (part of `#[warn(unused)]`) on by default
+help: use `let _ = ...` to ignore the resulting value
+    |
+751 |     let _ = (0..4).map(|_| r.handle(&airdrop)).find(|x| x.is_ok()).expect("payer airdrop: not confirmed in 4 attempts");
+    |     +++++++
+warning: `runner` (bin "validator") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 8.86s
+== The lending circle in LiteSVM, both token programs
+58cd4ce03fa36f62509c95159a2b06b72712c7ad4c69d5a8a4a415a14735876e, pinocchio p-token (litesvm bundled, upgradeable loader)
+40000 steps in 200 circles: an atom more than a liquidation gives 64, at the limit 2563, borrow 867, deposit 2633, donated 335, flag 249, flag cleared 120, flagged 22, join 1735, liquidate 356, one beyond the limit 1130, paid by a reserve 62, price 6255, redeem 1044, refused borrow 5057, refused by a settings change 303, refused deposit 1081, refused flag 411, refused liquidate 356, refused redeem 1596, refused repay 140, refused reset 303, refused supply 441, refused unflag 998, refused withdraw 1894, repay 765, reset 970, supply 2416, unflag 106, withdraw 1343, written off 119, wrong 12316
+compute units at most: join 151534, supply 258040, deposit 232270, price 149102, borrow 272804, withdraw 253371, reset 176598, liquidate 325118, repay 258301, redeem 246824, flag 179235, unflag 177098
+refused for another reason: borrow: pool is closed / 112 155, borrow: pool is closed / 113 146, repay: zero amount / 114 88, borrow: portfolio is flagged / 113 14
+58cd4ce03fa36f62509c95159a2b06b72712c7ad4c69d5a8a4a415a14735876e, spl_token-3.5.0 (litesvm bundled, BPFLoader2)
+40000 steps in 200 circles: an atom more than a liquidation gives 86, at the limit 2670, borrow 970, deposit 2890, donated 328, flag 321, flag cleared 138, flagged 14, join 1902, liquidate 413, one beyond the limit 1085, paid by a reserve 85, price 6427, redeem 1038, refused borrow 4914, refused by a settings change 383, refused deposit 1105, refused flag 402, refused liquidate 365, refused redeem 1614, refused repay 141, refused reset 383, refused supply 508, refused unflag 989, refused withdraw 1944, repay 884, reset 951, supply 2314, unflag 139, withdraw 1407, written off 164, wrong 12906
+compute units at most: join 151534, supply 260437, deposit 236831, price 149102, borrow 276796, withdraw 257978, reset 176573, liquidate 329494, repay 262774, redeem 249358, flag 179408, unflag 177313
+refused for another reason: borrow: pool is closed / 113 217, borrow: pool is closed / 112 160, repay: zero amount / 114 105, borrow: portfolio is flagged / 113 6
+== The lending circle on a local validator
+58cd4ce03fa36f62509c95159a2b06b72712c7ad4c69d5a8a4a415a14735876e, validator {'feature-set': 3542326233, 'solana-core': '4.5.2'}
+300 steps in 2 circles: at the limit 17, borrow 8, deposit 37, donated 4, flag 3, flag cleared 0, flagged 0, join 39, liquidate 3, one beyond the limit 15, paid by a reserve 1, price 47, redeem 5, refused borrow 34, refused by a settings change 4, refused deposit 9, refused flag 2, refused liquidate 1, refused redeem 21, refused repay 2, refused reset 4, refused supply 18, refused unflag 6, refused withdraw 13, repay 11, reset 10, supply 12, unflag 3, withdraw 19, written off 1, wrong 31
+compute units at most: join 151684, supply 251699, deposit 232420, price 149252, borrow 264114, reset 172352, liquidate 304666, repay 254154, withdraw 250861, redeem 242583, flag 175241, unflag 177480
+refused for another reason: borrow: pool is closed / 112 11, borrow: pool is closed / 113 5
+All tests passed for the circle 58cd4ce03fa36f62509c95159a2b06b72712c7ad4c69d5a8a4a415a14735876e. Results: WORK/minimal-tests
+== The programs, built by Rust's compiler
+warning: unused variable: `now`
+   --> ./minimal/program.rs:162:39
+    |
+162 | fn deposit(raw: &mut [u8], who: &Key, now: u64, data: &[u8]) -> Result<Flow, u64>
+    |                                       ^^^ help: if this is intentional, prefix it with an underscore: `_now`
+    |
+    = note: `#[warn(unused_variables)]` on by default
+warning: unused variable: `who`
+   --> ./minimal/program.rs:263:25
+    |
+263 | fn mark(raw: &mut [u8], who: &Key, now: u64, data: &[u8]) -> Result<Flow, u64>
+    |                         ^^^ help: if this is intentional, prefix it with an underscore: `_who`
+warning: unused variable: `now`
+   --> ./minimal/program.rs:305:36
+    |
+305 | fn join(raw: &mut [u8], who: &Key, now: u64, data: &[u8]) -> Result<Flow, u64>
+    |                                    ^^^ help: if this is intentional, prefix it with an underscore: `_now`
+warning: unused variable: `program`
+   --> ./minimal/program.rs:390:5
+    |
+390 |     program: &Key,
+    |     ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_program`
+warning: 4 warnings emitted
+warning: constant `LAST_RESTART` is never used
+   --> src/runtime.rs:201:7
+    |
+201 | const LAST_RESTART: Key = [
+    |       ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` on by default
+warning: function `last_restart` is never used
+   --> src/runtime.rs:207:8
+    |
+207 | pub fn last_restart() -> Result<u64, u64> {
+    |        ^^^^^^^^^^^^
+warning: function `sol_get_sysvar` is never used
+  --> src/runtime.rs:18:8
+   |
+18 |     fn sol_get_sysvar(id: *const Key, out: *mut u8, offset: u64, length: u64) -> u64;
+   |        ^^^^^^^^^^^^^^
+warning: 3 warnings emitted
+9e7cc07f79b39d1b3c68ac23af55b9a88fb03241fdaa7fccba9a07824253b711  WORK/minimal.so
+warning: unused `Result` that must be used
+   --> src/bin/validator.rs:751:5
+    |
+751 |     (0..4).map(|_| r.handle(&airdrop)).find(|x| x.is_ok()).expect("payer airdrop: not confirmed in 4 attempts");
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this `Result` may be an `Err` variant, which should be handled
+    = note: `#[warn(unused_must_use)]` (part of `#[warn(unused)]`) on by default
+help: use `let _ = ...` to ignore the resulting value
+    |
+751 |     let _ = (0..4).map(|_| r.handle(&airdrop)).find(|x| x.is_ok()).expect("payer airdrop: not confirmed in 4 attempts");
+    |     +++++++
+warning: `runner` (bin "validator") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 0.23s
+== The lending circle in LiteSVM, both token programs
+9e7cc07f79b39d1b3c68ac23af55b9a88fb03241fdaa7fccba9a07824253b711, pinocchio p-token (litesvm bundled, upgradeable loader)
+40000 steps in 200 circles: an atom more than a liquidation gives 64, at the limit 2563, borrow 867, deposit 2633, donated 335, flag 249, flag cleared 120, flagged 22, join 1735, liquidate 356, one beyond the limit 1130, paid by a reserve 62, price 6255, redeem 1044, refused borrow 5057, refused by a settings change 303, refused deposit 1081, refused flag 411, refused liquidate 356, refused redeem 1596, refused repay 140, refused reset 303, refused supply 441, refused unflag 998, refused withdraw 1894, repay 765, reset 970, supply 2416, unflag 106, withdraw 1343, written off 119, wrong 12316
+compute units at most: join 14314, supply 19448, deposit 16759, price 14208, borrow 22449, withdraw 21415, reset 18237, liquidate 36131, repay 19133, redeem 19322, flag 18735, unflag 18828
+refused for another reason: borrow: pool is closed / 112 155, borrow: pool is closed / 113 146, repay: zero amount / 114 88, borrow: portfolio is flagged / 113 14
+9e7cc07f79b39d1b3c68ac23af55b9a88fb03241fdaa7fccba9a07824253b711, spl_token-3.5.0 (litesvm bundled, BPFLoader2)
+40000 steps in 200 circles: an atom more than a liquidation gives 86, at the limit 2670, borrow 970, deposit 2890, donated 328, flag 321, flag cleared 138, flagged 14, join 1902, liquidate 413, one beyond the limit 1085, paid by a reserve 85, price 6427, redeem 1038, refused borrow 4914, refused by a settings change 383, refused deposit 1105, refused flag 402, refused liquidate 365, refused redeem 1614, refused repay 141, refused reset 383, refused supply 508, refused unflag 989, refused withdraw 1944, repay 884, reset 951, supply 2314, unflag 139, withdraw 1407, written off 164, wrong 12906
+compute units at most: join 14314, supply 24022, deposit 21328, price 14208, borrow 26819, withdraw 26055, reset 18226, liquidate 40794, repay 23571, redeem 23704, flag 18804, unflag 18831
+refused for another reason: borrow: pool is closed / 113 217, borrow: pool is closed / 112 160, repay: zero amount / 114 105, borrow: portfolio is flagged / 113 6
+== The lending circle on a local validator
+9e7cc07f79b39d1b3c68ac23af55b9a88fb03241fdaa7fccba9a07824253b711, validator {'feature-set': 3542326233, 'solana-core': '4.5.2'}
+300 steps in 2 circles: at the limit 17, borrow 8, deposit 37, donated 4, flag 3, flag cleared 0, flagged 0, join 39, liquidate 3, one beyond the limit 15, paid by a reserve 1, price 47, redeem 5, refused borrow 34, refused by a settings change 4, refused deposit 9, refused flag 2, refused liquidate 1, refused redeem 21, refused repay 2, refused reset 4, refused supply 18, refused unflag 6, refused withdraw 13, repay 11, reset 10, supply 12, unflag 3, withdraw 19, written off 1, wrong 31
+compute units at most: join 14464, supply 19262, deposit 16909, price 14358, borrow 22011, reset 17907, liquidate 32134, repay 18748, withdraw 21271, redeem 18920, flag 18499, unflag 18967
+refused for another reason: borrow: pool is closed / 112 11, borrow: pool is closed / 113 5
+All tests passed for the circle 9e7cc07f79b39d1b3c68ac23af55b9a88fb03241fdaa7fccba9a07824253b711. Results: WORK/minimal
+All programs from Rust's compiler passed their tests. Results: WORK
+== Broken programs: the prover, and then the tests, have to refuse them
+refused  a price above the limit counts
+refused  a debt above the limit counts in full
+refused  a stale price is fresh
+refused  no price expires
+refused  a price of the future
+refused  a price of 0
+refused  a low price above the high one
+refused  too high a price
+refused  a debt rounds down
+refused  interest without a limit
+refused  enter without the flagged debt
+refused  leave with the flagged debt
+refused  no pool closes
+refused  losses don't count for closing
+refused  the first lender gets all shares
+refused  no limit on shares
+refused  no limit on a pool's worth
+refused  one asset in two entries
+refused  no cap on collateral
+refused  no cap on debt
+refused  borrow and withdraw without health
+refused  no atom to spare
+refused  a loan above the limit
+refused  a loan at a stale debt price
+refused  stale collateral backs a loan
+refused  borrow and withdraw with a flag
+refused  weights don't count
+refused  liquidate a healthy portfolio
+refused  a flag gets stuck
+refused  no bonus
+refused  the last debt may buy nothing
+refused  the last debt buys everything
+refused  the last debt buys two atoms
+refused  any debt buys an atom
+refused  a debt without a flag buys an atom
+refused  dust is left
+refused  no write-off
+refused  a loss isn't recorded
+refused  a flag goes once solvent
+refused  the flag moves no debt
+refused  flag a solvent portfolio
+refused  unflag at will
+refused  a vault that others can empty
+refused  a vault of someone else
+refused  no redemption from a closed pool
+refused  no redemption of a whole stake
+refused  no redemption of all cash
+refused  no withdrawal of all there is
+refused  no repayment with a flag
+refused  no part of a debt can be repaid
+refused  no liquidation with a flag
+refused  no liquidation from a closed pool
+refused  nothing at the limit can be lent
+refused  no second operation in one second
+refused  no pool whose index is the largest
+refused  a flag stays while a pool is closed
+refused  no flag without collateral
+refused  no supply once a pool has lost something
+refused  nothing at the cap can be deposited
+refused  no transfer settles
+refused  the token program is asked for something else
+refused  no listing with the largest bonus
+refused  no pool with the largest weight
+refused  a price that jumped is fresh
+refused  nothing is a jump
+refused  a jump of the low price alone is none
+refused  a jump of the high price alone is none
+refused  a fall is no jump
+refused  a rise is no jump
+refused  a change by the band itself is a jump
+refused  a jump is settled at once
+refused  a jump never settles at once
+refused  a jump leaves `settled` as it was
+refused  a jump doesn't move the reference
+refused  a jump doesn't start the time again
+refused  any second observation settles
+refused  a price settles a second late
+refused  the reference creeps along
+refused  the reference never moves without a jump
+refused  no price account with the least band
+refused  no price account with the longest wait
+refused  a payment without a limit
+refused  a limit also for the insolvent
+refused  a bonus for a flag alone
+refused  a limit that aims at the maintenance weights
+refused  a limit that takes stale collateral for none
+refused  a limit that forgets the bonus
+refused  a limit that rounds down
+refused  a limit that leaves a speck
+refused  a limit where a speck less than min_debt is left out
+refused  a limit that buys nothing
+refused  a limit that buys all
+refused  `least` for less than was offered
+refused  no `least` in a liquidation
+refused  no pool saves
+refused  debts with a flag save too
+refused  a reserve that rounds up
+refused  newcomers pay for the reserve
+refused  who leaves takes the reserve along
+refused  the reserve pays for no flagged debt
+refused  the reserve pays no loss
+refused  the reserve is gone after a loss
+refused  any part goes to the reserve
+refused  the largest part for a reserve is refused
+refused  a price that expired hides a loss
+refused  a flag by what collateral gives credit for
+refused  a flag when all feeds have stopped
+refused  a dead feed of collateral hides a loss
+refused  one dead debt hides the others
+refused  a price above the limit hides a loss
+refused  a price that lies counts a loss without end
+refused  a loss counts up to five times the limit
+refused  a loss counts up to three times the limit
+refused  collateral is sold for no more than the limit
+refused  a flag goes by the price up to the limit
+refused  the lenders pay the whole bonus
+refused  no least bonus
+refused  never more than the least bonus
+refused  what is spare counts with the whole bonuses
+refused  a least bonus above the bonus
+refused  a pool whose window has no length
+refused  a pool that lets nothing go
+refused  a redemption beyond what a window lets go
+refused  a loan beyond what a window lets go
+refused  a redemption leaves as much room
+refused  a loan leaves as much room
+refused  a supply makes no room
+refused  a payment makes no room
+refused  no window ever starts
+refused  every second starts a window
+refused  a window from the last use of a pool on
+refused  a pool's limit leaves the reserve out
+132 of 132 faults refused
+caught: a price above the limit counts
+caught: a debt above the limit counts in full
+caught: a stale price is fresh
+caught: no price expires
+caught: a price of the future
+caught: a price of 0
+caught: a low price above the high one
+caught: too high a price
+caught: a debt rounds down
+caught: interest without a limit
+caught: enter without the flagged debt
+caught: leave with the flagged debt
+caught: no pool closes
+caught: losses don't count for closing
+caught: the first lender gets all shares
+caught: no limit on shares
+caught: no limit on a pool's worth
+caught: one asset in two entries
+caught: no cap on collateral
+caught: no cap on debt
+caught: borrow and withdraw without health
+caught: no atom to spare
+caught: a loan above the limit
+caught: a loan at a stale debt price
+caught: stale collateral backs a loan
+caught: borrow and withdraw with a flag
+caught: weights don't count
+caught: liquidate a healthy portfolio
+caught: a flag gets stuck
+caught: no bonus
+caught: the last debt may buy nothing
+caught: the last debt buys everything
+caught: the last debt buys two atoms
+caught: any debt buys an atom
+caught: a debt without a flag buys an atom
+caught: dust is left
+caught: no write-off
+caught: a loss isn't recorded
+caught: a flag goes once solvent
+caught: the flag moves no debt
+caught: flag a solvent portfolio
+caught: unflag at will
+caught: no redemption from a closed pool
+caught: no redemption of a whole stake
+caught: no redemption of all cash
+caught: no withdrawal of all there is
+caught: no repayment with a flag
+caught: no part of a debt can be repaid
+caught: no liquidation with a flag
+caught: no liquidation from a closed pool
+caught: nothing at the limit can be lent
+caught: no second operation in one second
+caught: no pool whose index is the largest
+caught: a flag stays while a pool is closed
+caught: no flag without collateral
+caught: no supply once a pool has lost something
+caught: nothing at the cap can be deposited
+caught: no listing with the largest bonus
+caught: no pool with the largest weight
+caught: a price that jumped is fresh
+caught: nothing is a jump
+caught: a jump of the low price alone is none
+caught: a jump of the high price alone is none
+caught: a fall is no jump
+caught: a rise is no jump
+caught: a change by the band itself is a jump
+caught: a jump is settled at once
+caught: a jump never settles at once
+caught: a jump leaves `settled` as it was
+caught: a jump doesn't move the reference
+caught: a jump doesn't start the time again
+caught: any second observation settles
+caught: a price settles a second late
+caught: the reference creeps along
+caught: the reference never moves without a jump
+caught: no price account with the least band
+caught: no price account with the longest wait
+caught: a payment without a limit
+caught: a limit also for the insolvent
+caught: a bonus for a flag alone
+caught: a limit that aims at the maintenance weights
+caught: a limit that takes stale collateral for none
+caught: a limit that forgets the bonus
+caught: a limit that rounds down
+caught: a limit that leaves a speck
+caught: a limit where a speck less than min_debt is left out
+caught: a limit that buys nothing
+caught: a limit that buys all
+caught: `least` for less than was offered
+caught: no `least` in a liquidation
+caught: no pool saves
+caught: debts with a flag save too
+caught: a reserve that rounds up
+caught: newcomers pay for the reserve
+caught: who leaves takes the reserve along
+caught: the reserve pays for no flagged debt
+caught: the reserve pays no loss
+caught: the reserve is gone after a loss
+caught: any part goes to the reserve
+caught: the largest part for a reserve is refused
+caught: a price that expired hides a loss
+caught: a flag by what collateral gives credit for
+caught: a flag when all feeds have stopped
+caught: a dead feed of collateral hides a loss
+caught: one dead debt hides the others
+caught: a price above the limit hides a loss
+caught: a price that lies counts a loss without end
+caught: a loss counts up to five times the limit
+caught: a loss counts up to three times the limit
+caught: collateral is sold for no more than the limit
+caught: a flag goes by the price up to the limit
+caught: the lenders pay the whole bonus
+caught: no least bonus
+caught: never more than the least bonus
+caught: what is spare counts with the whole bonuses
+caught: a least bonus above the bonus
+caught: a pool whose window has no length
+caught: a pool that lets nothing go
+caught: a redemption beyond what a window lets go
+caught: a loan beyond what a window lets go
+caught: a redemption leaves as much room
+caught: a loan leaves as much room
+caught: a supply makes no room
+caught: a payment makes no room
+caught: no window ever starts
+caught: every second starts a window
+caught: a window from the last use of a pool on
+caught: a pool's limit leaves the reserve out
+128 of 128 faults of the crate were caught
+refused  the owner acts for every member
+refused  a longer account is a vault
+for the tests  the last seats are of no use
+for the tests  nobody liquidates their own other seat
+refused  an unused byte counts
+refused  anybody asks for a member
+refused  another program's account is a circle
+refused  a circle that was never created
+refused  a circle is made anew
+refused  a circle that doesn't agree
+refused  a member's seat is anybody's
+refused  a seat that nobody has
+refused  a 17th seat
+refused  one vault for both
+refused  any vault of collateral
+refused  any vault of cash
+refused  a vault that others can take from
+refused  a vault of another program
+refused  a circle begins with any settings
+refused  any vault pays and is paid
+refused  the vaults are mistaken for each other
+refused  any token program
+refused  the owner needn't set prices
+refused  the owner needn't change settings
+refused  the owner needn't give seats
+refused  a senseless price
+refused  new settings aren't asked of the kernel
+refused  new settings without the interest until then
+refused  new settings aren't stored
+refused  a lender pays no interest on time
+refused  a lender leaves without the interest
+refused  a loan without the interest until then
+refused  a debt is paid without its interest
+refused  a withdrawal without the interest until then
+refused  a liquidation without the interest until then
+refused  the kernel doesn't hear of the debt
+refused  the kernel doesn't hear of the flag
+refused  the kernel hears the cash's price for the collateral
+refused  a liquidator needn't be a member
+refused  one liquidates oneself
+refused  the seized collateral stays counted
+refused  the liquidator gets nothing
+refused  the least collateral isn't asked for
+refused  the least shares aren't asked for
+refused  the least atoms aren't asked for
+refused  the pool isn't stored
+refused  a flag leaves the pool as it was
+refused  a loan for nothing
+refused  a payment that costs nothing
+refused  a liquidation that costs nothing
+refused  a deposit that nobody pays
+refused  collateral is paid in cash
+for the tests  nobody takes a flag off
+for the tests  only the owner flags
+refused  only the member flags
+refused  a flag and its end are mistaken for each other
+refused  any flag comes and goes
+refused  a flag before the interest
+refused  a flag isn't stored
+refused  what a window lets go isn't stored
+refused  old quotes look new
+57 of 57 faults refused
+caught: the owner acts for every member
+caught: a longer account is a vault
+caught: the last seats are of no use
+caught: nobody liquidates their own other seat
+caught: an unused byte counts
+caught: anybody asks for a member
+caught: another program's account is a circle
+caught: a circle that was never created
+caught: a circle is made anew
+caught: a circle that doesn't agree
+caught: a member's seat is anybody's
+caught: a seat that nobody has
+caught: a 17th seat
+caught: one vault for both
+caught: any vault of collateral
+caught: any vault of cash
+caught: a vault that others can take from
+caught: a vault of another program
+caught: a circle begins with any settings
+caught: any vault pays and is paid
+caught: the vaults are mistaken for each other
+caught: any token program
+caught: the owner needn't set prices
+caught: the owner needn't change settings
+caught: the owner needn't give seats
+caught: a senseless price
+caught: new settings aren't asked of the kernel
+caught: new settings without the interest until then
+caught: new settings aren't stored
+caught: a lender pays no interest on time
+caught: a lender leaves without the interest
+caught: a loan without the interest until then
+caught: a debt is paid without its interest
+caught: a withdrawal without the interest until then
+caught: a liquidation without the interest until then
+caught: the kernel doesn't hear of the debt
+caught: the kernel doesn't hear of the flag
+caught: the kernel hears the cash's price for the collateral
+caught: a liquidator needn't be a member
+caught: one liquidates oneself
+caught: the seized collateral stays counted
+caught: the liquidator gets nothing
+caught: the least collateral isn't asked for
+caught: the least shares aren't asked for
+caught: the least atoms aren't asked for
+caught: the pool isn't stored
+caught: a flag leaves the pool as it was
+caught: a loan for nothing
+caught: a payment that costs nothing
+caught: a liquidation that costs nothing
+caught: a deposit that nobody pays
+caught: collateral is paid in cash
+caught: nobody takes a flag off
+caught: only the owner flags
+caught: only the member flags
+caught: a flag and its end are mistaken for each other
+caught: any flag comes and goes
+caught: a flag before the interest
+caught: a flag isn't stored
+caught: what a window lets go isn't stored
+caught: old quotes look new
+caught: a vault that others can empty
+caught: a vault of someone else
+caught: no transfer settles
+caught: the token program is asked for something else
+all 65 caught
+nothing is broken: accepted
+one instruction differs: refused at "The backend's proof, for exactly this program": antt-core: "pieces.core.antt": "Final.each.computed": 7:1: TypeMismatch: in the check of `Final.each.computed`: the kernel refuses this (TypeMismatch)
+one place in the layout differs: refused at "The backend's proof, for exactly this program": antt-core: "pieces.core.antt": "Final.starts.computed": 3:1: TypeMismatch: in the check of `Final.starts.computed`: the kernel refuses this (TypeMismatch)
+a byte of the file's header differs: refused at "The backend's proof, for exactly this program": antt-core: "pieces.core.antt": "Final.file.computed": 11:1: TypeMismatch: in the check of `Final.file.computed`: the kernel refuses this (TypeMismatch)
+the file's last byte differs: refused at "The backend's proof, for exactly this program": antt-core: "pieces.core.antt": "Final.file.computed": 11:1: TypeMismatch: in the check of `Final.file.computed`: the kernel refuses this (TypeMismatch)
+another program was compiled: refused at "All of it together, without axioms": antt-core: "final.core.antt": "Final.theorem": 1:1: TypeMismatch: in the check of `Final.theorem`: the kernel refuses this (TypeMismatch)
+the claim promises more: refused at "All of it together, without axioms": antt-core: "final.core.antt": "Final.theorem": 1:1: TypeMismatch: in the check of `Final.theorem`: the kernel refuses this (TypeMismatch)
+the proof uses an axiom: refused at "The claim is the one of the source": error: the proof uses an axiom
+the claim has a call on the program's memory: refused at "The claim keeps every call outside of the program's memory": careful/src/Careful.antt:38:48: TypeMismatch: in `allowed`: computed as far as they go, the two types differ only where one has `true` (expected) and the other has `false` (found)
+the claim's definitions aren't the program's: refused at "The claim is the one of the source": error: the caches' specs differ from the source's
+nothing is broken: accepted
+one instruction differs: refused at "The backend's proof, for exactly this program": antt-core: "pieces.core.antt": "Final.each.computed": 7:1: TypeMismatch: in the check of `Final.each.computed`: the kernel refuses this (TypeMismatch)
+one place in the layout differs: refused at "The backend's proof, for exactly this program": antt-core: "pieces.core.antt": "Final.starts.computed": 3:1: TypeMismatch: in the check of `Final.starts.computed`: the kernel refuses this (TypeMismatch)
+a byte of the file's header differs: refused at "The backend's proof, for exactly this program": antt-core: "pieces.core.antt": "Final.file.computed": 11:1: TypeMismatch: in the check of `Final.file.computed`: the kernel refuses this (TypeMismatch)
+the file's last byte differs: refused at "The backend's proof, for exactly this program": antt-core: "pieces.core.antt": "Final.file.computed": 11:1: TypeMismatch: in the check of `Final.file.computed`: the kernel refuses this (TypeMismatch)
+another program was compiled: refused at "All of it together, without axioms": antt-core: "final.core.antt": "Final.theorem": 1:1: TypeMismatch: in the check of `Final.theorem`: the kernel refuses this (TypeMismatch)
+the claim promises more: refused at "The claim keeps every call outside of the program's memory": careful/src/Happening.antt:40:60: TypeMismatch: in `is_right`: as printed, the two types differ only where one has `claims Effects finish Did`
+the proof uses an axiom: refused at "The claim is the one of the source": error: the proof uses an axiom
+the claim has a call on the program's memory: refused at "The claim keeps every call outside of the program's memory": careful/src/Allowed.antt:177:5: DependsOnUnadmitted: 1 declaration that depends on `fine`, which was rejected, was not checked: allowed
+the claim's definitions aren't the program's: refused at "The claim is the one of the source": error: the caches' specs differ from the source's
+the program may be the token program: refused at "The claim keeps every call outside of the program's memory": careful/src/Histories.antt:103:57: TypeMismatch: in `is_history`: expected type `id ≡ TOKEN → ⊥`, but this has type `id ≡ TOKEN → id ≡ TOKEN`
+a vault's signature may come from anybody: refused at "The claim keeps every call outside of the program's memory": careful/src/Histories.antt:103:74: TypeMismatch: in `is_history`: as printed, the two types first differ where one has `Circle` (expected), right after `Unsigned derive (`, and the other has `λ` (foun
+two circles may share an address: refused at "The claim keeps every call outside of the program's memory": careful/src/Histories.antt:103:65: TypeMismatch: in `is_history`: as printed, the two types first differ where one has `Circle` (expected), right after `Unshared derive (`, and the other has `λ` (foun
+the other accounts may have changed: refused at "The claim keeps every call outside of the program's memory":   the slip may lie here, or in `sym (ap (cut_to limit) (Z.others k nowhere))`, which decided the implicit argument {x} of `subst`
+the program is said to do so if it fails too: refused at "The claim keeps every call outside of the program's memory": careful/src/Whenever.antt:105:54: TypeMismatch: in `whenever`: as printed, the two types differ only where one has `0` (expected), right after `runs.Exits (text_of program) steps code_start first call
+it is said to change nothing: refused at "The claim keeps every call outside of the program's memory": careful/src/Whenever.antt:95:11: TypeMismatch: in `happened`: as printed, the two types differ only where one has `first.bytes` (expected), right after `last.bytes address ≡`
+Solana is trusted with calls that were never made: refused at "The claim keeps every call outside of the program's memory": careful/src/Told.antt:161:18: TypeMismatch: in `story`: as printed, the two types differ only where one has `bytes_sent` (expected), at the start, and the other has `read (put HEAP bytes_sent (run (pi
+the final statement is about another file: refused at "All of it together, without axioms": antt-core: "final.core.antt": "Final.is_right": 5:1: TypeMismatch: in the check of `Final.is_right`: the kernel refuses this (TypeMismatch)
+Everything passed.

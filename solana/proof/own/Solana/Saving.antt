@@ -1,0 +1,277 @@
+-- Parts of this are Rattle's, from its bootstrap/proof/src/Machine/X64/Parts.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- Code that needs the first registers saves them in the temporaries, and takes them back at the end.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, load_cong, stored_writes
+from Rattle.assembler.specs.Machine use load, stored
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Code use Code, ◌++◌
+from RattleMiniProof.Machine.Meaning use Frame
+from RattleMiniProof.Machine.Placed use
+    At, first_of, given_code, not_invalid, past, past-join, rest_of, size_of-nothing, was_given
+from RattleMiniProof.Solana.Instructions use step_alu_reg, step_load, step_store
+from RattleMiniProof.Solana.Running use
+    AreWords, From, Goal, Linked, Runner, World, assume_words, same_address
+from RattleMiniProof.Solana.Station use
+    Changed, IsAside, IsAt, Runs, Station, changed_then, has_set, keeps, sets, still_at
+from RattleMiniProof.Solana.Steps use writable_is_readable
+from Solana.Evaluate use Target, apart, highest, placed, restore, save, temporary
+from Solana.Frames use temporaries_depth
+use Solana.Isa as I
+from SolanaMachine.Machine use Core, set_bytes, set_register
+from native.Bool use eqb, leb, ltb
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev slot_at : (pointer depth : ℕ) → ℕ
+slot_at pointer depth = pointer - (temporaries_depth + 8 * depth + 8)
+
+-- The registers from `count` down to 1 are in the temporaries from `depth` on.
+abbrev HasSaved : (pointer count depth : ℕ) → (values bytes : ℕ → ℕ) → Type 0
+HasSaved pointer count depth values bytes =
+    (k : ℕ) → k < count → load 8 (slot_at pointer (depth + k)) bytes ≡ values (count - k)
+
+record IsSaved (pointer count depth : ℕ) (s t : Core) : Type 0 where
+  registers : t.register ≡ s.register
+  calls : t.calls ≡ s.calls
+  bytes : (address : ℕ) → IsAside pointer depth address → t.bytes address ≡ s.bytes address
+  saved : HasSaved pointer count depth s.register t.bytes
+  fits : (count ≡ 0) ⊎ (depth + count ≤ 32)
+
+record IsRestored (count : ℕ) (values : ℕ → ℕ) (s t : Core) : Type 0 where
+  registers : (x : ℕ) → 0 < x → x ≤ count → t.register x ≡ values x
+  others : (x : ℕ) → (x ≡ 0) ⊎ (count < x) → t.register x ≡ s.register x
+  calls : t.calls ≡ s.calls
+  bytes : t.bytes ≡ s.bytes
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) {w : World runner}
+    (station : Station runner w) where
+  abbrev pointer : ℕ
+  pointer = station.frame.pointer
+
+  slot_is : (depth : ℕ) (s : Core)
+      → depth < 32
+      → s.register 9 ≡ pointer
+      → (s.register 9 + (2 ^ 64 - (temporaries_depth + 8 * depth + 8))) % 2 ^ 64 ≡ slot_at pointer depth
+  slot_is depth s inside is = omega only (inside, is, station.has_room, station.fits.pointer)
+
+  mod _ where
+    save_runs : (count depth from : ℕ) (s : Core)
+        → count ≤ 8
+        → AreWords s
+        → s.register 9 ≡ pointer
+        → At linked.text (save count depth) from
+        → Runs goal w (save count depth) from s (IsSaved pointer count depth s)
+    unfolding save
+    save_runs zero depth from s _ _ _ _ rest = same_address (omega only size_of-nothing) (
+        rest s (record {
+          registers = refl;
+          calls = refl;
+          bytes = λ _ _. refl;
+          saved = λ _ never. absurd (omega only never);
+          fits = inl refl;
+        }))
+    save_runs (suc count) depth from s small words is_pointer at rest =
+        let (test, same) = was_given _ _ (first_of at) in
+        let inside : depth < 32 = grind_qf only test in
+        let place = slot_at pointer depth in
+        let is_place = slot_is depth s inside is_pointer in
+        let word = s.register (suc count) in
+        let t = set_bytes 8 place word s in
+        let writes = stored_writes 8 place word s.bytes in
+        step_store Bits64 (temporary depth) (suc count) (given_code _ _ (first_of at))
+          (omega, omega only small)
+          (λ a low high. station.has_temporaries a (omega only (low, high, is_place, inside, station.has_room))
+            (omega only (low, high, is_place, inside, station.has_room)))
+          (rw (is_place, ← same)
+            (save_runs count (suc depth) _ t (omega only small) (record { register = words.register })
+              is_pointer (rest_of at)
+              λ u it.
+                same_address (past-join _ _ from) (
+                  rest u (record {
+                    registers = it.registers;
+                    calls = it.calls;
+                    bytes = λ a aside. it.bytes a (omega only aside)
+                      ∙ writes.keeps a (omega only (aside, inside, station.has_room));
+                    saved = λ k below.
+                        by_first k below u it;
+                    fits = inr (omega only (it.fits, inside));
+                  }))))
+      where
+        by_first : (k : ℕ)
+            → k < suc count
+            → (u : Core) → IsSaved pointer count (suc depth) (set_bytes 8 (slot_at pointer depth) (s.register (suc count)) s) u
+            → load 8 (slot_at pointer (depth + k)) u.bytes ≡ s.register (suc count - k)
+        by_first zero _ u it =
+            let (test, _) = was_given _ _ (first_of at) in
+            let inside : depth < 32 = grind_qf only test in
+            let place = slot_at pointer depth in
+            let word = s.register (suc count) in
+            let here : depth + 0 ≡ depth = omega in
+            let small = words.register (suc count) in
+            let whole : suc count ≡ suc count - 0 = omega in
+            ap (λ d. load 8 (slot_at pointer d) u.bytes) here
+            ∙ load_cong 8 place place (stored 8 place word s.bytes) u.bytes (λ i below.
+                ap (◌% 256) (it.bytes (place + i) (omega only (below, inside, station.has_room))))
+            ∙ load-stored 8 place word s.bytes
+            ∙ omega only small
+            ∙ ap s.register whole
+        by_first (suc k) below u it =
+            let further : depth + suc k ≡ suc depth + k = omega only in
+            let left : suc count - suc k ≡ count - k = omega only in
+            ap (λ d. load 8 (slot_at pointer d) u.bytes) further
+            ∙ it.saved k (omega only below)
+            ∙ ap s.register (sym left)
+
+    restore_runs : (count depth from : ℕ) (values : ℕ → ℕ) (s : Core)
+        → count ≤ 8
+        → (count ≡ 0) ⊎ (depth + count ≤ 32)
+        → s.register 9 ≡ pointer
+        → HasSaved pointer count depth values s.bytes
+        → At linked.text (restore count depth) from
+        → Runs goal w (restore count depth) from s (IsRestored count values s)
+    unfolding restore
+    restore_runs zero _ _ _ s _ _ _ _ _ rest = same_address (omega only size_of-nothing) (
+        rest s (record {
+          registers = λ _ above below. absurd (omega only (above, below));
+          others = λ _ _. refl;
+          calls = refl;
+          bytes = refl;
+        }))
+    restore_runs (suc count) depth from values s small fits is_pointer saved at rest =
+        let inside : depth < 32 = omega only fits in
+        let is_place = slot_is depth s inside is_pointer in
+        let here : depth + 0 ≡ depth = omega in
+        let whole : suc count - 0 ≡ suc count = omega in
+        let word = load 8 (slot_at pointer depth) s.bytes in
+        let is_word : word ≡ values (suc count) =
+          ap (λ d. load 8 (slot_at pointer d) s.bytes) (sym here) ∙ saved 0 omega ∙ ap values whole in
+        let t = set_register (suc count) word s in
+        step_load Bits64 (suc count) (temporary depth) (first_of at) (omega only small, omega)
+          (λ a low high. writable_is_readable w a (
+              station.has_temporaries a
+                (omega only (low, high, is_place, inside, station.has_room))
+                (omega only (low, high, is_place, inside, station.has_room))))
+          (rw is_place (
+            restore_runs count (suc depth) _ values t (omega only small) (omega only (small, fits))
+              (keeps (suc count) word 9 s (omega only small) ∙ is_pointer)
+              (λ k below.
+                let further : depth + suc k ≡ suc depth + k = omega only in
+                let left : suc count - suc k ≡ count - k = omega only in
+                ap (λ d. load 8 (slot_at pointer d) s.bytes) (sym further)
+                ∙ saved (suc k) (omega only below)
+                ∙ ap values left)
+              (rest_of at)
+              λ u it. same_address (past-join _ _ from) (
+                rest u (record {
+                  registers = λ x above below.
+                      by_test (eqb x (suc count))
+                        (λ is.
+                          let same : x ≡ suc count = grind_qf only is in
+                          it.others x (inr (omega only same))
+                          ∙ ap t.register same
+                          ∙ has_set (suc count) word s
+                          ∙ is_word
+                          ∙ ap values (sym same))
+                        λ is_not. it.registers x above (grind_qf only (is_not, below));
+                  others = λ x is_other.
+                      it.others x (omega only is_other)
+                      ∙ keeps (suc count) word x s (omega only is_other);
+                  calls = it.calls;
+                  bytes = it.bytes;
+                }))))
+
+  -- ---- Out of the way
+
+  mod _ (bytes : ℕ → ℕ) where
+    -- The code computes this into any register up to `most`, and works from there on.
+    abbrev pub Computes : (most n : ℕ) → Target → Type 0
+    Computes most n code =
+        (r depth from : ℕ) (s : Core)
+        → (0 < r) × (r ≤ most)
+        → At linked.text (code r depth) from
+        → IsAt station.frame bytes s
+        → Runs goal w (code r depth) from s
+            λ t. (t.register r ≡ n) × Changed pointer depth r s t
+
+    pub apart_runs : (count n : ℕ) (code : ℕ → Code) (depth from : ℕ) (s : Core)
+        → count < 8
+        → ((deeper start : ℕ) (t : Core)
+            → At linked.text (code deeper) start
+            → IsAt station.frame bytes t
+            → Runs goal w (code deeper) start t
+                λ u. (u.register 1 ≡ n) × Changed pointer deeper 1 t u)
+        → At linked.text (apart count code (suc count) depth) from
+        → IsAt station.frame bytes s
+        → Runs goal w (apart count code (suc count) depth) from s
+            λ t. (t.register (suc count) ≡ n) × Changed pointer depth (suc count) s t
+    unfolding apart
+    apart_runs count n code depth from s small runs at is_at rest = assume_words λ words.
+        save_runs count depth from s (omega only small) words is_at.pointer (first_of at) λ t saved.
+          runs (depth + count) _ t (first_of (rest_of at))
+            (record {
+              pointer = ap (λ (f : ℕ → ℕ). f 9) saved.registers ∙ is_at.pointer;
+              has_bytes = λ a aside. saved.bytes a (omega only aside) ∙ is_at.has_bytes a aside;
+            })
+            λ u (is_n, changed).
+              let kept_pointer : u.register 9 ≡ pointer =
+                changed.registers 9 omega ∙ ap (λ (f : ℕ → ℕ). f 9) saved.registers ∙ is_at.pointer in
+              let v = set_register 0 (u.register 1) u in
+              step_alu_reg I.mov 0 1 (first_of (rest_of (rest_of at))) omega refl (
+                restore_runs count depth _ s.register v (omega only small) saved.fits
+                  (keeps 0 (u.register 1) 9 u omega ∙ kept_pointer)
+                  (λ k below.
+                    load_cong 8 _ _ t.bytes u.bytes (λ i early.
+                      ap (◌% 256) (
+                        changed.bytes _ (
+                          omega only (below, early, saved.fits, station.has_room))))
+                    ∙ saved.saved k below)
+                  (first_of (rest_of (rest_of (rest_of at))))
+                  λ x restored.
+                    step_alu_reg I.mov (suc count) 0 (rest_of (rest_of (rest_of (rest_of at))))
+                      (omega only small, omega) refl (
+                        same_address
+                          (past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _ ∙ past-join _ _ _) (
+                          rest _
+                            (has_set (suc count) (x.register 0) x
+                                ∙ restored.others 0 (inl refl)
+                                ∙ has_set 0 (u.register 1) u
+                                ∙ is_n,
+                              record {
+                                registers = λ other kept.
+                                    keeps (suc count) (x.register 0) other x (omega only (kept, small))
+                                    ∙ by_test (leb other count)
+                                        (λ low.
+                                          restored.registers other (omega only kept) (grind_qf only low))
+                                        λ high.
+                                          let above : (count < other) × (8 < other) =
+                                            grind_qf only (high, kept, small) in
+                                          restored.others other (inr above.0)
+                                          ∙ keeps 0 (u.register 1) other u (omega only above)
+                                          ∙ changed.registers other (inr above.1)
+                                          ∙ ap (λ (f : ℕ → ℕ). f other) saved.registers;
+                                calls = restored.calls ∙ changed.calls ∙ saved.calls;
+                                bytes = λ a aside.
+                                    ap (λ (f : ℕ → ℕ). f a) restored.bytes
+                                    ∙ changed.bytes a (omega only aside)
+                                    ∙ saved.bytes a aside;
+                              }))))
+
+    -- Code that needs registers above its own is made where there is room.
+    pub placed_runs : (n : ℕ) (code : Target)
+        → Computes highest n code
+        → Computes 8 n (placed false code)
+    unfolding placed
+    placed_runs _ _ _ zero _ _ _ inside _ _ _ = absurd (omega only inside)
+    placed_runs n code runs (suc less) depth from s inside at is_at rest =
+        by_test (leb (suc less) highest)
+          (λ low.
+            runs (suc less) depth from s (omega, grind_qf only low) (rw low at at) is_at
+              λ t it. same_address (rw low refl) (rest t it))
+          λ high.
+            apart_runs less n (code 1) depth from s (omega only inside) (λ deeper start t. runs 1 deeper start t omega)
+              (rw high at at) is_at
+              λ t it. same_address (rw high refl) (rest t it)

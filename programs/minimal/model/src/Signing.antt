@@ -1,0 +1,141 @@
+-- What the adapter needs of an accepted instruction before it can say that it did what `Executed` has: it fills accounts
+-- of the program's own, the same if one is there twice, and signs only for the authority of the vault that pays.
+from Prim.Native.Nat use suc, zero, ℕ
+from native.List use get_elem?, length
+from std.Bool use true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Contract use Purpose
+from lendhouse.Lists use some_injective
+from solana.Bytes use piece
+from solana.Chain use Chain, Derivation, Key, Sealed, Seeing, Unshared, View, same-view
+from solana.Transfer use Effects, Move, Signs, at_key, key-at
+
+from minimal.Accounts use Circle, Does, History, Moves, Works, creates, works
+from minimal.Book use Head, head-in
+from minimal.Faithful use InVault, cash-in, circle_kept, collateral-in
+from minimal.Stands use Stands
+from minimal.Tokens use turn_counted
+from minimal.Turns use Money, brings, gives, stays
+
+-- Every circle on a chain stands, always.
+pub circle_stands : {program token : Key} {derive : Derivation} {now : ℕ} {C : Chain}
+    → History program token derive now C
+    → (x : Key)
+    → Circle program C x
+    → Stands program token derive C x (head-in (C x).bytes)
+circle_stands H x own = (circle_kept H x own).book.0
+
+-- The contract is about one circle. This is what it can't say: two of them never share a vault.
+pub circles_apart : {program token : Key} {derive : Derivation} {now : ℕ} {C : Chain}
+    → History program token derive now C
+    → Unshared derive (Circle program C)
+    → {x y : Key} {p q : Purpose} {v : Key}
+    → Circle program C x
+    → Circle program C y
+    → InVault (head-in (C x).bytes) p v
+    → InVault (head-in (C y).bytes) q v
+    → x ≡ y
+circles_apart {program} {token} {derive} {C = C} H one {x} {y} {p} {q} {v} own own' kept kept' =
+    let S = circle_stands H x own in
+    let T = circle_stands H y own' in
+    one x y S.authority _ _ own own' S.derives (T.derives ∙ ap some (sym (held T kept') ∙ held S kept))
+  where
+    held : {x : Key} {h : Head} {p : Purpose} {v : Key} (S : Stands program token derive C x h)
+        → InVault h p v
+        → piece 32 32 (C v).bytes ≡ S.authority
+    held S collateral-in = S.collateral.held
+    held S cash-in = S.cash.held
+
+mod _ {program token : Key} {derive : Derivation} {vs : List View} {ix : List ℕ} {now : ℕ} {out : Effects} where
+  pub fills : Does program token derive vs ix now out
+      → (i : ℕ) (v : View) (xs : List ℕ)
+      → get_elem? vs i ≡ some v
+      → out.written i ≡ some xs
+      → (v.owner ≡ program) × (length xs ≡ length v.bytes)
+  fills (creates T) zero v xs at is =
+      let book = same-view T.there at in
+      let new : T.new ≡ xs = some_injective (sym T.writes.there ∙ is) in
+      (ap (λ (v : View). v.owner) (sym book) ∙ T.owned,
+        ap length (sym new) ∙ T.writes.long ∙ sym T.size ∙ ap (λ (v : View). length v.bytes) book)
+  fills (creates T) (suc i) v xs at is = absurd (grind_qf (T.writes.alone i, is))
+  fills (works T) zero v xs at is =
+      let book = same-view T.there at in
+      let new : T.new ≡ xs = some_injective (sym T.writes.there ∙ is) in
+      (ap (λ (v : View). v.owner) (sym book) ∙ T.own.owned,
+        ap length (sym new) ∙ T.writes.long ∙ sym T.own.size ∙ ap (λ (v : View). length v.bytes) book)
+  fills (works T) (suc i) v xs at is = absurd (grind_qf (T.writes.alone i, is))
+
+  alone : Does program token derive vs ix now out → (i : ℕ) → out.written (suc i) ≡ none
+  alone (creates T) = T.writes.alone
+  alone (works T) = T.writes.alone
+
+  -- Only the first place is written.
+  pub once : Does program token derive vs ix now out
+      → (i j : ℕ) (xs ys : List ℕ)
+      → out.written i ≡ some xs
+      → out.written j ≡ some ys
+      → xs ≡ ys
+  once D zero zero xs ys a b = some_injective (sym a ∙ b)
+  once D zero (suc j) xs ys a b = absurd (grind_qf (alone D j, b))
+  once D (suc i) j xs ys a b = absurd (grind_qf (alone D i, a))
+
+  mod _ {C : Chain} (seen : Seeing C vs)
+      (stands : (x : Key) → Circle program C x → Stands program token derive C x (head-in (C x).bytes))
+    where
+    -- The seeds are those of the circle whose vault pays.
+    signs : (T : Works program vs ix now out) (t : Move) (asset : ℕ × ℕ) (k m h : Key)
+        → out.first ≡ some t
+        → t.asset ≡ some asset
+        → key-at vs t.from k ≡ true
+        → Sealed token m h (C k)
+        → Signs derive vs t.authority t.asset h
+    signs T t asset k m h is by from closed = go T.money (turn_counted T.turn).0 T.moves
+      where
+        x : Key
+        x = T.book.key
+
+        bytes : (C x).bytes ≡ T.book.bytes
+        bytes = ap (λ (s : solana.Chain.Stored). s.bytes) (seen 0 T.book T.there)
+
+        S : Stands program token derive C x (head-in T.book.bytes)
+        S =
+            subst (λ xs. Stands program token derive C x (head-in xs)) bytes
+              (stands x (subst (minimal.Book.Own program) (sym (seen 0 T.book T.there)) T.own))
+
+        same : {m' : Key} (v : Key) → Sealed token m' S.authority (C v) → v ≡ k → S.authority ≡ h
+        same v V e = sym V.held ∙ ap (λ k. piece 32 32 (C k).bytes) e ∙ closed.held
+
+        go : (money : Money)
+            → minimal.Tokens.Counted (head-in T.book.bytes) T.after money
+            → Moves vs (head-in T.book.bytes).bump out money
+            → Signs derive vs t.authority t.asset h
+        go stays _ none-moves = absurd (grind_qf (none-moves, is))
+        go (brings key n) _ (_, moves) =
+            absurd (grind_qf (sym by ∙ ap (λ (t : Move). t.asset) (some_injective (sym is ∙ moves))))
+        go (gives key n) counted ((v, at, is-key), moves) =
+            let its : t ≡ _ = some_injective (sym is ∙ moves) in
+            let pays : v.key ≡ k = at_key {vs = vs} {place = 3} at (subst (λ (t : Move). key-at vs t.from k ≡ true) its from) in
+            let authority : S.authority ≡ h =
+              elim counted [
+                | inl (e, _, _) ↦ same _ S.collateral (sym e ∙ sym is-key ∙ pays)
+                | inr (e, _, _) ↦ same _ S.cash (sym e ∙ sym is-key ∙ pays)
+              ] in
+            subst (λ (t : Move). Signs derive vs t.authority t.asset h) (sym its)
+              (T.book, T.there, S.derives ∙ ap some authority)
+
+    pub fair : Does program token derive vs ix now out
+        → (t : Move)
+        → (out.first ≡ some t) ⊎ (out.second ≡ some t)
+        → (asset : ℕ × ℕ) (k m h : Key)
+        → t.asset ≡ some asset
+        → key-at vs t.from k ≡ true
+        → Sealed token m h (C k)
+        → Signs derive vs t.authority t.asset h
+    fair (creates T) t (inl is) _ _ _ _ _ _ _ = absurd (grind_qf (T.first, is))
+    fair (creates T) t (inr is) _ _ _ _ _ _ _ = absurd (grind_qf (T.second, is))
+    fair (works T) t (inl is) asset k m h by from closed = signs T t asset k m h is by from closed
+    fair (works T) t (inr is) _ _ _ _ _ _ _ = absurd (grind_qf (T.second, is))

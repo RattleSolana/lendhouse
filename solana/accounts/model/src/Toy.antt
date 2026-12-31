@@ -1,0 +1,156 @@
+-- A small chain for examples: accounts under keys of 32 equal bytes, and a stand-in for the derivation of
+-- addresses. It shows only that the assumptions about Solana don't contradict each other.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Lists use some_injective
+from solana.Bytes use bytes-of
+from solana.Chain use Chain, Derivation, Distinct, Key, Stored, Unshared, Unsigned, View, same-key?, stored
+
+abbrev pub at-key : Key → Stored → Chain → Chain
+at-key k a c j = elim (same-key? j k) [ inl _ ↦ a | inr _ ↦ c j ]
+
+pub at_same : (k : Key) (a : Stored) (c : Chain) → at-key k a c k ≡ a
+at_same k a c = go (same-key? k k)
+  where
+    go : (d : (k ≡ k) ⊎ (k ≡ k → ⊥)) → elim d [ inl _ ↦ a | inr _ ↦ c k ] ≡ a
+    go (inl _) = refl
+    go (inr no') = absurd (no' refl)
+
+pub at_other : (k : Key) (a : Stored) (c : Chain) (j : Key) → (j ≡ k → ⊥) → at-key k a c j ≡ c j
+at_other k a c j other = go (same-key? j k)
+  where
+    go : (d : (j ≡ k) ⊎ (j ≡ k → ⊥)) → elim d [ inl _ ↦ a | inr _ ↦ c j ] ≡ c j
+    go (inl e) = absurd (other e)
+    go (inr _) = refl
+
+abbrev pub times : ℕ → ℕ → List ℕ
+times zero x = []
+times (suc n) x = x ∷ times n x
+
+-- Keys of 32 equal bytes
+abbrev pub key : ℕ → Key
+key x = times 32 x
+
+abbrev pub program : Key
+program = key 1
+
+abbrev pub token : Key
+token = key 2
+
+-- A simple stand-in for Solana's hash. The program's derived addresses are
+-- even, and only odd keys sign.
+abbrev pub double : Key → Key
+double [] = []
+double (x ∷ xs) = (x + x) ∷ double xs
+
+pub double_injective : (a b : Key) → double a ≡ double b → a ≡ b
+double_injective [] [] h = refl
+double_injective [] (y ∷ ys) h = absurd grind
+double_injective (x ∷ xs) [] h = absurd grind
+double_injective (x ∷ xs) (y ∷ ys) h =
+    let first : x + x ≡ y + y = ap (λ l. get_or l 0 0) h in
+    let same : x ≡ y = omega first in
+    rw (same, double_injective xs ys (ap (λ l. drop 1 l) h)) refl
+
+abbrev pub derive : Derivation
+derive mk bump = some (double mk)
+
+pub single : {P : Key → Type 0} → Unshared derive P
+single a b h x y _ _ e f = double_injective a b (some_injective (e ∙ sym f))
+
+pub not-odd : (mk : Key) → get_or (double mk) 0 0 % 2 ≡ 1 → ⊥
+not-odd [] h = absurd grind
+not-odd (x ∷ xs) h = omega h
+
+abbrev pub zeros : ℕ → List ℕ
+zeros n = times n 0
+
+-- A token account with `amount` tokens
+abbrev pub token-account : Key → Key → ℕ → Stored
+token-account mint owner amount = record {
+  owner = token;
+  funded = true;
+  bytes = mint ++ owner ++ bytes-of 8 amount ++ zeros 36 ++ [ 1 ] ++ zeros 56;
+}
+
+abbrev pub mint-account : Stored
+mint-account = record { owner = token; funded = true; bytes = zeros 45 ++ [ 1 ] ++ zeros 36 }
+
+abbrev pub own : List ℕ → Stored
+own xs = record { owner = program; funded = true; bytes = xs }
+
+-- The accounts of an instruction, as they are in `C`
+abbrev pub views : Chain → List Key → List View
+views C [] = []
+views C (k ∷ ks) = record {
+  key = k;
+  owner = (C k).owner;
+  signer = eqb (get_or k 0 0 % 2) 1;
+  writable = true;
+  lamports = cond (C k).funded 5000000 0;
+  bytes = (C k).bytes;
+} ∷ views C ks
+
+pub seen_first : (C : Chain) (k : Key) → C k ≡ record { owner = (C k).owner; funded = ltb 0 (cond (C k).funded 5000000 0); bytes = (C k).bytes }
+seen_first C k = go (C k).funded refl
+  where
+    go : (b : Bool) → (C k).funded ≡ b → C k ≡ record { owner = (C k).owner; funded = ltb 0 (cond b 5000000 0); bytes = (C k).bytes }
+    go true e = ap (λ b. record (C k) { funded = b }) e
+    go false e = ap (λ b. record (C k) { funded = b }) e
+
+pub views_seen : (C : Chain) (ks : List Key) (i : ℕ) (v : View)
+    → get_elem? (views C ks) i ≡ some v
+    → (C v.key ≡ stored v) × (v.signer ≡ true → get_or v.key 0 0 % 2 ≡ 1)
+views_seen C [] i v h = absurd grind
+views_seen C (k ∷ ks) zero v h = subst
+  (λ v. (C v.key ≡ stored v) × (v.signer ≡ true → get_or v.key 0 0 % 2 ≡ 1))
+  (some_injective h) (seen_first C k, λ s. grind_qf s)
+views_seen C (k ∷ ks) (suc i) v h = views_seen C ks i v h
+
+-- Keys that begin with different bytes
+abbrev pub absent-from : ℕ → List Key → Bool
+absent-from x [] = true
+absent-from x (k ∷ ks) = not (eqb x (get_or k 0 0)) && absent-from x ks
+
+abbrev pub unique : List Key → Bool
+unique [] = true
+unique (k ∷ ks) = absent-from (get_or k 0 0) ks && unique ks
+
+pub absent_at : (C : Chain) (x : ℕ) (ks : List Key) (i : ℕ) (v : View)
+    → absent-from x ks ≡ true
+    → get_elem? (views C ks) i ≡ some v
+    → x ≡ get_or v.key 0 0
+    → ⊥
+absent_at C x [] i v u h e = absurd grind
+absent_at C x (k ∷ ks) zero v u h e =
+    let same : k ≡ v.key = ap (λ v. v.key) (some_injective h) in
+    let differs : not (eqb x (get_or k 0 0)) ≡ true = grind_qf u in
+    absurd (grind_qf (differs, e ∙ ap (λ k. get_or k 0 0) (sym same)))
+absent_at C x (k ∷ ks) (suc i) v u h e = absent_at C x ks i v (grind_qf u) h e
+
+pub distinct : (C : Chain) (ks : List Key) → unique ks ≡ true → Distinct (views C ks)
+distinct C [] u i j a b h g e = absurd grind
+distinct C (k ∷ ks) u zero zero a b h g e = refl
+distinct C (k ∷ ks) u zero (suc j) a b h g e =
+    absurd
+      (absent_at C (get_or k 0 0) ks j b (grind_qf u) g
+        (ap (λ v. get_or v.key 0 0) (some_injective h) ∙ ap (λ k. get_or k 0 0) e))
+distinct C (k ∷ ks) u (suc i) zero a b h g e =
+    absurd
+      (absent_at C (get_or k 0 0) ks i a (grind_qf u) h
+        (ap (λ v. get_or v.key 0 0) (some_injective g) ∙ ap (λ k. get_or k 0 0) (sym e)))
+distinct C (k ∷ ks) u (suc i) (suc j) a b h g e = ap suc (distinct C ks (grind_qf u) i j a b h g e)
+
+pub unsigned : {P : Key → Type 0} (C : Chain) (ks : List Key) → Unsigned derive P (views C ks)
+unsigned C ks i v mk bump _ there signs e =
+    not-odd mk (ap (λ k. get_or k 0 0 % 2) (some_injective e) ∙ (views_seen C ks i v there).1 signs)
+
+pub foreign : token ≡ program → ⊥
+foreign h = let two : 2 ≡ 1 = ap (λ k. get_or k 0 0) h in absurd (grind_qf two)

@@ -1,0 +1,15 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== The room is what the prologue checks: 512 bytes stay free below a frame.
+from Rattle.assembler.specs.Instructions use R15, Rsp
+---- becomes
+==== 
+from Prim.Native.Nat use ◌+◌, ◌≤◌
+---- becomes
+from Prim.Native.Nat use ◌+◌, ◌^◌, ◌≤◌
+==== 
+        (core_of host.chip start.cpu).register R15 + planned.plan.size + 8
+        ≤ (core_of host.chip start.cpu).register Rsp
+---- becomes
+        2 ^ 33 + 512 + planned.plan.size ≤ (core_of start.cpu).register 9

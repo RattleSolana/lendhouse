@@ -1,0 +1,167 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Putting each word in its register, or on the stack, on Solana's machine.
+--
+-- Partly copied from Rattle's `RattleMiniProof.Control.Arguments.Filling` (Apache-2.0).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Machine use stored, wrap
+use RattleFunction.Frames as Stack
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMachine.Thread use Thread
+from RattleMini.Statements.Calls use Passed
+from RattleMiniProof.Activation.Changes use is_ordered, is_unreachable, same_load
+from RattleMiniProof.Activation.Trees use world_on
+from RattleMiniProof.Control.Arguments.Laying use SameAbove, same_word
+from RattleMiniProof.Control.Arguments.Starting use length-cons, slot
+from RattleMiniProof.Control.Claims use IsAt
+from RattleMiniProof.Control.Passing use IsInside, put_runs, stored_elsewhere, word_for
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use Activation, Heap, IsLaidOut, Scope, frame_pointer, stack_pointer
+from RattleMiniProof.Machine.Placed use first_of, past, past-join, rest_of, size_of-nothing
+from RattleMiniProof.Solana.Convention use in_registers
+from RattleMiniProof.Solana.Instructions use step_store
+from RattleMiniProof.Solana.Running use
+    From, Goal, Linked, assume_valid, assume_words, same_address
+from RattleMiniProof.Solana.Station use has_set, keeps
+from Solana.Calls use pass, pass_all, put
+use Solana.Isa as I
+from Solana.Isa use under
+from SolanaMachine.Machine use Core, set_bytes, set_register
+from native.Bool use ltb
+from native.List use length
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Passing the arguments from `index` on leaves these registers alone.
+abbrev pub IsDone : (index r : ℕ) → Type 0
+IsDone index r = ((0 < r) × (r ≤ index)) ⊎ (6 < r)
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev pub AreInside : List Passed → Type 0
+  AreInside [] = Unit
+  AreInside (it ∷ rest) = IsInside this it × AreInside rest
+
+  abbrev pub AreFilled : (old : ℕ → ℕ) → Core → (index : ℕ) → List Passed → Type 0
+  AreFilled _ _ _ [] = Unit
+  AreFilled old t index (it ∷ rest) =
+      (slot this t index ≡ word_for this old it) × AreFilled old t (suc index) rest
+
+  -- Only the slots from `first` up to `end` have changed.
+  pub record HasFilled (first end : ℕ) (s t : Core) : Type 0 where
+    pub registers : (r : ℕ) → IsDone first r → t.register r ≡ s.register r
+    pub calls : t.calls ≡ s.calls
+    pub bytes : (address : ℕ)
+        → (address < stack_pointer this + 8 * (first - in_registers))
+          ⊎ (stack_pointer this + 8 * (end - in_registers) ≤ address)
+        → t.bytes address ≡ s.bytes address
+
+  keeps_slot : {end : ℕ} {s t : Core} (index : ℕ)
+      → HasFilled (suc index) end s t
+      → slot this t index ≡ slot this s index
+  keeps_slot {s} {t} index it =
+      by_test (ltb index in_registers) (λ is. rw is (it.registers (suc index) (inl omega)))
+        λ is_not.
+          let is_late : in_registers ≤ index = grind_qf only is_not in
+          rw is_not (
+            same_load 8 _ t.bytes s.bytes λ a _ high. it.bytes a (inl (omega only (high, is_late))))
+
+mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.host)}
+    {frames : List Stack.Frame} {thread : Thread} {h : Heap} {scope : Scope this} {bytes : ℕ → ℕ}
+    (frame : IsLaidOut this scope h.memory bytes) where
+  abbrev Reaching : (pc : ℕ) → Core → Type 0
+  Reaching = From goal (world_on this frames thread h)
+
+  passes_one : (index from : ℕ) (it : Passed) (s : Core)
+      → IsAt this (pass this.plan index it) from
+      → s.register 9 ≡ frame_pointer this
+      → IsInside this it
+      → this.plan.limit + 8 * (suc index - in_registers) ≤ this.plan.size
+      → ((t : Core)
+          → slot this t index ≡ word_for this s.bytes it
+          → HasFilled this index (suc index) s t
+          → Reaching (past (pass this.plan index it) from) t)
+      → Reaching from s
+  unfolding pass
+  passes_one index from it s code has inside fits rest =
+      by_test (ltb index in_registers)
+        (λ is.
+          let early : index < 6 = grind_qf only is in
+          let t = set_register (suc index) (word_for this s.bytes it) s in
+          let next = rest t (rw is (has_set (suc index) _ s)) (record {
+            registers = λ r done. keeps (suc index) _ r s (omega only (done, early));
+            calls = refl;
+            bytes = λ _ _. refl;
+          }) in
+          put_runs (suc index) it (omega only early) (rw is at code) has frame inside (rw is at next))
+        λ is_not. assume_valid λ valid.
+          let order = is_ordered this in
+          let is_late : 6 ≤ index = grind_qf only is_not in
+          let word = word_for this s.bytes it in
+          let address = stack_pointer this + 8 * (index - in_registers) in
+          let depth = this.plan.size - 8 * (index - in_registers) in
+          let both = rw is_not at code in
+          put_runs 0 it omega (first_of both) has frame inside (
+            assume_words λ words.
+              let is_there : wrap (s.register 9 + (2 ^ 64 - depth)) ≡ address =
+                omega only (has, fits, is_late, order.has_frame, order.is_low, order.has_plan) in
+              let next =
+                rest (set_bytes 8 address word (set_register 0 word s))
+                  (rw is_not (omega only (load-stored 8 address word s.bytes, words.register 0)))
+                  (record {
+                    registers = λ r done. keeps 0 _ r s (omega only done);
+                    calls = refl;
+                    bytes = λ a apart.
+                        stored_elsewhere 8 address word s.bytes a (omega only (apart, is_late));
+                  }) in
+              step_store Bits64 (under I.frame depth) 0 (rest_of both) omega
+                (rw is_there λ a low high.
+                  let is_hidden = is_unreachable frame valid.well_formed a (
+                    inr (inl (
+                      omega only (low, high, fits, is_late, order.has_reserve, order.has_frame,
+                        scope.has_top)))) in
+                  grind_qf only is_hidden)
+                (same_address (past-join (put 0 it) (I.store Bits64 (under I.frame depth) 0) from) (rw is_there (rw is_not at next))))
+
+  pub passes_all : (passed : List Passed) (index from : ℕ) (s : Core) (old : ℕ → ℕ)
+      → IsAt this (pass_all this.plan index passed) from
+      → s.register 9 ≡ frame_pointer this
+      → AreInside this passed
+      → SameAbove this s.bytes old
+      → this.plan.limit + 8 * (index + length passed - in_registers) ≤ this.plan.size
+      → ((t : Core)
+          → AreFilled this old t index passed
+          → HasFilled this index (index + length passed) s t
+          → Reaching (past (pass_all this.plan index passed) from) t)
+      → Reaching from s
+  unfolding pass_all
+  passes_all [] _ _ s _ _ _ _ _ _ rest =
+      same_address (omega only size_of-nothing)
+        (rest s tt (record { registers = λ _ _. refl; calls = refl; bytes = λ _ _. refl }))
+  passes_all (it ∷ others) index from s old code has (inside, are_inside) same fits rest =
+      let order = is_ordered this in
+      let count = length-cons it others in
+      passes_one index from it s (first_of code) has inside (omega only (fits, count))
+        λ t is_word first.
+          passes_all others (suc index) _ t old (rest_of code)
+            (first.registers 9 (inr omega) ∙ has)
+            are_inside
+            (λ a above under.
+              first.bytes a (inr (omega only (above, fits, count, order.has_frame)))
+              ∙ same a above under)
+            (omega only (fits, count))
+            λ u filled later. same_address (past-join _ _ from) (
+              rest u (keeps_slot this index later ∙ is_word ∙ same_word this it inside same, filled)
+                (record {
+                  registers =
+                      λ r done. later.registers r (omega only done) ∙ first.registers r done;
+                  calls = later.calls ∙ first.calls;
+                  bytes = λ a apart.
+                      later.bytes a (omega only (apart, count))
+                      ∙ first.bytes a (omega only (apart, count));
+                }))

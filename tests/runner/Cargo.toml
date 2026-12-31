@@ -1,0 +1,29 @@
+[package]
+name = "runner"
+version = "0.1.0"
+edition = "2021"
+description = "JSON-lines LiteSVM runner for tests of the Lendhouse programs (research only)"
+publish = false
+
+[[bin]]
+name = "litesvm"
+path = "src/main.rs"
+
+[dependencies]
+agave-feature-set = "=4.3.2"
+base64 = "=0.22.1"
+litesvm = "=0.18.2"
+serde_json = "1"
+sha2 = "0.10.9"
+solana-account = "4"
+solana-address = "~2.7.0"
+solana-clock = "3"
+solana-compute-budget = "=4.3.2"
+solana-hash = "=4.6.0"
+solana-instruction = "3"
+solana-keypair = "3"
+solana-last-restart-slot = "3"
+solana-message = "4"
+solana-signature = "3"
+solana-signer = "3"
+solana-transaction = "4"

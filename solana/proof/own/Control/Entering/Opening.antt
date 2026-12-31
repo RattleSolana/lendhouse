@@ -1,0 +1,496 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The prologue keeps what comes in registers: a word in its home, and an address for later.
+--
+-- Partly copied from Rattle's `RattleMiniProof.Control.Entering.Opening` (Apache-2.0).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Machine use load, stored, wrap
+from Rattle.x64_refinement.specs.Convention use
+    Holds, by_address, bytes_from, in_word, padded, type_of, word_bytes, word_passing
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, word_bytes-stored
+from RattleDenotation.Context use has_type, have_types
+from RattleDenotation.Expressions use Locals, update
+from RattleFunction.Agreement use has_byte, is_private
+from RattleFunction.Proofs.Blocks use any_at, by_equality, by_test
+from RattleFunction.Proofs.Frame use frame_at_start, is_spill
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Ty, local_types
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Thread
+from RattleMini.Code use Code, nothing, ◌++◌
+from RattleMini.Statements.Calls use is_word
+from RattleMiniProof.Activation.Changes use
+    IsHome, arguments_top, home_address, home_facts, is_ordered, same_load,
+    with_scratch, with_value
+from RattleMiniProof.Activation.Trees use world_on
+from RattleMiniProof.Control.Entering.Slots use argument_at, same_count, typed_at
+from RattleMiniProof.Control.Entering.Start use outermost
+from RattleMiniProof.Control.Passing use passing_of, stored_elsewhere, word_is_small
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use
+    Activation, Described, HasRegisters, HasValue, Heap, IsFrame, IsLaidOut, encoding_in, entry_core,
+    frame_pointer, stack_pointer, the_start
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of, size_of-nothing
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Typing use is_of_type, same_passing, size_of_value
+from RattleMiniProof.Solana.Convention use HasArgument, argument_word
+from RattleMiniProof.Solana.Instructions use step_store
+from RattleMiniProof.Solana.Running use From, Goal, Linked, assume_words, same_address
+from Solana.Calls use keep, keep_all
+from Solana.Frames use Home, first_home, result_depth, spare_depth
+use Solana.Isa as I
+from Solana.Isa use under
+from SolanaMachine.Machine use Core, set_bytes
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev pub first_heap : Heap
+  first_heap = record { memory = this.start.memory; touched = this.start.touched }
+
+  -- The argument is a word that comes in a register, so the prologue stores it at once.
+  abbrev pub IsEarly : (index : ℕ) → Type 0
+  IsEarly index =
+      (index < 6) × ((home : Home) → this.plan.home index ≡ some home → is_word home.type ≡ true)
+
+  pub record IsOpen (count : ℕ) (locals : Locals) (s : Core) : Type 0 where
+    pub registers : HasRegisters this s
+    pub keeps_incoming : (r : ℕ) → (0 < r) × (r ≤ 7) → s.register r ≡ (entry_core this).register r
+    pub frame : IsFrame this (outermost this) locals this.start.memory s.bytes
+    pub keeps_callers : (address : ℕ)
+        → frame_pointer this ≤ address
+        → s.bytes address ≡ this.start.cpu.bytes address
+    pub has_locals : (index : ℕ) (value : Value)
+        → index < count
+        → IsEarly index
+        → get_elem? this.site.arguments index ≡ some value
+        → locals index ≡ some value
+    pub spilled : (index : ℕ) (home : Home)
+        → index < count
+        → index < 6
+        → this.plan.home index ≡ some home
+        → is_word home.type ≡ false
+        → load 8 (frame_pointer this - spare_depth index) s.bytes
+          ≡ argument_word this.host.setting (entry_core this) index
+
+  abbrev pub no_locals : Locals
+  no_locals _ = none
+
+  abbrev pub Passes : (test : Bool) → Value → (index : ℕ) → Type 0
+  Passes test value index =
+      HasArgument this.host.setting (entry_core this) (encoding_in this this.start.memory)
+        (is_private this.host.setting this.start.memory) this.site.arguments
+        (cond test in_word by_address) value index
+
+  -- One argument, its home, and how it is passed
+  pub record Arrives (index : ℕ) (home : Home) : Type 0 where
+    pub value : Value
+    pub type : Ty
+    pub is_value : get_elem? this.site.arguments index ≡ some value
+    pub is_of : IsOf this.context.declarations value home.type
+    pub passes : Passes (is_word home.type) value index
+    pub has_type_listed : get_elem? (local_types this.f) index ≡ some type
+    pub is_typed : has_type this.context value type ≡ true
+    pub is_home : this.plan.home index ≡ some home
+
+  abbrev pub in_home : {index : ℕ} {home : Home} (it : Arrives index home) (bytes : ℕ → ℕ)
+      → Holds this.context.declarations (encoding_in this this.start.memory) it.value
+          (bytes_from (home_address this home) bytes)
+      → HasValue this this.start.memory bytes index it.value
+  in_home {home} it _ holds = record {
+    type = it.type;
+    home = home;
+    has_type_listed = it.has_type_listed;
+    is_home = it.is_home;
+    is_typed = it.is_typed;
+    holds = holds;
+  }
+
+  pub in_context : {value : Value} {actual : ℕ → ℕ}
+      → Holds this.host.setting.program.declarations (encoding_in this this.start.memory) value
+          actual
+      → Holds this.context.declarations (encoding_in this this.start.memory) value actual
+  in_context {value} {actual} =
+      subst (λ own. Holds own (encoding_in this this.start.memory) value actual)
+        (sym this.same_declarations)
+
+  pub arrives :
+      have_types this.context this.site.arguments this.f.parameters ≡ true
+      → (index : ℕ) (home : Home)
+      → index < length this.f.parameters
+      → this.plan.home index ≡ some home
+      → Arrives index home
+  arrives typed index home inside is_home =
+      let (value, ty, found, listed, is_typed) =
+        typed_at this.context this.site.arguments this.f.parameters this.f.variables index typed
+          inside in
+      let (own, _, is_own, is_concrete, _, _, _, _) = this.is_planned.is_home index home is_home in
+      let is_of =
+        is_of_type this.context value ty home.type
+          (rw (some-injective ty own (sym listed ∙ is_own)) is_concrete) is_typed in
+      record {
+        value = value;
+        type = ty;
+        is_value = found;
+        is_of = is_of;
+        passes =
+            subst
+              (λ passing.
+                HasArgument this.host.setting (entry_core this)
+                  (encoding_in this this.start.memory)
+                  (is_private this.host.setting this.start.memory) this.site.arguments passing value
+                  index)
+              (same_passing this.context.declarations value home.type is_of ∙ passing_of home.type)
+              (subst
+                (λ n.
+                  HasArgument this.host.setting (entry_core this)
+                    (encoding_in this this.start.memory)
+                    (is_private this.host.setting this.start.memory) this.site.arguments
+                    (word_passing (type_of value)) value n)
+                {x = 0 + index} (omega only)
+                (argument_at this.host.setting (entry_core this) _ _ this.site.arguments
+                  this.site.arguments 0 index value this.is_entry.is_call.passes.has_arguments
+                  found));
+        has_type_listed = listed;
+        is_typed = is_typed;
+        is_home = is_home;
+      }
+
+  pub is_free : (address : ℕ)
+      → (this.host.setting.stack.start ≤ address) × (address < arguments_top this)
+      → is_private this.host.setting this.start.memory address ≡ true
+  is_free address inside =
+      is_spill
+        (frame_at_start {start = the_start this} {Describes = Described this}
+          this.is_entry.is_call.in_sync)
+        this.is_valid address inside.1 (grind_qf only (inside, (is_ordered this).is_inside))
+        λ _ _ never. absurd (cc only never)
+
+  -- The prologue has stored only where the result goes.
+  opens : (bytes : ℕ → ℕ)
+      → ((address : ℕ)
+          → (address + result_depth < frame_pointer this) ⊎ (frame_pointer this ≤ address)
+          → bytes address ≡ this.start.cpu.bytes address)
+      → load 8 (frame_pointer this - result_depth) bytes ≡ (entry_core this).register 7
+      → IsFrame this (outermost this) no_locals this.start.memory bytes
+  opens bytes keeps has_result =
+      let order = is_ordered this in
+      let first =
+        frame_at_start {start = the_start this} {Describes = Described this}
+          this.is_entry.is_call.in_sync in
+      record {
+        is_laid_out = record {
+          in_frame = record {
+            agree = λ id block address found has.
+                let cases : ((address + result_depth < frame_pointer this)
+                      ⊎ (frame_pointer this ≤ address))
+                    ⊎ ((this.host.setting.stack.start ≤ address)
+                      × (address < arguments_top this)) =
+                  omega only (order.has_reserve, order.has_frame, order.has_return, order.has_plan) in
+                elim cases [
+                  | inl outside ↦ rw (keeps address outside) (first.agree id block address found has)
+                  | inr inside ↦ absurd (
+                      grind_qf only (is_free address inside,
+                        any_at (has_byte address) this.start.memory id block found has))
+                ];
+            grows = first.grows;
+            blocks = first.blocks;
+            are_new = first.are_new;
+            keeps_callers = λ address above _.
+                keeps address (inr (omega only (above, order.has_return)));
+          };
+          has_result_address = has_result;
+        };
+        has_values = λ _ _ never. absurd (cc only never);
+      }
+
+  mod _ {goal : Goal (runner_of this.host)} {thread : Thread} where
+    abbrev Reaching : (pc : ℕ) → Core → Type 0
+    Reaching = From goal (world_on this this.start.frames thread first_heap)
+
+    pub saves : (depth r from : ℕ) (s : Core)
+        → At linked.text (I.store Bits64 (under I.frame depth) r) from
+        → s.register 9 ≡ frame_pointer this
+        → (8 ≤ depth) × (depth ≤ this.plan.homes_end) × (r < 16)
+        → (s.register r < 2 ^ 64
+            → Reaching
+                (past (I.store Bits64 (under I.frame depth) r) from)
+                (set_bytes 8 (frame_pointer this - depth) (s.register r) s))
+        → Reaching from s
+    saves depth r from s code is_pointer inside rest = assume_words λ words.
+        let order = is_ordered this in
+        let is_there : wrap (s.register 9 + (2 ^ 64 - depth)) ≡ frame_pointer this - depth =
+          omega only (is_pointer, inside, order.has_plan, order.has_frame, order.is_low) in
+        step_store Bits64 (under I.frame depth) r code (omega only inside)
+          (rw is_there λ a low high.
+            let is_hidden = is_free a (
+              omega only (low, high, inside, order.has_reserve, order.has_frame, order.has_return,
+                order.has_plan)) in
+            grind_qf only is_hidden)
+          (rw is_there (rest (words.register r)))
+
+    pub runs_opening : (from : ℕ) (s : Core)
+        → At linked.text (I.store Bits64 (under I.frame result_depth) 7) from
+        → ((r : ℕ) → 0 < r → s.register r ≡ (entry_core this).register r)
+        → s.calls ≡ (entry_core this).calls
+        → s.bytes ≡ this.start.cpu.bytes
+        → ((t : Core)
+            → IsOpen 0 no_locals t
+            → Reaching (past (I.store Bits64 (under I.frame result_depth) 7) from) t)
+        → Reaching from s
+    runs_opening from s code registers calls bytes rest =
+        let order = is_ordered this in
+        let pointer = registers 9 omega in
+        let place = frame_pointer this - result_depth in
+        saves result_depth 7 from s code pointer (omega only order.has_plan) λ is_word.
+          let new = stored 8 place (s.register 7) s.bytes in
+          let keeps : (address : ℕ)
+              → (address + result_depth < frame_pointer this) ⊎ (frame_pointer this ≤ address)
+              → new address ≡ this.start.cpu.bytes address =
+            λ address outside.
+              stored_elsewhere 8 place (s.register 7) s.bytes address
+                (omega only (outside, order.has_plan, order.has_frame))
+              ∙ λ i. bytes i address in
+          rest _ (record {
+            registers = record { pointer = pointer; calls = calls };
+            keeps_incoming = λ r inside. registers r inside.0;
+            frame = opens new keeps
+                (omega only
+                  (load-stored 8 place (s.register 7) s.bytes, is_word, registers 7 omega));
+            keeps_callers = λ address above. keeps address (inr above);
+            has_locals = λ _ _ never. absurd (omega only never);
+            spilled = λ _ _ never. absurd (omega only never);
+          })
+
+    mod _ (typed : have_types this.context this.site.arguments this.f.parameters ≡ true)
+        (index : ℕ) (home : Home) (inside : index < length this.f.parameters)
+        (is_home : this.plan.home index ≡ some home) (locals : Locals) (s : Core)
+        (now : IsOpen index locals s) where
+      -- It came on the stack.
+      keeps_late : (6 ≤ index) → IsOpen (suc index) locals s
+      keeps_late late = record {
+        registers = now.registers;
+        keeps_incoming = now.keeps_incoming;
+        frame = now.frame;
+        keeps_callers = now.keeps_callers;
+        has_locals = λ other value before early.
+            now.has_locals other value (omega only (before, early.0, late)) early;
+        spilled = λ other own before early.
+            now.spilled other own (omega only (before, early, late)) early;
+      }
+
+      -- Where the first registers' words are
+      is_incoming : index < 6 → s.register (suc index)
+          ≡ argument_word this.host.setting (entry_core this) index
+      is_incoming early =
+          let test : ltb index 6 ≡ true = grind_qf only early in
+          now.keeps_incoming (suc index) (omega only early) ∙ rw test refl
+
+      keeps_address : index < 6
+          → is_word home.type ≡ false
+          → s.register (suc index) < 2 ^ 64
+          → IsOpen (suc index) locals
+              (set_bytes 8 (frame_pointer this - spare_depth index) (s.register (suc index)) s)
+      keeps_address early is is_small =
+          let order = is_ordered this in
+          let place = frame_pointer this - spare_depth index in
+          let word = s.register (suc index) in
+          let new = stored 8 place word s.bytes in
+          let same = λ (address : ℕ) (apart : (address < place) ⊎ (place + 8 ≤ address)).
+            stored_elsewhere 8 place word s.bytes address apart in
+          record {
+            registers = record { pointer = now.registers.pointer; calls = now.registers.calls };
+            keeps_incoming = now.keeps_incoming;
+            frame = with_scratch now.frame this.is_valid new λ a.
+                let cases : ((a < place) ⊎ (place + 8 ≤ a))
+                    ⊎ ((frame_pointer this ≤ a + first_home)
+                      × (a + result_depth < frame_pointer this)) =
+                  omega only (early, order.has_plan, order.has_frame) in
+                elim cases [
+                  | inl apart ↦ inl (same a apart)
+                  | inr is_spare ↦ inr (inr is_spare)
+                ];
+            keeps_callers = λ a above.
+                same a (inr (omega only (above, early, order.has_plan, order.has_frame)))
+                ∙ now.keeps_callers a above;
+            has_locals = λ other value before is_early.
+                let cases : (other < index) ⊎ (other ≡ index) = omega only before in
+                elim cases [
+                  | inl earlier ↦ now.has_locals other value earlier is_early
+                  | inr is_this ↦
+                      absurd (cc only (is, is_early.1 home (ap this.plan.home is_this ∙ is_home)))
+                ];
+            spilled = λ other own before is_early has_home is_address.
+                let cases : (other < index) ⊎ (other ≡ index) = omega only before in
+                elim cases [
+                  | inl earlier ↦
+                      same_load 8 _ new s.bytes
+                        (λ a low high.
+                          same a (omega only
+                            (low, high, earlier, early, order.has_plan, order.has_frame)))
+                      ∙ now.spilled other own earlier is_early has_home is_address
+                  | inr is_this ↦ rw is_this (
+                      omega only (load-stored 8 place word s.bytes, is_small, is_incoming early))
+                ];
+          }
+
+      -- The word is in its home, which may be empty.
+      has_word : (new : ℕ → ℕ)
+          → index < 6
+          → is_word home.type ≡ true
+          → ((a : ℕ)
+              → (a < home_address this home) ⊎ (home_address this home + padded home.size ≤ a)
+              → new a ≡ s.bytes a)
+          → ((i : ℕ)
+              → i < home.size
+              → new (home_address this home + i) ≡ word_bytes (s.register (suc index)) i)
+          → (locals_after : Locals) × IsOpen (suc index) locals_after (record s { bytes = new })
+      has_word new early is keeps has =
+          let order = is_ordered this in
+          let facts = home_facts this index home is_home in
+          let it = arrives typed index home inside is_home in
+          let sized = size_of_value this.context.declarations it.value _ _ it.is_of facts.has_size in
+          let test : ltb index 6 ≡ true = grind_qf only early in
+          let holds : Holds this.context.declarations (encoding_in this this.start.memory) it.value
+              (word_bytes (s.register (suc index))) =
+            in_context (rw (is_incoming early) (rw is at it.passes)) in
+          (update locals index it.value,
+            record {
+              registers = record { pointer = now.registers.pointer; calls = now.registers.calls };
+              keeps_incoming = now.keeps_incoming;
+              frame =
+                  with_value now.frame this.is_valid index it.value new
+                    (in_home it new (holds_moves _ holds λ i within. has i (omega only (within, sized))))
+                    λ a.
+                      let cases : ((a < home_address this home)
+                            ⊎ (home_address this home + padded home.size ≤ a))
+                          ⊎ ((home_address this home ≤ a)
+                            × (a < home_address this home + padded home.size)) =
+                        omega only in
+                      elim cases [ inl apart ↦ inl (keeps a apart) | inr own ↦ inr (inl own) ];
+              keeps_callers = λ a above.
+                  keeps a (inr (omega only (above, facts.is_inside))) ∙ now.keeps_callers a above;
+              has_locals = λ other value before is_early found.
+                  by_equality other index
+                    (λ is_this.
+                      let same : eqb other index ≡ true = grind_qf only is_this in
+                      let is_value : some it.value ≡ some value =
+                        sym it.is_value ∙ ap (get_elem? this.site.arguments) (sym is_this) ∙ found in
+                      rw same is_value)
+                    λ differs.
+                      let not_same : eqb other index ≡ false = grind_qf only differs in
+                      rw not_same (
+                        now.has_locals other value (omega only (before, differs)) is_early found);
+              spilled = λ other own before is_early has_home is_address.
+                  let cases : (other < index) ⊎ (other ≡ index) = omega only before in
+                  elim cases [
+                    | inl earlier ↦
+                        same_load 8 _ new s.bytes
+                          (λ a low high.
+                            keeps a (inr (
+                              omega only (low, high, is_early, facts.is_inside, order.has_plan,
+                                order.has_frame))))
+                        ∙ now.spilled other own earlier is_early has_home is_address
+                    | inr is_this ↦
+                        let same : home ≡ own =
+                          some-injective home own (sym is_home ∙ ap this.plan.home (sym is_this)
+                            ∙ has_home) in
+                        absurd (cc only (ap (λ (it : Home). is_word it.type) same, is_address, is))
+                  ];
+            })
+
+      abbrev stores : (room : ℕ) → Code
+      stores room = elim room [
+        | zero ↦ nothing
+        | suc _ ↦ I.store Bits64 (under I.frame home.depth) (suc index)
+      ]
+
+      pub keeps_one : (from : ℕ)
+          → At linked.text (keep index home) from
+          → ((t : Core) (locals_after : Locals)
+              → IsOpen (suc index) locals_after t
+              → Reaching (past (keep index home) from) t)
+          → Reaching from s
+      unfolding keep
+      keeps_one from code rest =
+          by_test (ltb index 6)
+            (λ is.
+              let early : index < 6 = grind_qf only is in
+              by_test (is_word home.type)
+                (λ word. by_size home.size refl early word (rw (is, word) at code) (rw (is, word) at rest))
+                λ address.
+                  let order = is_ordered this in
+                  saves (spare_depth index) (suc index) from s (rw (is, address) at code)
+                    now.registers.pointer (omega only (early, order.has_plan))
+                    λ is_small. rw (is, address) at rest _ _ (keeps_address early address is_small))
+            λ is_not.
+              same_address (rw is_not (omega only size_of-nothing))
+                (rest s _ (keeps_late (grind_qf only is_not)))
+        where
+          by_size : (room : ℕ)
+              → home.size ≡ room
+              → index < 6
+              → is_word home.type ≡ true
+              → At linked.text (stores home.size) from
+              → ((t : Core) (locals_after : Locals)
+                  → IsOpen (suc index) locals_after t
+                  → Reaching (past (stores home.size) from) t)
+              → Reaching from s
+          by_size zero is_empty early word _ next =
+              let (_, opened) =
+                has_word s.bytes early word (λ _ _. refl) λ i within.
+                  absurd (omega only (within, is_empty)) in
+              same_address (rw is_empty (omega only size_of-nothing)) (next s _ opened)
+          by_size (suc less) is_room early word code_here next =
+              let facts = home_facts this index home is_home in
+              let is_for_x86 : this.context.declarations.target ≡ x86_64 =
+                rw this.same_declarations this.host.is_for_x86 in
+              let is_small =
+                word_is_small this.context.declarations is_for_x86 home.type home.size word
+                  facts.has_size in
+              let place = home_address this home in
+              let value = s.register (suc index) in
+              saves home.depth (suc index) from s (rw is_room at code_here) now.registers.pointer
+                (omega only (early, facts.is_inside))
+                λ _.
+                  let (_, opened) =
+                    has_word (stored 8 place value s.bytes) early word
+                      (λ a apart.
+                        stored_elsewhere 8 place value s.bytes a (omega only (apart, is_room)))
+                      λ i within.
+                        word_bytes-stored 8 place value i s.bytes (omega only (within, is_small)) in
+                  rw is_room at next _ _ opened
+
+    pub runs_keeps :
+        have_types this.context this.site.arguments this.f.parameters ≡ true
+        → (count from : ℕ) (code : Code) (s : Core)
+        → keep_all this.plan count ≡ some code
+        → count ≤ length this.f.parameters
+        → At linked.text code from
+        → IsOpen 0 no_locals s
+        → ((t : Core) (locals : Locals) → IsOpen count locals t → Reaching (past code from) t)
+        → Reaching from s
+    unfolding keep_all
+    runs_keeps _ zero from code s found _ _ opened rest =
+        same_address (rw (← some-injective nothing code found) (omega only size_of-nothing))
+          (rest s no_locals opened)
+    runs_keeps typed (suc index) from code s found inside at opened rest =
+        let (earlier, is_earlier, others) = bind_found (keep_all this.plan index) _ found in
+        let (home, is_home, same) = bind_found (this.plan.home index) _ others in
+        let is_code = some-injective (earlier ++ keep index home) code same in
+        let both : At linked.text (earlier ++ keep index home) from = rw is_code at in
+        runs_keeps typed index from earlier s is_earlier (omega only inside) (first_of both) opened
+          λ t locals now.
+            keeps_one typed index home inside is_home locals t now _ (rest_of both)
+              λ u later opened_after.
+                same_address (ap (λ it. past it from) (sym is_code) ∙ past-join _ _ from)
+                  (rest u later opened_after)

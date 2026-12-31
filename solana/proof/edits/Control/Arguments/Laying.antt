@@ -1,0 +1,60 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== 
+        ready.frame.is_laid_out.has_image it.can_run
+---- becomes
+        it.can_run
+==== The temporaries are among the function's spare words.
+                    (λ is. inr (inl (
+                        grind_qf only
+                          (is, order.has_reserve, order.has_frame, order.has_plan, scope.has_top))))
+---- becomes
+                    (λ is. inr (inr (grind_qf only (is, order.has_frame, order.has_plan))))
+==== 
+                (omega only (bounds, order.has_frame, order.has_plan))
+                (inl (omega only (bounds, is_deep, scope.has_top, order.has_frame, order.has_plan)))
+---- becomes
+                (inl (omega only (bounds, is_deep, scope.has_top, order.has_frame, order.has_plan)))
+                (inl (omega only (bounds, is_deep, scope.has_top, order.has_frame, order.has_plan)))
+==== The temporaries lie above the homes here, so they are left out.
+      (address : ℕ) → frame_pointer this ≤ address + this.plan.limit → new address ≡ old address
+---- becomes
+      (address : ℕ)
+      → frame_pointer this ≤ address + this.plan.limit
+      → address + first_home < frame_pointer this
+      → new address ≡ old address
+==== 
+      same_load 8 _ new old λ a low _. same a (omega only (low, inside, (is_ordered this).has_plan))
+---- becomes
+      let order = is_ordered this in
+      same_load 8 _ new old λ a low high.
+        same a (omega only (low, inside, order.has_plan))
+          (omega only (high, inside, order.has_plan, order.has_frame))
+==== 
+        × (address + padded (value_size this.context.declarations value) ≤ frame_pointer this)
+---- becomes
+        × (address + padded (value_size this.context.declarations value) + first_home
+            ≤ frame_pointer this)
+==== 
+    holds = holds_moves _ it.holds λ _ _. same _ (omega only it.is_inside);
+---- becomes
+    holds = holds_moves _ it.holds λ _ inside.
+        same _ (omega only it.is_inside) (omega only (it.is_inside, inside));
+==== 
+                      is_inside = omega only (bounds, sized, order.has_frame, order.has_plan);
+---- becomes
+                      is_inside = omega only (bounds, sized, is_deep, scope.has_top, order.has_frame,
+                          order.has_plan);
+==== 
+              (λ address above.
+                same address
+                  (grind_qf only (above, order.has_reserve, order.has_frame, order.has_plan)))
+---- becomes
+              (λ address above under.
+                same address (grind_qf only (under, order.has_frame, order.has_plan)))
+==== 
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+---- becomes
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+from Solana.Frames use first_home

@@ -1,0 +1,89 @@
+-- What the proofs of the kernel and of the programs around it both use
+use Rattle.kernel.specs as specs
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use SomeIf
+from Rattle.kernel.types use ledger-Standing, ledger-Collateral, ledger-Entry, ledger-Loan, ledger-Pool
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
+from lendhouse.Inv use accrued
+from lendhouse.Local use Loan
+from lendhouse.Spec use MAX-RESERVE, Pool, accruePool, savedAt
+from lendhouse.Standing use Standing, Trade, local-liquidate
+from lendhouse.Refusing use Allowed, gets, liquidate_asks
+from lendhouse.Lists use map_there, some_injective
+from native.List use get_elem?, length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub ok_same : {A E : Type 0} {a b : A} → ◌≡◌ {A = Result A E} (Ok a) (Ok b) → a ≡ b
+ok_same h = grind_qf
+
+pub some_same : {A : Type 0} {a b : A} → ◌≡◌ {A = Option A} (Some a) (Some b) → a ≡ b
+some_same h = grind_qf
+
+pub loan_at : (o : ℕ → specs.Outside) (ls : List ledger-Loan) (i : ℕ) (l : ledger-Loan)
+    → get_elem? ls i ≡ some l
+    → get_elem? (specs.loans o ls) i ≡ some (specs.loan (o i) l)
+loan_at o [] i l h = absurd grind
+loan_at o (x ∷ xs) zero l h = ap (λ y. some (specs.loan (o 0) y)) (some_injective h)
+loan_at o (x ∷ xs) (suc i) l h = loan_at (λ i. o (suc i)) xs i l h
+
+pub loan_back : (o : ℕ → specs.Outside) (ls : List ledger-Loan) (i : ℕ) (x : Loan)
+    → get_elem? (specs.loans o ls) i ≡ some x
+    → (l : ledger-Loan) × (get_elem? ls i ≡ some l) × (specs.loan (o i) l ≡ x)
+loan_back o [] i x h = absurd grind
+loan_back o (l ∷ ls) zero x h = (l, refl, some_injective h)
+loan_back o (l ∷ ls) (suc i) x h = loan_back (λ i. o (suc i)) ls i x h
+
+pub loans_length : (o : ℕ → specs.Outside) (ls : List ledger-Loan) → length (specs.loans o ls) ≡ length ls
+loans_length o [] = refl
+loans_length o (l ∷ ls) = ap suc (loans_length (λ i. o (suc i)) ls)
+
+pub checked : {r : Option ℕ} {Fits : Type 0} {v x : ℕ} → SomeIf r Fits v → r ≡ Some x → x ≡ v
+checked {r = Some y} h is = some_same (sym is) ∙ h.1
+checked {r = None} h is = absurd (grind_qf is)
+
+pub unchecked : {r : Option ℕ} {v most : ℕ} → SomeIf r (v < most) v → r ≡ None → most ≤ v
+unchecked {r = Some y} h is = absurd (grind_qf is)
+unchecked {r = None} h is = omega (h)
+
+pub asks : (o : ℕ → specs.Outside) (a : ledger-Standing) (owed held limit least : ℕ)
+    (d c : ledger-Entry) (l : ledger-Loan) (x : ledger-Collateral) {y : Standing × Trade}
+    → get_elem? a.portfolio.debts owed ≡ some d
+    → get_elem? a.portfolio.held held ≡ some c
+    → get_elem? a.loans owed ≡ some l
+    → get_elem? a.collateral held ≡ some x
+    → local-liquidate (specs.standing o a) owed held limit least ≡ some y
+    → Allowed (specs.standing o a) owed held limit least
+      (gets (specs.standing o a) owed limit (specs.entry d) (specs.entry c) (specs.loan (o owed) l) (specs.collateral x))
+      (specs.entry d) (specs.entry c) (specs.loan (o owed) l) (specs.collateral x)
+asks o a owed held limit least d c l x at-d at-c at-l at-x accepts =
+    liquidate_asks (specs.standing o a) owed held limit least (specs.entry d) (specs.entry c) (specs.loan (o owed) l)
+      (specs.collateral x) (map_there specs.entry a.portfolio.debts owed d at-d)
+      (map_there specs.entry a.portfolio.held held c at-c) (loan_at o a.loans owed l at-l)
+      (map_there specs.collateral a.collateral held x at-x) accepts
+
+kept_small : (now : ℕ) (b : Pool) → (accruePool now b).reserve ≤ MAX-RESERVE
+unfolding savedAt
+kept_small now b = omega
+
+-- Accrual keeps what the arithmetic relies on.
+pub accrued_sound : (now : ℕ) (b new : ledger-Pool)
+    → specs.Sound b
+    → specs.pool specs.nothing new ≡ accruePool now (specs.pool specs.nothing b)
+    → specs.Sound new
+accrued_sound now b new S is =
+    let A : _ = accrued true now (specs.pool specs.nothing b) in
+    let index : new.index ≡ (accruePool now (specs.pool specs.nothing b)).index = ap (λ (b : Pool). b.index) is in
+    record {
+      kink = rw (ap (λ (b : Pool). b.kink) is) S.kink;
+      cut = rw (ap (λ (b : Pool). b.cut) is) S.cut;
+      window = rw (ap (λ (b : Pool). b.window) is) S.window;
+      reserve = rw (ap (λ (b : Pool). b.reserve) is) (kept_small now (specs.pool specs.nothing b));
+      index =
+        rw index (le_trans S.index.0 (A.index-up S.index.1), A.to-max S.index.1);
+    }
+  where
+    le_trans : {a b c : ℕ} → a ≤ b → b ≤ c → a ≤ c
+    le_trans h h' = omega (h, h')

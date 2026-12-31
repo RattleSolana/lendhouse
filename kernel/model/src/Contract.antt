@@ -1,0 +1,638 @@
+-- The contract: what any program around the kernel must do. Nothing here is about a particular chain or program.
+--
+-- The kernel's functions, `local-supply` to `local-mark`, see only what a program passes to them. So their
+-- properties are those of the whole market only if the program does its part, which is what `Call` states, one
+-- line for each duty:
+--
+--   one book     it keeps one value of each listing, pool, portfolio and stake, and calls with that one
+--   all of it    it passes every collateral and every debt of the portfolio, each with its own listing or pool,
+--                with the quote of now, and accrued to now
+--   the result   it goes on only with what the kernel gave, so not at all if that is an error
+--   all stored   it stores everything that the kernel gave, and changes nothing else
+--   time         it never goes back
+--   settings     it changes them only by the kernel's functions for that, `Listing::reset` and `Pool::reset`
+--   the clock    the book's time is the time there is: `timely`, below
+--   the tokens   it holds what the kernel counts, in a vault for each purpose: `backed` and `apart`
+--
+-- `call_steps` proves that this is enough: such a call is one step of the kernel's model, or a change of its settings,
+-- and so has all that is proved of those. `step_calls` proves the converse, that the contract asks for no more than that.
+--
+-- It is about one market. That two markets of one program share no vault is the program's to prove besides.
+--
+-- What it can't say, because the kernel knows of no people: that whoever asks is the owner, that tokens go to whom they
+-- belong, that whoever paid gets it booked, and that quotes are true. Those stay with each program. One that takes a
+-- deposit and books nothing, or books a loan and pays nobody, keeps the contract, and robs its users.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Lists use some_injective
+from lendhouse.Spec use
+    Entry, Listing, ONE, Op, Pool, Portfolio, Quote, Stake, World, accrue, accruePool, amountIn, andThen, borrow,
+    ceilDiv, deposit, emptyPortfolio, holding, lend, liquidate, mark, only, owed-by, put, redeem, repay,
+    setPortfolio, step, sumOf, supply, takeOut, update, withdraw
+from lendhouse.Sums use get_set_same
+from lendhouse.Reach use Start
+from lendhouse.Health use Valid
+from lendhouse.Resets use Reset
+from lendhouse.Bounds use Live, live_inv, live_valid, next, start
+from lendhouse.Arith use ceilDiv_bounds
+from lendhouse.Inv use Inv, sumOf_put
+from lendhouse.Ops use bind_spec, guard_spec, put_spec, within
+from lendhouse.Untouched use find-entry
+from lendhouse.Local use Loan, Seen, collateral-of, loan-of
+from lendhouse.Standing use
+    Agrees, Borrowed, Shows, Standing, Trade, Withdrew, Wrote, borrow_local, deposit_local, liquidate_local,
+    live_known, local-borrow, local-deposit, local-liquidate, local-mark, local-redeem, local-repay, local-supply,
+    local-withdraw, mark_local, pools-of, redeem_local, repay_local, seen_at, seen_pools, supply_local,
+    withdraw_local, with-listing, with-paid, with-stake
+
+-- One call
+
+-- The pools that an operation on a portfolio is about: those that it owes
+abbrev pub now-owed : World → Portfolio → World
+now-owed w p = accrue (owed-by p) w
+
+-- And with the one that it is to borrow from
+abbrev pub now-borrowed : World → Portfolio → ℕ → World
+now-borrowed w p k = accrue (λ j. owed-by p j || only k j) w
+
+-- `a` is all that the kernel has to know of the portfolio at `i`: the one that the book has, and, for each entry that
+-- isn't free, its own listing, or its own pool with the interest until now. `w` is the book with that interest.
+pub record Passes (w : World) (i : ℕ) (a : Standing) : Type 0 where
+  pub portfolio : get_elem? w.portfolios i ≡ some a.portfolio
+  pub collateral : Seen (λ k. collateral-of w.now (w.listings k)) a.portfolio.held a.collateral
+  pub loans : Seen (λ k. loan-of w.now (w.pools k)) a.portfolio.debts a.loans
+
+-- The book goes from `w` to `w'`: it gets the portfolio that the kernel gave, and the pool of each debt in `es`.
+-- All else stays, but for the listings, about which each call says what they become.
+pub record Stores (w w' : World) (i : ℕ) (es : List Entry) (a' : Standing) : Type 0 where
+  pub portfolio : w'.portfolios ≡ set w.portfolios i a'.portfolio
+  pub pools : Seen w'.pools es (pools-of a'.loans)
+  pub other-pools : (k : ℕ) → sumOf (amountIn k) es ≡ 0 → w'.pools k ≡ w.pools k
+  pub stakes : w'.stakes ≡ w.stakes
+  pub time : w'.now ≡ w.now
+
+-- A call of each function of the kernel that changes a market, and what else happens to a book
+pub data Call (w w' : World) : Type 0 where
+  opens-portfolio :
+        w' ≡ record w { portfolios = w.portfolios ++ [ emptyPortfolio ] }
+      → Call w w'
+  opens-stake : (k : ℕ)
+      → w' ≡ record w { stakes = w.stakes ++ [ record { pool = k; shares = 0 } ] }
+      → Call w w'
+  -- Supplies `amount` atoms for the stake at `i`, which gets `minted` shares
+  supplies : (i amount least minted : ℕ) (s : Stake) (b : Pool)
+      → get_elem? w.stakes i ≡ some s
+      → local-supply (accruePool w.now (w.pools s.pool)) amount least ≡ some (b, minted)
+      → w' ≡ with-stake w i s b (s.shares + minted)
+      → Call w w'
+  -- Takes back `atoms` for `shares`
+  redeems : (i shares least atoms : ℕ) (s : Stake) (b : Pool)
+      → get_elem? w.stakes i ≡ some s
+      → local-redeem (accruePool w.now (w.pools s.pool)) s.shares shares least ≡ some (b, atoms)
+      → w' ≡ with-stake w i s b (s.shares - shares)
+      → Call w w'
+  deposits : (i slot k amount : ℕ) (p p' : Portfolio) (l : Listing)
+      → get_elem? w.portfolios i ≡ some p
+      → local-deposit p (w.listings k) slot k amount ≡ some (p', l)
+      → w' ≡ with-listing w i k (p', l)
+      → Call w w'
+  -- Pays `cost` atoms, which are at most `limit`
+  repays : (i slot limit cost : ℕ) (p p' : Portfolio) (e : Entry) (b : Pool)
+      → get_elem? w.portfolios i ≡ some p
+      → get_elem? p.debts slot ≡ some e
+      → local-repay p (accruePool w.now (w.pools e.asset)) slot limit ≡ some ((p', b), cost)
+      → w' ≡ with-paid w i e.asset (p', b)
+      → Call w w'
+  withdraws : (i slot amount : ℕ) (a a' : Standing) (e : Entry)
+      → Passes (now-owed w a.portfolio) i a
+      → local-withdraw a slot amount ≡ some a'
+      → Stores w w' i a.portfolio.debts a'
+      → get_elem? a.portfolio.held slot ≡ some e
+      → w'.listings ≡ (takeOut w e amount).listings
+      → Call w w'
+  borrows : (i slot k amount : ℕ) (a a' : Standing)
+      → Passes (now-borrowed w a.portfolio k) i a
+      → get_elem? a.loans slot ≡ some (loan-of w.now (accruePool w.now (w.pools k)))
+      → local-borrow a slot k amount ≡ some a'
+      → Stores w w' i a'.portfolio.debts a'
+      → w'.listings ≡ w.listings
+      → Call w w'
+  -- Pays `t.cost` into the debt at `dslot`, and gets `t.seized` of the collateral at `cslot`
+  liquidates : (i dslot cslot limit least : ℕ) (a a' : Standing) (t : Trade) (e : Entry)
+      → Passes (now-owed w a.portfolio) i a
+      → local-liquidate a dslot cslot limit least ≡ some (a', t)
+      → Stores w w' i a.portfolio.debts a'
+      → get_elem? a.portfolio.held cslot ≡ some e
+      → w'.listings ≡ (takeOut w e t.seized).listings
+      → Call w w'
+  marks : (i : ℕ) (flag : Bool) (a a' : Standing)
+      → Passes (now-owed w a.portfolio) i a
+      → local-mark a flag ≡ some a'
+      → Stores w w' i a.portfolio.debts a'
+      → w'.listings ≡ w.listings
+      → Call w w'
+  -- Prices may be any at all: what is proved holds for false ones too.
+  quotes-listing : (k : ℕ) (q : Quote)
+      → w' ≡ record w { listings = update w.listings k (record (w.listings k) { quote = q }) }
+      → Call w w'
+  quotes-pool : (k : ℕ) (q : Quote)
+      → w' ≡ record w { pools = update w.pools k (record (w.pools k) { quote = q }) }
+      → Call w w'
+  waits : (t : ℕ) → w.now ≤ t → w' ≡ record w { now = t } → Call w w'
+  -- New settings. A program that never allows them has more: `step_settings` holds all along.
+  resets : Reset w w' → Call w w'
+  -- Tokens that nobody was asked for may be counted, but they change nothing else.
+  finds-collateral : (k amount : ℕ)
+      → w' ≡ record w {
+        listings = update w.listings k (record (w.listings k) { vault = (w.listings k).vault + amount });
+      }
+      → Call w w'
+  finds-cash : (k amount : ℕ)
+      → w' ≡ record w {
+        pools = update w.pools k (record (w.pools k) { vault = (w.pools k).vault + amount });
+      }
+      → Call w w'
+
+-- The contract
+
+-- What tokens are kept for: the collateral of a listing, or the cash of a pool, each by its number
+pub data Purpose : Type 0 where
+  for-collateral : ℕ → Purpose
+  for-cash : ℕ → Purpose
+
+-- The tokens that the book counts for it
+unfoldable pub counted : World → Purpose → ℕ
+counted w (for-collateral k) = (w.listings k).vault
+counted w (for-cash k) = (w.pools k).vault
+
+-- Any program, on any chain. **All of this is part of what is claimed when a program is said to be faithful**, so whoever
+-- relies on that has to read it: that `Begins` and `Next` are all that can happen, and that `Book`, `now`, `Vault`,
+-- `KeptIn` and `holds` say what is really there. With a `Book` that has nothing to do with what is stored, any program is
+-- faithful, and it means nothing.
+pub record Program : Type 1 where
+  -- What it can store, how that begins, and what one transaction can make of it
+  pub State : Type 0
+  pub Begins : State → Type 0
+  pub Next : State → State → Type 0
+  -- The book that the stored numbers are
+  pub Book : State → World → Type 0
+  -- The time
+  pub now : State → ℕ
+  -- The places where it has tokens, what each is for, and how many are there
+  pub Vault : Type 0
+  pub KeptIn : State → Purpose → Vault → Type 0
+  pub holds : State → Vault → ℕ
+  -- What it takes for granted of its chain to tell its vaults apart, such as that no two derived addresses are the same
+  pub Granted : State → Type 0
+
+pub data Calls : World → World → Type 0 where
+  done : {w : World} → Calls w w
+  and : {w w' w'' : World} → Calls w w' → Call w' w'' → Calls w w''
+
+pub record Faithful (P : Program) : Type 1 where
+  -- A market begins empty, with valid settings.
+  pub begins : {s : P.State} → P.Begins s → (w : World) × P.Book s w × Start w × Valid w
+  -- Each transaction makes calls that do their part, and stores the book that they leave.
+  pub calls : {s s' : P.State} {w : World} → P.Book s w → P.Next s s' → (w' : World) × P.Book s' w' × Calls w w'
+  -- The time of the book is the time there is.
+  pub timely : {s : P.State} {w : World} → P.Book s w → w.now ≡ P.now s
+  -- It holds the tokens that the book counts for each purpose,
+  pub backed : {s : P.State} {w : World}
+      → P.Book s w
+      → (p : Purpose)
+      → (counted w p ≡ 0) ⊎ ((v : P.Vault) × P.KeptIn s p v × (counted w p ≤ P.holds s v))
+  -- and none of them for two purposes, not even where both are the same token.
+  pub apart : {s : P.State} {w : World}
+      → P.Book s w
+      → P.Granted s
+      → (p q : Purpose) (v : P.Vault)
+      → P.KeptIn s p v
+      → P.KeptIn s q v
+      → p ≡ q
+
+-- All that a program can get to
+pub data Reached (P : Program) : P.State → Type 0 where
+  first : {s : P.State} → P.Begins s → Reached P s
+  then : {s s' : P.State} → Reached P s → P.Next s s' → Reached P s'
+
+-- Books that agree
+
+same_world : {w w' : World}
+    → w.listings ≡ w'.listings
+    → ((k : ℕ) → w.pools k ≡ w'.pools k)
+    → w.portfolios ≡ w'.portfolios
+    → w.stakes ≡ w'.stakes
+    → w.now ≡ w'.now
+    → w ≡ w'
+same_world l b p s n = λ i. record {
+  listings = l i;
+  pools = fun_ext b i;
+  portfolios = p i;
+  stakes = s i;
+  now = n i;
+}
+
+-- The program and the model store the same.
+stored_same : {w v w' : World} {i : ℕ} {es : List Entry} {a' : Standing}
+    → Stores w v i es a'
+    → Stores w w' i es a'
+    → v.listings ≡ w'.listings
+    → v ≡ w'
+stored_same {w} {v} {w'} {es = es} {a'} V W listings =
+    same_world listings (λ k. pool k (eqb (sumOf (amountIn k) es) 0) refl)
+      (V.portfolio ∙ sym W.portfolio) (V.stakes ∙ sym W.stakes) (V.time ∙ sym W.time)
+  where
+    pool : (k : ℕ) (c : Bool) → eqb (sumOf (amountIn k) es) 0 ≡ c → v.pools k ≡ w'.pools k
+    pool k true h = let z : sumOf (amountIn k) es ≡ 0 = grind_qf in V.other-pools k z ∙ sym (W.other-pools k z)
+    pool k false h =
+        let (n, e, at, more, is) = find-entry k es grind_qf in
+        subst (λ j. v.pools j ≡ w'.pools j) is
+          (some_injective
+            (sym (seen_at es (pools-of a'.loans) n e V.pools at more) ∙ seen_at es (pools-of a'.loans) n e W.pools at more))
+
+unowed : (w : World) (p : Portfolio) (k : ℕ) → sumOf (amountIn k) p.debts ≡ 0 → (now-owed w p).pools k ≡ w.pools k
+unowed w p k z = rw z refl
+
+wrote_stores : {w w' : World} {i : ℕ} {a a' : Standing}
+    → Wrote (now-owed w a.portfolio) w' i a.portfolio.debts a'
+    → Stores w w' i a.portfolio.debts a'
+wrote_stores {w} {a = a} W = record {
+  portfolio = W.portfolios;
+  pools = W.pools;
+  other-pools = λ k z. W.others k z ∙ unowed w a.portfolio k z;
+  stakes = W.stakes;
+  time = W.now;
+}
+
+withdraw_debts : {a a' : Standing} (n amount : ℕ)
+    → local-withdraw a n amount ≡ some a'
+    → a'.portfolio.debts ≡ a.portfolio.debts
+unfolding local-withdraw
+withdraw_debts {a} n amount h =
+    let e = bind_spec (get_elem? a.portfolio.held n) _ h in
+    sym (ap (λ x. x.portfolio.debts) (some_injective (guard_spec _ e.2).1))
+
+withdrew_stores : {w w' : World} {i n amount : ℕ} {a a' : Standing}
+    → a'.portfolio.debts ≡ a.portfolio.debts
+    → Withdrew (now-owed w a.portfolio) w' i n amount a a'
+    → Stores w w' i a.portfolio.debts a'
+withdrew_stores {w} {w'} {a = a} {a'} same D = record {
+  portfolio = ap (λ x. x.portfolios) D.result;
+  pools = subst (λ es. Seen w'.pools es (pools-of a'.loans)) same (seen_pools w' a'.portfolio.debts a'.loans D.seen.1);
+  other-pools = λ k z. ap (λ x. x.pools k) D.result ∙ unowed w a.portfolio k z;
+  stakes = ap (λ x. x.stakes) D.result;
+  time = ap (λ x. x.now) D.result;
+}
+
+borrow_debts : {a a' : Standing} (slot k amount : ℕ)
+    → local-borrow a slot k amount ≡ some a'
+    → (l : Loan)
+      × (get_elem? a.loans slot ≡ some l)
+      × (put a.portfolio.debts slot k (ceilDiv (amount * ONE) l.pool.index) ≡ some a'.portfolio.debts)
+      × (0 < amount)
+unfolding local-borrow
+borrow_debts {a} slot k amount h =
+    let l = bind_spec (get_elem? a.loans slot) _ h in
+    let d = bind_spec (put a.portfolio.debts slot k _) _ l.2 in
+    let e = bind_spec (get_elem? d.0 slot) _ d.2 in
+    let g = guard_spec _ e.2 in
+    (l.0, l.1, d.1 ∙ ap some (ap (λ x. x.portfolio.debts) (some_injective g.1)), grind_qf g.0)
+
+borrowed_stores : {w w' : World} {i slot k amount : ℕ} {a a' : Standing}
+    → Inv (now-borrowed w a.portfolio k)
+    → get_elem? a.loans slot ≡ some (loan-of w.now ((now-borrowed w a.portfolio k).pools k))
+    → local-borrow a slot k amount ≡ some a'
+    → Borrowed (now-borrowed w a.portfolio k) w' i slot k amount a a'
+    → Stores w w' i a'.portfolio.debts a'
+borrowed_stores {w} {w'} {i} {slot = slot} {k} {amount} {a} {a'} I named run B = record {
+  portfolio = ap (λ x. x.portfolios) B.result;
+  pools = seen_pools w' a'.portfolio.debts a'.loans B.seen.1;
+  other-pools = λ j z. ap (λ x. x.pools j) B.result ∙ other j z (eqb j k) refl;
+  stakes = ap (λ x. x.stakes) B.result;
+  time = ap (λ x. x.now) B.result;
+}
+  where
+    w1 : World
+    w1 = now-borrowed w a.portfolio k
+
+    shares : ℕ
+    shares = ceilDiv (amount * ONE) (w1.pools k).index
+
+    D : (l : Loan)
+        × (get_elem? a.loans slot ≡ some l)
+        × (put a.portfolio.debts slot k (ceilDiv (amount * ONE) l.pool.index) ≡ some a'.portfolio.debts)
+        × (0 < amount)
+    D = borrow_debts slot k amount run
+
+    index : D.0.pool.index ≡ (w1.pools k).index
+    index = ap (λ (l : Loan). l.pool.index) (some_injective (sym D.1 ∙ named))
+
+    sums : (j : ℕ)
+        → sumOf (amountIn j) a'.portfolio.debts ≡ sumOf (amountIn j) a.portfolio.debts + cond (eqb j k) shares 0
+    sums j = sumOf_put j (put_spec _ _ _ _ (subst (λ x. put a.portfolio.debts slot k (ceilDiv (amount * ONE) x) ≡ some a'.portfolio.debts) index D.2))
+
+    some-shares : 0 < shares
+    some-shares = go shares (ceilDiv_bounds (amount * ONE) (w1.pools k).index (omega (I.from-one k))).0
+      where
+        go : (n : ℕ) → amount * ONE ≤ n * (w1.pools k).index → 0 < n
+        go zero h = absurd (omega (h, D.3))
+        go (suc n) h = omega
+
+    other : (j : ℕ)
+        → sumOf (amountIn j) a'.portfolio.debts ≡ 0
+        → (c : Bool)
+        → eqb j k ≡ c
+        → (setPortfolio (lend w1 k amount shares) i a'.portfolio).pools j ≡ w.pools j
+    other j z true h =
+        let all : 0 ≡ sumOf (amountIn j) a.portfolio.debts + shares =
+          sym z ∙ sums j ∙ ap (λ c. sumOf (amountIn j) a.portfolio.debts + cond c shares 0) h in
+        absurd (omega (all, some-shares))
+    other j z false h =
+        let none-of : sumOf (amountIn j) a.portfolio.debts ≡ 0 = omega (z, sums j) in
+        rw (h, none-of) refl
+
+-- A pool that is stored was accrued first, and what it was then doesn't matter.
+overwritten : (w : World) (k : ℕ) (b : Pool) (j : ℕ)
+    → update (accrue (only k) w).pools k b j ≡ update w.pools k b j
+overwritten w k b j = go (eqb j k)
+  where
+    go : (c : Bool) → cond c b (cond c (accruePool w.now (w.pools j)) (w.pools j)) ≡ cond c b (w.pools j)
+    go true = refl
+    go false = refl
+
+itself : (w : World) (k : ℕ) → (accrue (only k) w).pools k ≡ accruePool w.now (w.pools k)
+itself w k = let here : eqb k k ≡ true = grind_qf in rw here refl
+
+-- Enough: a call that does its part is a step of the kernel's model, or a change of its settings.
+agrees_some : {A B : Type 0} {R : A → B → Type 0} {x : Option A} {y : Option B} {a : A}
+    → Agrees R x y
+    → x ≡ some a
+    → (b : B) × (y ≡ some b) × R a b
+agrees_some {R = R} {y = some b} h e = (b, refl, subst (λ o. Agrees R o (some b)) e h)
+agrees_some {R = R} {y = none} h e = absurd (subst (λ o. Agrees R o none) e h)
+
+shown : {w : World} {i : ℕ} {a : Standing} → Passes w i a → Shows w i a
+shown P = record { at = P.portfolio; seen = (P.collateral, P.loans) }
+
+borrowed-pool : (w : World) (p : Portfolio) (k : ℕ) → (now-borrowed w p k).pools k ≡ accruePool w.now (w.pools k)
+borrowed-pool w p k = let here : eqb k k ≡ true = grind_qf in rw here (go (owed-by p k))
+  where
+    go : (c : Bool) → cond (c || true) (accruePool w.now (w.pools k)) (w.pools k) ≡ accruePool w.now (w.pools k)
+    go true = refl
+    go false = refl
+
+pub call_steps : {w w' : World} → Live w → Call w w' → ((op : Op) × (step op w ≡ some w')) ⊎ Reset w w'
+unfolding step
+call_steps L (resets r) = inr r
+call_steps L (opens-portfolio is) = inl (Op.open-portfolio, ap some (sym is))
+call_steps L (opens-stake k is) = inl (Op.open-stake k, ap some (sym is))
+call_steps {w} L (supplies i a least minted s b at run is) =
+    let (v, does, same) = agrees_some {a = (b, minted)} (supply_local w i a least s at) (rw (itself w s.pool) run) in
+    inl (Op.supplies i a least,
+      does ∙ ap some (same ∙ same_world refl (overwritten w s.pool b) refl refl refl ∙ sym is))
+call_steps {w} L (redeems i n least atoms s b at run is) =
+    let (v, does, same) = agrees_some {a = (b, atoms)} (redeem_local w i n least s at) (rw (itself w s.pool) run) in
+    inl (Op.redeems i n least,
+      does ∙ ap some (same ∙ same_world refl (overwritten w s.pool b) refl refl refl ∙ sym is))
+call_steps {w} L (deposits i slot k a p p' l at run is) =
+    let (v, does, same) = agrees_some {a = (p', l)} (deposit_local w i slot k a p at) run in
+    inl (Op.deposits i slot k a, does ∙ ap some (same ∙ sym is))
+call_steps {w} L (repays i slot limit paid p p' e b at at-e run is) =
+    let (v, does, same) = agrees_some {a = ((p', b), paid)} (repay_local w i slot limit p e at at-e) (rw (itself w e.asset) run) in
+    inl (Op.repays i slot limit,
+      does ∙ ap some (same.0 ∙ same_world refl (overwritten w e.asset b) refl refl refl ∙ sym is))
+call_steps {w} L (withdraws i slot amount a a' e P run W at listings) =
+    let K = live_known (owed-by a.portfolio) i a.portfolio L P.portfolio in
+    let (v, does, D) = agrees_some (withdraw_local i slot amount K.ages (shown P)) run in
+    let is-e : D.e ≡ e = some_injective (sym D.at-e ∙ at) in
+    inl (Op.withdraws i slot amount,
+      does ∙ ap some
+        (stored_same (withdrew_stores (withdraw_debts slot amount run) D) W
+          (ap (λ x. x.listings) D.result ∙ ap (λ x. (takeOut w x amount).listings) is-e ∙ sym listings)))
+call_steps {w} L (borrows i slot k amount a a' P named run W listings) =
+    let K = live_known (λ j. owed-by a.portfolio j || only k j) i a.portfolio L P.portfolio in
+    let its : get_elem? a.loans slot ≡ some (loan-of w.now ((now-borrowed w a.portfolio k).pools k)) =
+      named ∙ ap (λ b. some (loan-of w.now b)) (sym (borrowed-pool w a.portfolio k)) in
+    let (v, does, D) = agrees_some (borrow_local i slot k amount K.ages (shown P) its) run in
+    inl (Op.borrows i slot k amount,
+      does ∙ ap some
+        (stored_same (borrowed_stores K.inv its run D) W (ap (λ x. x.listings) D.result ∙ sym listings)))
+call_steps {w} L (liquidates i dslot cslot limit least a a' t e P run W at listings) =
+    let K = live_known (owed-by a.portfolio) i a.portfolio L P.portfolio in
+    let (v, does, D) = agrees_some {a = (a', t)} (liquidate_local i dslot cslot limit least K.ages K.inv K.singles (shown P)) run in
+    let is-c : D.c ≡ e = some_injective (sym D.at-c ∙ at) in
+    inl (Op.liquidates i dslot cslot limit least,
+      does ∙ ap some
+        (stored_same (wrote_stores {a = a} D.wrote) W
+          (D.listings ∙ ap (λ x. (takeOut w x t.seized).listings) is-c ∙ sym listings)))
+call_steps {w} L (marks i flag a a' P run W listings) =
+    let K = live_known (owed-by a.portfolio) i a.portfolio L P.portfolio in
+    let (v, does, D) =
+      agrees_some (mark_local i flag K.ages (within K.inv P.portfolio) K.singles.debts (shown P)) run in
+    inl (Op.marks i flag, does ∙ ap some (stored_same (wrote_stores {a = a} D.0) W (D.1 ∙ sym listings)))
+call_steps L (quotes-listing k q is) = inl (Op.quote-listing k q, ap some (sym is))
+call_steps L (quotes-pool k q is) = inl (Op.quote-pool k q, ap some (sym is))
+call_steps {w} L (waits t up is) =
+    let yes : leb w.now t ≡ true = grind_qf up in
+    inl (Op.tick t, rw yes (ap some (sym is)))
+call_steps L (finds-collateral k a is) = inl (Op.donate-listing k a, ap some (sym is))
+call_steps L (finds-cash k a is) = inl (Op.donate-pool k a, ap some (sym is))
+
+-- No more than that: every step of the model is such a call, so a program that does what the kernel's functions say,
+-- in any way that it likes, keeps the contract.
+agrees_back : {A B : Type 0} {R : A → B → Type 0} {x : Option A} {y : Option B} {b : B}
+    → Agrees R x y
+    → y ≡ some b
+    → (a : A) × (x ≡ some a) × R a b
+agrees_back {R = R} {x = some a} h e = (a, refl, subst (λ o. Agrees R (some a) o) e h)
+agrees_back {R = R} {x = none} h e = absurd (subst (λ o. Agrees R none o) e h)
+
+-- What the kernel has to know of each entry
+abbrev look-up : {C : Type 0} → (ℕ → C) → List Entry → List C
+look-up f [] = []
+look-up f (e ∷ es) = f e.asset ∷ look-up f es
+
+looked_up : {C : Type 0} (f : ℕ → C) (es : List Entry) → Seen f es (look-up f es)
+looked_up f [] = tt
+looked_up f (e ∷ es) = (inr refl, looked_up f es)
+
+look_there : {C : Type 0} (f : ℕ → C) (es : List Entry) (n : ℕ) (e : Entry)
+    → get_elem? es n ≡ some e
+    → get_elem? (look-up f es) n ≡ some (f e.asset)
+look_there f [] n e h = grind
+look_there f (x ∷ xs) zero e h = ap (λ (y : Entry). some (f y.asset)) (some_injective h)
+look_there f (x ∷ xs) (suc n) e h = look_there f xs n e h
+
+abbrev standing : World → Portfolio → Standing
+standing w p = record {
+  portfolio = p;
+  collateral = look-up (λ k. collateral-of w.now (w.listings k)) p.held;
+  loans = look-up (λ k. loan-of w.now (w.pools k)) p.debts;
+}
+
+passes : (w : World) (i : ℕ) (p : Portfolio) → get_elem? w.portfolios i ≡ some p → Passes w i (standing w p)
+passes w i p at = record { portfolio = at; collateral = looked_up _ p.held; loans = looked_up _ p.debts }
+
+-- The place of a new loan is free, or of the same pool already.
+seen_named : {C : Type 0} (f : ℕ → C) (es : List Entry) (cs : List C) (slot k : ℕ) (e : Entry)
+    → Seen f es cs
+    → get_elem? es slot ≡ some e
+    → (eqb e.amount 0 ≡ true) ⊎ (e.asset ≡ k)
+    → Seen f es (set cs slot (f k))
+seen_named f [] cs slot k e s at free = grind
+seen_named f (x ∷ xs) [] slot k e s at free = absurd s
+seen_named f (x ∷ xs) (c ∷ cs) zero k e s at free =
+    let is : x ≡ e = some_injective at in
+    (elim free [
+      | inl z ↦ inl (ap (λ (y : Entry). y.amount) is ∙ grind_qf z)
+      | inr q ↦ inr (ap f (ap (λ (y : Entry). y.asset) is ∙ q))
+    ], s.1)
+seen_named f (x ∷ xs) (c ∷ cs) (suc slot) k e s at free = (s.0, seen_named f xs cs slot k e s.1 at free)
+
+-- The portfolio and the stake that an operation finds
+staker : (w : World) (i : ℕ) {f : Stake → Option World} {w' : World}
+    → andThen (get_elem? w.stakes i) f ≡ some w'
+    → (s : Stake) × (get_elem? w.stakes i ≡ some s)
+staker w i h = let b = bind_spec (get_elem? w.stakes i) _ h in (b.0, b.1)
+
+debtor : (w : World) (i : ℕ) {f : Portfolio → Option World} {w' : World}
+    → andThen (get_elem? w.portfolios i) f ≡ some w'
+    → (p : Portfolio) × (get_elem? w.portfolios i ≡ some p) × (f p ≡ some w')
+debtor w i h = let b = bind_spec (get_elem? w.portfolios i) _ h in (b.0, b.1, b.2)
+
+pub step_calls : {w w' : World} (op : Op) → Live w → step op w ≡ some w' → Call w w'
+unfolding step supply redeem deposit repay withdraw borrow liquidate mark
+step_calls Op.open-portfolio L h = opens-portfolio (sym (some_injective h))
+step_calls (Op.open-stake k) L h = opens-stake k (sym (some_injective h))
+step_calls {w} (Op.supplies i a least) L h =
+    let (s, at) = staker w i h in
+    let (r, run, same) = agrees_back (supply_local w i a least s at) h in
+    supplies i a least r.1 s r.0 at (rw (sym (itself w s.pool)) run)
+      (same ∙ same_world refl (overwritten w s.pool r.0) refl refl refl)
+step_calls {w} (Op.redeems i n least) L h =
+    let (s, at) = staker w i h in
+    let (r, run, same) = agrees_back (redeem_local w i n least s at) h in
+    redeems i n least r.1 s r.0 at (rw (sym (itself w s.pool)) run)
+      (same ∙ same_world refl (overwritten w s.pool r.0) refl refl refl)
+step_calls {w} (Op.deposits i slot k a) L h =
+    let (p, at, _) = debtor w i h in
+    let (r, run, same) = agrees_back (deposit_local w i slot k a p at) h in
+    deposits i slot k a p r.0 r.1 at run same
+step_calls {w} (Op.repays i slot limit) L h =
+    let (p, at, more) = debtor w i h in
+    let e = bind_spec (get_elem? p.debts slot) _ more in
+    let (r, run, same) = agrees_back (repay_local w i slot limit p e.0 at e.1) h in
+    repays i slot limit r.1 p r.0.0 e.0 r.0.1 at e.1 (rw (sym (itself w e.0.asset)) run)
+      (same.0 ∙ same_world refl (overwritten w e.0.asset r.0.1) refl refl refl)
+step_calls {w} (Op.withdraws i slot amount) L h =
+    let (p, at, _) = debtor w i h in
+    let K = live_known (owed-by p) i p L at in
+    let P : Passes (now-owed w p) i (standing (now-owed w p) p) = passes (now-owed w p) i p at in
+    let (a', run, D) = agrees_back (withdraw_local i slot amount K.ages (shown P)) h in
+    withdraws i slot amount _ a' D.e P run (withdrew_stores (withdraw_debts slot amount run) D) D.at-e
+      (ap (λ x. x.listings) D.result)
+step_calls {w} (Op.borrows i slot k amount) L h =
+    let (p, at, more) = debtor w i h in
+    let w1 : World = now-borrowed w p k in
+    let K = live_known (λ j. owed-by p j || only k j) i p L at in
+    let d = bind_spec (put p.debts slot k _) _ more in
+    let r = put_spec p.debts slot k _ d.1 in
+    let a : Standing = record (standing w1 p) { loans = set (standing w1 p).loans slot (loan-of w1.now (w1.pools k)) } in
+    let P : Passes w1 i a = record {
+      portfolio = at;
+      collateral = looked_up _ p.held;
+      loans = seen_named _ p.debts _ slot k r.here (looked_up _ p.debts) r.was-at r.same-asset;
+    } in
+    let its : get_elem? a.loans slot ≡ some (loan-of w1.now (w1.pools k)) =
+      get_set_same _ slot _ _ (look_there (λ j. loan-of w1.now (w1.pools j)) p.debts slot r.here r.was-at) in
+    let (a', run, D) = agrees_back (borrow_local i slot k amount K.ages (shown P) its) h in
+    borrows i slot k amount a a' P (its ∙ ap (λ b. some (loan-of w.now b)) (borrowed-pool w p k)) run
+      (borrowed_stores {a = a} K.inv its run D) (ap (λ x. x.listings) D.result)
+step_calls {w} (Op.liquidates i dslot cslot limit least) L h =
+    let (p, at, _) = debtor w i h in
+    let K = live_known (owed-by p) i p L at in
+    let P : Passes (now-owed w p) i (standing (now-owed w p) p) = passes (now-owed w p) i p at in
+    let (r, run, D) =
+      agrees_back (liquidate_local i dslot cslot limit least K.ages K.inv K.singles (shown P)) h in
+    liquidates i dslot cslot limit least _ r.0 r.1 D.c P run (wrote_stores {a = standing (now-owed w p) p} D.wrote) D.at-c D.listings
+step_calls {w} (Op.marks i flag) L h =
+    let (p, at, _) = debtor w i h in
+    let K = live_known (owed-by p) i p L at in
+    let P : Passes (now-owed w p) i (standing (now-owed w p) p) = passes (now-owed w p) i p at in
+    let (a', run, D) = agrees_back (mark_local i flag K.ages (within K.inv at) K.singles.debts (shown P)) h in
+    marks i flag _ a' P run (wrote_stores {a = standing (now-owed w p) p} D.0) D.1
+step_calls (Op.quote-listing k q) L h = quotes-listing k q (sym (some_injective h))
+step_calls (Op.quote-pool k q) L h = quotes-pool k q (sym (some_injective h))
+step_calls (Op.donate-listing k a) L h = finds-collateral k a (sym (some_injective h))
+step_calls (Op.donate-pool k a) L h = finds-cash k a (sym (some_injective h))
+step_calls (Op.tick t) L h = let g = guard_spec _ h in waits t (grind_qf g.0) (sym (some_injective g.1))
+
+-- Whole histories
+
+pub calls_live : {w w' : World} → Live w → Calls w w' → Live w'
+calls_live L done = L
+calls_live L (and before call) =
+    let L1 = calls_live L before in
+    elim (call_steps L1 call) [
+      | inl (op, does) ↦ next op L1 does
+      | inr r ↦ Live.resets L1 r
+    ]
+
+-- The tokens that belong to those who use the market: the sum of a listing's collateral over the portfolios, or a pool's
+-- cash
+unfoldable pub belongs : World → Purpose → ℕ
+belongs w (for-collateral k) = sumOf (holding k) w.portfolios
+belongs w (for-cash k) = (w.pools k).cash
+
+-- What the kernel promises of any program that keeps the contract, whatever it did and whoever asked: its book is one
+-- that the model can get to, so all that is proved of those holds of it. In particular each pool's shares and debts,
+-- and each listing's total, are the sums over its stakes and portfolios, and it holds the tokens that they count on.
+pub record Kept (P : Program) (s : P.State) : Type 0 where
+  pub world : World
+  pub book : P.Book s world
+  pub timely : world.now ≡ P.now s
+  pub live : Live world
+  pub sums : Inv world
+  pub settings : Valid world
+  pub held : (p : Purpose)
+      → (belongs world p ≡ 0) ⊎ ((v : P.Vault) × P.KeptIn s p v × (belongs world p ≤ P.holds s v))
+  pub apart : P.Granted s → (p q : Purpose) (v : P.Vault) → P.KeptIn s p v → P.KeptIn s q v → p ≡ q
+
+belongs_counted : {w : World} → Inv w → (p : Purpose) → belongs w p ≤ counted w p
+unfolding belongs counted
+belongs_counted I (for-collateral k) = omega (I.total k, I.custody k)
+belongs_counted I (for-cash k) = I.cash k
+
+pub faithful_keeps : {P : Program} (F : Faithful P) {s : P.State} → Reached P s → Kept P s
+faithful_keeps {P} F {s} R = kept (book-of R)
+  where
+    book-of : {s : P.State} → Reached P s → (w : World) × P.Book s w × Live w
+    book-of (first b) = let (w, B, S, V) = F.begins b in (w, B, start S V)
+    book-of (then R n) =
+        let (w, B, L) = book-of R in
+        let (w', B', C) = F.calls B n in
+        (w', B', calls_live L C)
+
+    kept : (w : World) × P.Book s w × Live w → Kept P s
+    kept (w, B, L) =
+        let I = live_inv L in
+        record {
+          world = w;
+          book = B;
+          timely = F.timely B;
+          live = L;
+          sums = I;
+          settings = live_valid L;
+          held = λ p. elim (F.backed B p) [
+            | inl none-there ↦ inl (omega (belongs_counted I p, none-there))
+            | inr (v, is, le) ↦ inr (v, is, omega (belongs_counted I p, le))
+          ];
+          apart = F.apart B;
+        }

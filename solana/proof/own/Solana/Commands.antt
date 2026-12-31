@@ -1,0 +1,433 @@
+-- Parts of this are Rattle's, from its bootstrap/proof/src/Machine/Commands/Theorem.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- A command's code does what the command says.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64, Width
+from Rattle.assembler.specs.Machine use byte_count, stored, wrap
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Code use Code, nothing, size_of, ◌++◌
+from RattleMini.Words use
+    Command, Word, branch, copy, fill_bytes, move_bytes, number, skip, spread, store, store_long, ◌⨾◌
+from RattleMiniProof.Machine.Commands.Written use Written, is_written, nothing_written, written_more
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, CanRun, after, joined, value, written
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of, size_of-join, size_of-nothing
+from RattleMiniProof.Machine.Words use value_is_word
+from RattleMiniProof.Solana.Copying use
+    further_base, further_is, locates, run_moves, same_place, width_range
+from RattleMiniProof.Solana.Effects use
+    Kept, can_read, can_write, ends, finds, high_bytes, kept_then, low_bytes, step_fill, step_move,
+    stored_is_written
+from RattleMiniProof.Solana.Evaluating use into_runs, skips_runs
+from RattleMiniProof.Solana.Instructions use
+    address_at, base_of, jump_size_is, step_jump, step_number, step_store, step_store_number
+from RattleMiniProof.Solana.Operators use is_small_number
+from RattleMiniProof.Solana.Running use
+    From, Goal, Linked, Runner, World, assume_valid, may_read, same_address
+from RattleMiniProof.Solana.Spreading use spreads
+from RattleMiniProof.Solana.Station use Changed, IsAt, Runs, Station, changed_then, still_at
+from RattleMiniProof.Solana.Steps use may_write, readable_is_low, writable_is_low
+use Solana.Isa as I
+from Solana.Isa use jump, jump_over
+from Solana.Evaluate use into, jump_if_zero, small_number
+from Solana.Store use command_code, copying, fill_hash, further, locate, move_hash
+from SolanaMachine.Machine use Core, set_bytes
+from native.Bool use eqb, leb
+from native.Nat use mod-le, mod-lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+by_option : {A : Type 0} (found : Option ℕ) → ((n : ℕ) → found ≡ some n → A) → (found ≡ none → A) → A
+by_option (some n) one _ = one n refl
+by_option none _ other = other refl
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) {w : World runner}
+    (station : Station runner w) where
+  abbrev pub Ends : (new : ℕ → ℕ) (s t : Core) → Type 0
+  Ends new s t = IsAt station.frame new t × Kept s t
+
+  abbrev pub Performs : Command → Type 0
+  Performs command =
+      (bytes : ℕ → ℕ) (from : ℕ) (s : Core)
+      → CanRun station.frame station.rights bytes command
+      → At linked.text (command_code station.frame.places command) from
+      → IsAt station.frame bytes s
+      → Runs goal w (command_code station.frame.places command) from s
+          (Ends (after station.frame command bytes) s)
+
+  as_kept : {depth r : ℕ} {s t : Core} → 0 < r → Changed station.frame.pointer depth r s t → Kept s t
+  as_kept _ changed = record {
+    registers = λ other high. changed.registers other (inr high);
+    calls = changed.calls;
+  }
+
+  -- ---- Sequences and branches
+
+  passes : (distance from : ℕ) (s : Core)
+      → At linked.text (jump_over distance) from
+      → From goal w (past (jump_over distance) from + distance) s
+      → From goal w from s
+  unfolding jump_over
+  passes zero _ _ _ rest = same_address (omega only size_of-nothing) rest
+  passes (suc less) _ _ code rest = step_jump (suc less) _ code refl rest
+
+  branches : (test : Word) (a b : Command) → Performs a → Performs b → Performs (branch test a b)
+  unfolding command_code CanRun after jump_if_zero
+  branches test a b first second bytes from s can code at rest =
+      let one = command_code station.frame.places a in
+      let two = command_code station.frame.places b in
+      let over_two = jump_over (size_of two) in
+      let after_test = rest_of code in
+      let in_one = first_of after_test in
+      let pick = λ (is_zero : Bool).
+        cond is_zero (after station.frame b bytes) (after station.frame a bytes) in
+      let sizes = (size_of-join (one ++ over_two) two) in
+      let more = size_of-join one over_two in
+      let end = past-join (jump_if_zero station.frame.places test 0 (size_of (one ++ over_two)))
+        ((one ++ over_two) ++ two) from in
+      skips_runs goal station bytes test (into_runs goal station bytes test) 1 0 _ from s can.0 omega
+        (first_of code) at
+        (λ is_zero t changed.
+          second bytes _ t (can.2 is_zero) (rest_of after_test) (still_at at changed) λ u (now, kept).
+            same_address (omega only (sizes, end)) (
+              rest u (
+                subst (λ it. IsAt station.frame (pick it) u) {x = true} (grind_qf only is_zero) now,
+                  kept_then (as_kept omega changed) kept)))
+        λ not_zero t changed.
+          first bytes _ t (can.1 not_zero) (first_of in_one) (still_at at changed) λ u (now, kept).
+            passes (size_of two) _ u (rest_of in_one) (
+              same_address (omega only (sizes, more, end)) (
+                rest u (
+                  subst (λ it. IsAt station.frame (pick it) u) {x = false} (grind_qf only not_zero) now,
+                    kept_then (as_kept omega changed) kept)))
+
+  -- ---- Places
+
+  mod _ (bytes : ℕ → ℕ) where
+    abbrev worth : Word → ℕ
+    worth = value station.frame bytes
+
+    abbrev Can : Word → Type 0
+    Can = CanCompute station.frame station.rights bytes
+
+    is_word : (word : Word) → Can word → worth word < 2 ^ 64
+    is_word word can = value_is_word {rights = station.rights} {bytes = bytes} station.fits word can
+
+    mod _ {some_bytes : ℕ → ℕ} (valid : IsWellFormed runner.setting w.memory some_bytes)
+        (start size : ℕ) where
+      write_ends_low : AllIn station.rights.may_write start size → 0 < size → start + size < 2 ^ 47
+      write_ends_low all positive =
+          let last = start + size - 1 in
+          omega only (positive, writable_is_low w valid last
+            (can_write station start size all last (omega only positive) (omega only positive)))
+
+      read_ends_low : AllIn station.rights.may_read start size → 0 < size → start + size < 2 ^ 47
+      read_ends_low all positive =
+          let last = start + size - 1 in
+          omega only (positive, readable_is_low w valid last
+            (can_read station start size all last (omega only positive) (omega only positive)))
+
+  is_small_value : {bytes : ℕ → ℕ} (n : ℕ) → n < 2 ^ 64 → n ≡ value station.frame bytes (number n)
+  unfolding value
+  is_small_value _ small = omega only small
+
+  -- ---- Stores
+
+  stores : (width : Width) (to a : Word) → Performs (store width to a)
+  unfolding command_code CanRun after
+  stores width to a bytes from s (can_to, can_a, all) code at rest =
+      let places = station.frame.places in
+      let it = locate places 1 to in
+      let target = value station.frame bytes to in
+      let word = value station.frame bytes a in
+      let size = byte_count width in
+      let (base, short, locating) = locates goal station bytes 1 to from s omega can_to (first_of code) at in
+      let via_register = into places a 2 0 ++ I.store width it.1 2 in
+      let rest_code : Code = elim (small_number a) [
+        | some n ↦ elim (eqb size 1 && leb 256 n) [ true ↦ via_register | false ↦ I.store_number width it.1 n ]
+        | none ↦ via_register
+      ] in
+      let middle = past it.0 from in
+      locating λ t (is_there, changed).
+        let now = still_at at changed in
+        let kept_t : Kept s t = as_kept omega changed in
+        let finish : (u : Core) (n : ℕ) → IsAt station.frame bytes u → Kept s u → n ≡ word
+            → From goal w (past rest_code middle) (set_bytes size target n u) =
+          λ u n at_u kept is_n.
+            same_address (past-join it.0 rest_code from) (
+              rest _ (
+                ends station target size (word_bytes n) (word_bytes word) _ u _ at_u
+                  (record { registers = λ _ _. refl; calls = refl })
+                  (stored_is_written size target n u.bytes) all
+                  (λ i _. ap (λ m. word_bytes m i) is_n)
+                  (stored_is_written size target word bytes),
+                  record { registers = kept.registers; calls = kept.calls })) in
+        let by_register : At linked.text via_register middle
+            → past via_register middle ≡ past rest_code middle → From goal w middle t =
+          λ there same_end.
+            into_runs goal station bytes a can_a 2 0 middle t omega (first_of there) now λ u (has, more).
+              let is_target : address_at it.1 u ≡ target =
+                same_place it.1 t u (more.registers (base_of it.1) (omega only base)) ∙ is_there in
+              step_store width it.1 2 (rest_of there) (omega only base, omega)
+                (rw is_target (can_write station target size all)) (
+                rw is_target (
+                  same_address (sym same_end ∙ past-join _ _ middle) (
+                    finish u (u.register 2) (still_at now more) (kept_then kept_t (as_kept omega more)) has))) in
+        let here = rest_of code in
+        by_option (small_number a)
+          (λ n is_small.
+            let (is_number, small) = is_small_number a n is_small in
+            let is_n : n ≡ word = is_small_value n (omega only small) ∙ sym (ap (value station.frame bytes) is_number) in
+            by_test (eqb size 1 && leb 256 n)
+              (λ long. by_register (rw (is_small, long) at here) (rw (is_small, long) refl))
+              λ fits.
+                step_store_number width it.1 n (rw (is_small, fits) at here) (omega only base)
+                  (rw is_there (can_write station target size all)) (
+                  rw is_there (
+                    same_address (rw (is_small, fits) refl) (finish t n now kept_t is_n))))
+          λ is_none. by_register (rw is_none at here) (rw is_none refl)
+
+  -- Both words, one after the other
+  stores_long : (to a b : Word) → Performs (store_long to a b)
+  unfolding command_code CanRun after
+  stores_long to a b bytes from s (can_to, can_a, can_b, all) code at rest = assume_valid λ valid.
+      let places = station.frame.places in
+      let it = locate places 1 to in
+      let target = value station.frame bytes to in
+      let low_word = value station.frame bytes a in
+      let high_word = value station.frame bytes b in
+      let both = joined low_word high_word in
+      let (base, short, locating) = locates goal station bytes 1 to from s omega can_to (first_of code) at in
+      let in_a = rest_of code in
+      let in_b = rest_of in_a in
+      let in_first = rest_of in_b in
+      let is_low = write_ends_low bytes valid.well_formed target 16 all omega in
+      let may = can_write station target 16 all in
+      locating λ t (is_there, one).
+        into_runs goal station bytes a can_a 2 0 _ t omega (first_of in_a) (still_at at one) λ u (has_a, two).
+          let to_u : Changed station.frame.pointer 0 1 s u = changed_then {deeper = 0} {higher = 2} omega one two in
+          into_runs goal station bytes b can_b 3 0 _ u omega (first_of in_b) (still_at at to_u) λ v (has_b, three).
+            let to_v : Changed station.frame.pointer 0 1 s v = changed_then {deeper = 0} {higher = 3} omega to_u three in
+            let still_a : v.register 2 ≡ low_word = three.registers 2 (inl omega) ∙ has_a in
+            let is_target : address_at it.1 v ≡ target =
+              same_place it.1 u v (three.registers (base_of it.1) (omega only base))
+              ∙ same_place it.1 t u (two.registers (base_of it.1) (omega only base)) ∙ is_there in
+            let x = set_bytes 8 target (v.register 2) v in
+            let is_next : address_at (further it.1 8) x ≡ target + 8 =
+              further_is it.1 8 target x short (same_place it.1 v x refl ∙ is_target) (omega only is_low) in
+            step_store Bits64 it.1 2 (first_of in_first) (omega only base, omega)
+              (rw is_target λ k above below. may k above (omega only below)) (
+              rw is_target (
+                step_store Bits64 (further it.1 8) 3 (rest_of in_first)
+                  (omega only (base, further_base it.1 8), omega)
+                  (rw is_next λ k above below. may k (omega only above) (omega only below)) (
+                  rw is_next (
+                    same_address (past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _ ∙ past-join _ _ _) (
+                      rest _ (
+                        ends station target 16 (word_bytes both) (word_bytes both) _ v _ (still_at at to_v)
+                          (record { registers = λ _ _. refl; calls = refl })
+                          (is_written (
+                            written_more
+                              (subst (λ m. Written target 0 8 (word_bytes both) v.bytes (stored 8 m (v.register 2) v.bytes))
+                                {x = target + 0} (omega only) (written_more (nothing_written target 0 0 (word_bytes both) v.bytes omega) 0 8
+                                (v.register 2) 0 8 (omega only)
+                                λ i inside. rw still_a (low_bytes low_word high_word i inside)))
+                              8 8 (v.register 3) 0 16 (omega only)
+                              λ i _. rw has_b (high_bytes low_word high_word i (is_word bytes a can_a))))
+                          all (λ _ _. refl) (stored_is_written 16 target both bytes),
+                          record { registers = λ r high. to_v.registers r (inr high); calls = to_v.calls }))))))
+
+  -- ---- Copies and fills
+
+  -- Three words in the first registers, and a call of the system
+  puts_three : (a b c : Word) (bytes : ℕ → ℕ) (from : ℕ) (s : Core) (code : Code)
+      → (CanCompute station.frame station.rights bytes a)
+        × (CanCompute station.frame station.rights bytes b)
+        × (CanCompute station.frame station.rights bytes c)
+      → let places = station.frame.places in
+        let all = into places a 1 0 ++ (into places b 2 0 ++ (into places c 3 0 ++ code)) in
+        At linked.text all from
+        → IsAt station.frame bytes s
+        → ((start : ℕ) (t : Core)
+            → At linked.text code start
+            → past code start ≡ past all from
+            → (t.register 1 ≡ value station.frame bytes a) × (t.register 2 ≡ value station.frame bytes b)
+              × (t.register 3 ≡ value station.frame bytes c)
+            → IsAt station.frame bytes t × Kept s t
+            → From goal w start t)
+        → From goal w from s
+  puts_three a b c bytes from s code can at_code at rest =
+      into_runs goal station bytes a can.0 1 0 from s omega (first_of at_code) at λ t (has_a, one).
+        into_runs goal station bytes b can.1 2 0 _ t omega (first_of (rest_of at_code)) (still_at at one) λ u (has_b, two).
+          let to_u : Changed station.frame.pointer 0 1 s u = changed_then {deeper = 0} {higher = 2} omega one two in
+          into_runs goal station bytes c can.2 3 0 _ u omega (first_of (rest_of (rest_of at_code))) (still_at at to_u)
+            λ v (has_c, three).
+              let to_v : Changed station.frame.pointer 0 1 s v = changed_then {deeper = 0} {higher = 3} omega to_u three in
+              rest _ v (rest_of (rest_of (rest_of at_code)))
+                (sym (past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _))
+                (three.registers 1 (inl omega) ∙ two.registers 1 (inl omega) ∙ has_a,
+                  three.registers 2 (inl omega) ∙ has_b, has_c)
+                (still_at at to_v, as_kept omega to_v)
+
+  -- What moving bytes with a system call leaves
+  has_moved : (bytes : ℕ → ℕ) (target source size : ℕ) (s t u : Core)
+      → AllIn station.rights.may_write target size → AllIn station.rights.may_read source size
+      → (t.register 1 ≡ target) × (t.register 2 ≡ source) × (t.register 3 ≡ size)
+      → IsAt station.frame bytes t × Kept s t
+      → SolanaMachine.Machine.Answers SolanaMachine.Machine.moves_bytes t u
+      → Ends (written target size (λ i. bytes (source + i)) bytes) s u
+  has_moved bytes target source size s t u writes reads has now answers =
+      let kept : Kept t u = record {
+        registers = λ r high. answers.registers r (omega only high);
+        calls = answers.calls;
+      } in
+      (ends station target size (λ i. t.bytes (source + i)) (λ i. bytes (source + i)) _ t u now.0 kept
+          (λ a. (λ i. answers.bytes i a)
+            ∙ λ i. written (has.0 i) (has.2 i) (λ k. t.bytes (has.1 i + k)) t.bytes a)
+          writes (λ i inside. finds station source size i now.0 reads inside) (λ _. refl),
+        kept_then now.1 kept)
+
+  moves : (to origin count : Word) → Performs (move_bytes to origin count)
+  unfolding command_code CanRun after
+  moves to origin count bytes from s (can_to, can_from, can_count, writes, reads) code at rest =
+      let target = value station.frame bytes to in
+      let source = value station.frame bytes origin in
+      let size = value station.frame bytes count in
+      puts_three to origin count bytes from s (I.system_call move_hash) (can_to, can_from, can_count) code at
+        λ start t there end has now.
+          step_move there
+            (rw (has.1, has.2) (can_read station source size reads))
+            (rw (has.0, has.2) (can_write station target size writes))
+            λ u answers. same_address (sym end) (rest u (has_moved bytes target source size s t u writes reads has now answers))
+
+  fills_in : (to byte count : Word) → Performs (fill_bytes to byte count)
+  unfolding command_code CanRun after
+  fills_in to byte count bytes from s (can_to, can_byte, can_count, writes) code at rest =
+      let target = value station.frame bytes to in
+      let size = value station.frame bytes count in
+      puts_three to byte count bytes from s (I.system_call fill_hash) (can_to, can_byte, can_count) code at
+        λ start t there end has (now, kept_t).
+          step_fill there (rw (has.0, has.2) (can_write station target size writes)) λ u answers.
+            let kept : Kept t u = record {
+              registers = λ r high. answers.registers r (omega only high);
+              calls = answers.calls;
+            } in
+            same_address (sym end) (
+              rest u (
+                ends station target size (λ _. value station.frame bytes byte % 256)
+                  (λ _. value station.frame bytes byte % 256) _ t u now kept
+                  (λ a. (λ i. answers.bytes i a)
+                    ∙ λ i. written (has.0 i) (has.2 i) (λ _. has.1 i % 256) t.bytes a)
+                  writes (λ _ _. refl) (λ _. refl),
+                kept_then kept_t kept))
+
+  copies : (is_short : Bool) (size : ℕ) (to origin : Word) (bytes : ℕ → ℕ) (from : ℕ) (s : Core)
+      → (is_short ≡ leb size 64)
+      → CanRun station.frame station.rights bytes (copy size to origin)
+      → At linked.text (copying station.frame.places is_short size to origin) from
+      → IsAt station.frame bytes s
+      → Runs goal w (copying station.frame.places is_short size to origin) from s
+          (Ends (after station.frame (copy size to origin) bytes) s)
+  unfolding copying CanRun after CanCompute
+  copies true size to origin bytes from s _ (can_to, can_from, writes, reads, apart) code at rest =
+      let places = station.frame.places in
+      let target = value station.frame bytes to in
+      let source = value station.frame bytes origin in
+      let it = locate places 1 to in
+      let that = locate places 2 origin in
+      let (base, short, locating) = locates goal station bytes 1 to from s omega can_to (first_of code) at in
+      locating λ t (is_there, one).
+        let (base2, short2, locating2) =
+          locates goal station bytes 2 origin _ t omega can_from (first_of (rest_of code)) (still_at at one) in
+        locating2 λ u (is_that, two). assume_valid λ valid.
+          let to_u : Changed station.frame.pointer 0 1 s u = changed_then {deeper = 0} {higher = 2} omega one two in
+          let now = still_at at to_u in
+          let low_target : target + size < 2 ^ 64 =
+            by_test (eqb size 0)
+              (λ is_empty. grind_qf only (is_empty, is_word bytes to can_to))
+              λ is_some. omega only (write_ends_low bytes valid.well_formed target size writes (grind_qf only is_some)) in
+          let low_source : source + size < 2 ^ 64 =
+            by_test (eqb size 0)
+              (λ is_empty. grind_qf only (is_empty, is_word bytes origin can_from))
+              λ is_some. omega only (read_ends_low bytes valid.well_formed source size reads (grind_qf only is_some)) in
+          let is_target : address_at it.1 u ≡ target =
+            same_place it.1 t u (two.registers (base_of it.1) (omega only base)) ∙ is_there in
+          run_moves goal w u it.1 that.1 target source size
+            (can_write station target size writes) (can_read station source size reads)
+            (low_target, low_source)
+            (omega only base, omega only base, short, is_target)
+            (omega only base2, omega only base2, short2, is_that)
+            (omega only apart) _ (rest_of (rest_of code))
+            λ x copied.
+              let kept : Kept u x = record {
+                registers = λ r high. copied.same r (omega only high);
+                calls = copied.calls;
+              } in
+              same_address (past-join _ _ from ∙ past-join _ _ _) (
+                rest x (
+                  ends station target size (λ i. u.bytes (source + i) % 256) (λ i. bytes (source + i)) _ u x now kept
+                    (is_written copied.whole) writes
+                    (λ i inside.
+                      omega only (valid.well_formed.has_bytes (source + i))
+                      ∙ finds station source size i now reads inside)
+                    (λ _. refl),
+                  kept_then (as_kept omega to_u) kept))
+  copies false size to origin bytes from s is_long (can_to, can_from, writes, reads, _) code at rest =
+      assume_valid λ valid.
+        let target = value station.frame bytes to in
+        let source = value station.frame bytes origin in
+        let large : 64 < size = grind_qf only is_long in
+        let low = write_ends_low bytes valid.well_formed target size writes (omega only large) in
+        let is_size : size ≡ value station.frame bytes (number size) = is_small_value size (omega only low) in
+        puts_three to origin (number size) bytes from s (I.system_call move_hash) (can_to, can_from, tt) code at
+          λ start t there end has_words now.
+            let has : (t.register 1 ≡ target) × (t.register 2 ≡ source) × (t.register 3 ≡ size) =
+              (has_words.0, has_words.1, has_words.2 ∙ sym is_size) in
+            step_move there
+              (rw (has.1, has.2) (can_read station source size reads))
+              (rw (has.0, has.2) (can_write station target size writes))
+              λ u answers.
+                same_address (sym end) (rest u (has_moved bytes target source size s t u writes reads has now answers))
+
+  spreads_out : (to : Word) (size count : ℕ) → Performs (spread to size count)
+  unfolding command_code CanRun after
+  spreads_out to size count bytes from s (can_to, has_size, has_count, writes, reads) code at rest =
+      let target = value station.frame bytes to in
+      into_runs goal station bytes to can_to 1 0 from s omega (first_of code) at λ t (is_target, changed).
+        assume_valid λ valid.
+          let now = still_at at changed in
+          let all = size * count in
+          let positive : 0 < all = native.Nat.mul-pos has_size has_count in
+          let low = write_ends_low bytes valid.well_formed target all writes positive in
+          spreads goal w t target size count (has_size, has_count) (can_write station target all writes)
+            (can_read station target all reads) low station.frame.places _ is_target (rest_of code)
+            λ u (kept, whole).
+              same_address (past-join _ _ from) (
+                rest u (
+                  ends station target all _ (λ i. bytes (target + i % size)) _ t u now kept whole writes
+                    (λ i inside.
+                      finds station target all (i % size) now reads (omega only (mod-lt i has_size, inside, mod-le i size)))
+                    (λ _. refl),
+                  kept_then (as_kept omega changed) kept))
+
+  -- ---- All commands
+
+  pub command_runs : (command : Command) → Performs command
+  unfolding command_code CanRun after
+  command_runs skip = λ _ _ s _ _ at rest.
+      same_address (omega only size_of-nothing) (rest s (at, record { registers = λ _ _. refl; calls = refl }))
+  command_runs (first ⨾ second) = λ bytes from s can code at rest.
+      command_runs first bytes from s can.0 (first_of code) at λ t (now, kept).
+        command_runs second _ _ t can.1 (rest_of code) now λ u (last, more).
+          same_address (past-join _ _ from) (rest u (last, kept_then kept more))
+  command_runs (branch test a b) = branches test a b (command_runs a) (command_runs b)
+  command_runs (store width to a) = stores width to a
+  command_runs (store_long to a b) = stores_long to a b
+  command_runs (copy size to origin) = λ bytes from s. copies (leb size 64) size to origin bytes from s refl
+  command_runs (move_bytes to origin count) = moves to origin count
+  command_runs (fill_bytes to byte count) = fills_in to byte count
+  command_runs (spread to size count) = spreads_out to size count

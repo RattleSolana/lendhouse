@@ -1,0 +1,271 @@
+-- Parts of this are Rattle's, from its compiler/backend/runtime/theory/lemmas/Memory/Lists.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- Each item is in the machine's memory, at the address that code uses for it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use HasText, Text
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from RattleLanguage.Options use bind, only_if, repeat
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use StaticId
+from RattleLemmas.Lists use flat_map
+from RattleMini.Chunks use Chunk, Datum, literal, pointer, size_of as chunk_size, total, zeros
+from RattleMini.Code use Code, bytes_of, is_valid, size_of
+from RattleMini.Data use digits
+from RattleMini.Item use Item, Places, function_item, routine_item
+from RattleMini.Linker.Directory use Entry, entries_before
+from RattleMini.Source use Source
+from RattleMiniProof.Data.Chunks use AllPlaced, byte_at, in_first, in_rest, length-repeat
+from RattleMiniProof.Data.Encoding use digits_are_bytes, length-digits
+from RattleMiniProof.Data.Given use Holds, address_in
+from RattleMiniProof.Linking.Listed use placed_is_listed
+from RattleMiniProof.Linking.Pieces use IsLinked, Pieces, bytes_from, bytes_in, defined, program_from
+from RattleMiniProof.Machine.Placed use At, has_size
+from Solana.Control use compiled
+from Solana.Linker use
+    Layout, chunk_bytes, code_of, code_start, constants, datum_bytes, datum_of, define, functions,
+    functions_start, image_start, is_code, places, tree_for
+from Solana.Platform use routine_code
+from SolanaMachine.Loading use Program, text_of
+from native.Bool use eqb, ltb
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_or, get_or-append, get_or-append_right, length, length-append
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Chunks
+
+mod _ (known : Places) where
+  abbrev address : Item → ℕ
+  address = address_in image_start known
+
+  record AreSpelled (chunks : List Chunk) (bytes : List ℕ) : Type 0 where
+    size : length bytes ≡ total chunks
+    are_placed : AllPlaced known chunks
+    each : (i : ℕ) → i < total chunks → get_or bytes i 0 ≡ byte_at address chunks i
+
+  followed : (first : Chunk) (rest : List Chunk) (own later : List ℕ)
+      → length own ≡ chunk_size first
+      → ((i : ℕ) → i < chunk_size first → get_or own i 0 ≡ byte_at address [ first ] i)
+      → ((i : ℕ) → i < total rest → get_or later i 0 ≡ byte_at address rest i)
+      → (i : ℕ) → i < total (first ∷ rest)
+      → get_or (own ++ later) i 0 ≡ byte_at address (first ∷ rest) i
+  followed first rest own later long here there i inside =
+      let cases : (i < chunk_size first) ⊎ (chunk_size first ≤ i) = omega in
+      elim cases [
+        | inl early ↦
+            get_or-append own later 0 i (omega only (early, long))
+            ∙ here i early
+            ∙ in_first address first [] i early
+            ∙ sym (in_first address first rest i early)
+        | inr late ↦
+            let index : chunk_size first + (i - length own) ≡ i = omega only (late, long) in
+            get_or-append_right own later 0 i (omega only (late, long))
+            ∙ there (i - length own) (omega only (late, long, inside))
+            ∙ sym (in_rest address first rest (i - length own))
+            ∙ ap (byte_at address (first ∷ rest)) index
+      ]
+
+  get_or-zeros : (count i : ℕ) → ◌≡◌ {A = ℕ} (get_or (repeat count 0) i 0) 0
+  get_or-zeros zero _ = refl
+  get_or-zeros (suc _) zero = refl
+  get_or-zeros (suc count) (suc i) = get_or-zeros count i
+
+  are_spelled : (chunks : List Chunk) (bytes : List ℕ)
+      → chunk_bytes known chunks ≡ some bytes
+      → AreSpelled chunks bytes
+  unfolding chunk_bytes
+  are_spelled [] bytes found =
+      subst (AreSpelled []) (some-injective _ _ found)
+        (record { size = refl; are_placed = tt; each = λ _ never. absurd (omega only never) })
+  are_spelled (literal own ∷ rest) bytes found =
+      let (later, has_later, same) = bind_found (chunk_bytes known rest) _ found in
+      let more = are_spelled rest later has_later in
+      subst (AreSpelled (literal own ∷ rest)) (some-injective _ _ same) (record {
+        size = omega only (length-append own later, more.size);
+        are_placed = more.are_placed;
+        each =
+            followed (literal own) rest own later refl
+              (λ i early. sym (in_first address (literal own) [] i early)) more.each;
+      })
+  are_spelled (zeros size ∷ rest) bytes found =
+      let (later, has_later, same) = bind_found (chunk_bytes known rest) _ found in
+      let more = are_spelled rest later has_later in
+      let own = repeat size 0 in
+      subst (AreSpelled (zeros size ∷ rest)) (some-injective _ _ same) (record {
+        size = omega only (length-append own later, length-repeat size 0, more.size);
+        are_placed = more.are_placed;
+        each =
+            followed (zeros size) rest own later (length-repeat size 0)
+              (λ i early. get_or-zeros size i ∙ sym (in_first address (zeros size) [] i early))
+              more.each;
+      })
+  are_spelled (pointer item addend ∷ rest) bytes found =
+      let (offset, is_placed, found_later) = bind_found (known item) _ found in
+      let (later, has_later, same) = bind_found (chunk_bytes known rest) _ found_later in
+      let more = are_spelled rest later has_later in
+      let n = image_start + offset + addend in
+      let own = digits 8 n in
+      let is_address : address item + addend ≡ n = rw is_placed refl in
+      subst (AreSpelled (pointer item addend ∷ rest)) (some-injective _ _ same) (record {
+        size = omega only (length-append own later, length-digits 8 n, more.size);
+        are_placed = (rw is_placed refl, more.are_placed);
+        each =
+            followed (pointer item addend) rest own later (length-digits 8 n)
+              (λ i early.
+                digits_are_bytes 8 n i early
+                ∙ ap (λ word. word_bytes word i) (sym is_address)
+                ∙ sym (in_first address (pointer item addend) [] i early))
+              more.each;
+      })
+
+-- ---- Items
+
+mod _ (source : Source) (ids : List StaticId) (layout : Layout) (pieces : Pieces)
+    (linked : IsLinked source ids layout pieces) where
+  abbrev known : Places
+  known = places layout
+
+  abbrev pub program : Program
+  program = program_from pieces
+
+  -- Nothing is known of the page of zeros.
+  abbrev pub image_bytes : (address : ℕ) → Option ℕ
+  image_bytes address =
+      cond (ltb address image_start) none (get_elem? program.constants address)
+
+  pub record HasCode (item : Item) (offset : ℕ) : Type 0 where
+    pub code : Code
+    pub is_code : code_of source ids known item ≡ some code
+    pub is_there : At (text_of program) code (image_start + offset)
+    pub is_aligned : (image_start + offset) % 8 ≡ 0
+    pub is_low : image_start + offset + length (bytes_of code) < 2 ^ 33
+
+  is_made_valid : (code made : Code)
+      → only_if (is_valid code) code ≡ some made → is_valid made ≡ true
+  is_made_valid code made found =
+      let (valid, same) = only_if_found (is_valid code) code found in
+      subst (λ it. is_valid it ≡ true) same valid
+
+  code_is_valid : (item : Item) (code : Code)
+      → code_of source ids known item ≡ some code
+      → is_valid code ≡ true
+  unfolding code_of
+  code_is_valid (function_item callee) code found =
+      is_made_valid (compiled source.declarations known (source.functions callee.id) callee) code found
+  code_is_valid (routine_item routine) code found =
+      let (own, _, more) = bind_found (routine_code routine) _ found in is_made_valid own code more
+  code_is_valid _ _ never = absurd (cc only never)
+
+  pub has_code : (item : Item) (offset : ℕ)
+      → is_code item ≡ true
+      → known item ≡ some offset
+      → HasCode item offset
+  unfolding define
+  has_code item offset is_one placed =
+      let listed = rw is_one at (placed_is_listed layout item offset placed) in
+      let lies = linked.functions_laid.each (record { item = item; offset = offset }) listed in
+      let (code, found, same) =
+        bind_found (code_of source ids known item) _ (rw is_one at lies.is_defined) in
+      let is_bytes : bytes_of code ≡ lies.bytes = some-injective _ _ same in
+      let first = flat_map bytes_in pieces.start in
+      let later = bytes_from pieces.functions in
+      let start_size : length first ≡ 48 =
+        ap length linked.start_bytes ∙ has_size linked.start_code linked.start_is_valid ∙ linked.start_size in
+      let whole = linked.functions_laid.size in
+      record {
+        code = code;
+        is_code = found;
+        is_there = record {
+          is_valid = code_is_valid item code found;
+          has_text = subst (HasText (text_of program) (image_start + offset)) (sym is_bytes) (record {
+            in_user_space = omega only (lies.fits, linked.code_fits);
+            byte = λ i inside.
+                let at = image_start + offset + i in
+                let is_high : ltb at code_start ≡ false = grind_qf only lies.is_there in
+                let index : at - code_start ≡ 48 + (offset - functions_start + i) =
+                  omega only lies.is_there in
+                let back : 48 + (offset - functions_start + i) - length first ≡ offset - functions_start + i =
+                  omega only start_size in
+                rw is_high (
+                  get_elem?-eq-get_or program.code 0 {n = at - code_start}
+                    (omega only (index, length-append first later, start_size, whole, lies.fits, inside,
+                      lies.is_there))
+                  ∙ ap some (
+                      ap (λ j. get_or program.code j 0) index
+                      ∙ get_or-append_right first later 0 (48 + (offset - functions_start + i))
+                          (omega only start_size)
+                      ∙ ap (λ j. get_or later j 0) back
+                      ∙ lies.holds i inside));
+          });
+        };
+        is_aligned = omega only lies.is_there;
+        is_low = omega only (lies.fits, linked.code_fits, ap length is_bytes);
+      }
+
+  pub record HasData (item : Item) (offset : ℕ) : Type 0 where
+    pub datum : Datum
+    pub is_datum : datum_of source ids known item ≡ some datum
+    pub holds : Holds image_bytes image_start known offset datum
+    pub is_there : image_start + offset < 2 ^ 32
+
+  pub has_data : (item : Item) (offset : ℕ)
+      → is_code item ≡ false
+      → known item ≡ some offset
+      → HasData item offset
+  unfolding define datum_bytes
+  has_data item offset is_other placed =
+      let listed = rw is_other at (placed_is_listed layout item offset placed) in
+      let lies = linked.constants_laid.each (record { item = item; offset = offset }) listed in
+      let (datum, found, more) =
+        bind_found (datum_of source ids known item) _ (rw is_other at lies.is_defined) in
+      let test =
+        not datum.is_writable
+        && (ltb 0 datum.align && eqb ((image_start + offset) % datum.align) 0) in
+      let (_, checked, spells) = bind_found (only_if test tt) _ more in
+      let (passes, _) = only_if_found test tt checked in
+      let spelled = are_spelled known datum.chunks lies.bytes spells in
+      let page = repeat image_start 0 in
+      let later = bytes_from pieces.constants in
+      let page_size : length page ≡ image_start = length-repeat image_start 0 in
+      record {
+        datum = datum;
+        is_datum = found;
+        holds = record {
+          is_constant = grind_qf only passes;
+          has_align = grind_qf only passes;
+          is_aligned = grind_qf only passes;
+          are_placed = spelled.are_placed;
+          is_low = omega only (lies.fits, spelled.size, linked.constants_fit);
+          each = λ i inside.
+              let at = image_start + offset + i in
+              let is_high : ltb at image_start ≡ false = grind_qf in
+              let index : at - length page ≡ offset - 0 + i = omega only page_size in
+              rw is_high (
+                get_elem?-eq-get_or program.constants 0 {n = at}
+                  (omega only (length-append page later, page_size, linked.constants_laid.size, lies.fits,
+                    spelled.size, inside))
+                ∙ ap some (
+                    get_or-append_right page later 0 at (omega only page_size)
+                    ∙ ap (λ j. get_or later j 0) index
+                    ∙ lies.holds i (omega only (inside, spelled.size))
+                    ∙ spelled.each i inside));
+          is_apart = λ other n is_other_there later.
+              elim (is_code other) as (λ test. is_code other ≡ test → offset + total datum.chunks ≤ n) [
+                | true ↦ λ is_one.
+                    let there = rw is_one at (placed_is_listed layout other n is_other_there) in
+                    omega only (lies.fits, spelled.size, linked.constants_fit,
+                      (linked.functions_laid.each (record { item = other; offset = n }) there).is_there)
+                | false ↦ λ is_data.
+                    let there = rw is_data at (placed_is_listed layout other n is_other_there) in
+                    omega only (spelled.size,
+                      linked.constants_laid.are_disjoint (record { item = item; offset = offset })
+                        (record { item = other; offset = n }) lies.bytes listed there lies.is_defined later)
+              ]
+                refl;
+        };
+        is_there = omega only (lies.is_before, linked.constants_fit);
+      }

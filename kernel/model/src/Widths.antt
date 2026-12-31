@@ -1,0 +1,153 @@
+-- That no arithmetic of kernel/src/ledger.rt overflows, from nothing but the types of its values
+-- and what `sound` checks. `Bounds.antt` says more, of the worlds that a kernel can get to, but a
+-- proof of the code can't suppose that it is given one of those.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.List use get_elem?, take
+from native.Nat use add-mul, le_trans, mul-le-mul_right, mul_comm
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+from lendhouse.Numbers use U128MAX, div_small, prod
+from lendhouse.Spec use BPS, Entry, MAX-INDEX, ONE, PRICE-BOUND, PRICE-ONE, U64MAX, ceilDiv, cost, owedAt, rate, value
+from lendhouse.Arith use ceilDiv_bounds
+from lendhouse.Local use sum-both
+from lendhouse.Liquidation use ceil_le
+
+-- The largest value of a `u16`
+abbrev pub U16MAX : ℕ
+U16MAX = 65535
+
+-- 2^71, which a sound pool's debt stays below, and 2^104, which an entry's value and cost do
+abbrev pub MOST-OWED : ℕ
+MOST-OWED = 2361183241434822606848
+
+abbrev pub MOST-WORTH : ℕ
+MOST-WORTH = 20282409603651670423947251286016
+
+-- 2^120
+abbrev pub MOST-WEIGHED : ℕ
+MOST-WEIGHED = 1329227995784915872903807060280344576
+
+-- What `owed` computes, for any index, and what a sound pool's debt comes to
+pub owed_width : (index shares : ℕ)
+    → index ≤ U64MAX
+    → shares ≤ U64MAX
+    → (shares * index + ONE ≤ U128MAX) × (owedAt index shares ≤ 1208925819614629174706176)
+unfolding owedAt
+owed_width index shares i s =
+    let p = prod s i in
+    let c = ceilDiv_bounds (shares * index) ONE omega in
+    (omega p, omega (c, p))
+
+pub sound_width : (index shares : ℕ)
+    → index ≤ MAX-INDEX
+    → shares ≤ U64MAX
+    → owedAt index shares + 1 ≤ MOST-OWED
+unfolding owedAt
+sound_width index shares i s = omega (ceilDiv_bounds (shares * index) ONE omega, prod s i)
+
+pub cost_width : (owed high : ℕ)
+    → owed ≤ MOST-OWED
+    → high < PRICE-BOUND
+    → (owed * high + PRICE-ONE ≤ U128MAX) × (ceilDiv (owed * high) PRICE-ONE ≤ MOST-WORTH)
+cost_width owed high o h =
+    let most : high ≤ 72057594037927936 = omega h in
+    let p = prod o most in
+    let c = ceilDiv_bounds (owed * high) PRICE-ONE omega in
+    (omega p, omega (c, p))
+
+pub weighted_width : (cost weight : ℕ)
+    → cost ≤ MOST-WORTH
+    → weight ≤ U16MAX
+    → (cost * weight + BPS ≤ U128MAX) × (ceilDiv (cost * weight) BPS ≤ MOST-WEIGHED)
+weighted_width cost weight c w =
+    let p = prod c w in
+    let b = ceilDiv_bounds (cost * weight) BPS omega in
+    (omega p, omega (b, p))
+
+pub value_width : (price amount : ℕ)
+    → price ≤ U64MAX
+    → amount ≤ U64MAX
+    → (amount * price ≤ U128MAX) × (value price amount ≤ MOST-WORTH)
+value_width price amount p a = let q = prod a p in (omega q, div_small _ PRICE-ONE MOST-WORTH (omega q))
+
+-- A value times a weight, and the credit that this gives
+pub credit_width : (worth weight : ℕ)
+    → worth ≤ MOST-WORTH
+    → weight ≤ U16MAX
+    → (worth * weight ≤ U128MAX) × (worth * weight / BPS ≤ MOST-WEIGHED)
+credit_width worth weight v w = let p = prod v w in (omega p, div_small _ BPS MOST-WEIGHED (omega p))
+
+pub proceeds_width : (worth bonus : ℕ)
+    → worth ≤ MOST-WORTH
+    → (worth * BPS ≤ U128MAX) × (worth * BPS / (BPS + bonus) ≤ MOST-WEIGHED)
+proceeds_width worth bonus v =
+    (omega v, div_small (worth * BPS) (BPS + bonus) MOST-WEIGHED (le_trans (omega v) (mul-le-mul_right MOST-WEIGHED (small))))
+  where
+    small : BPS ≤ BPS + bonus
+    small = omega
+
+-- The sum that a loop has after `n` entries
+pub sum_width : {C : Type 0} (g : ℕ → C → ℕ) (most : ℕ) (es : List Entry) (cs : List C)
+    → ((i : ℕ) (e : Entry) (c : C) → get_elem? es i ≡ some e → get_elem? cs i ≡ some c → g e.amount c ≤ most)
+    → (n : ℕ)
+    → sum-both g (take n es) (take n cs) ≤ n * most
+sum_width g most es cs each zero = omega
+sum_width g most [] cs each (suc n) = omega
+sum_width g most (e ∷ es) [] each (suc n) = omega
+sum_width g most (e ∷ es) (c ∷ cs) each (suc n) =
+    let rest = sum_width g most es cs (λ i. each (suc i)) n in
+    omega (each 0 e c refl refl, rest, add-mul n 1 most)
+
+-- The interest rate
+pub rate_width : (cash owed : ℕ)
+    → 0 < cash + owed
+    → BPS * owed / (cash + owed) ≤ BPS
+rate_width cash owed pos =
+    div_small (BPS * owed) (cash + owed) BPS (omega (mul_comm (cash + owed) BPS))
+
+pub index_width : (index rate : ℕ) → index ≤ MAX-INDEX → rate ≤ U64MAX → index * rate ≤ U128MAX
+index_width index rate i r = omega (prod i r)
+
+-- What a liquidator gets for `cost` atoms
+pub bought_width : (cost high bonus : ℕ)
+    → cost ≤ U64MAX
+    → high < PRICE-BOUND
+    → bonus ≤ U16MAX
+    → let paid : ℕ = cost * high / PRICE-ONE in
+      let worth : ℕ = paid * (BPS + bonus) / BPS in
+      (cost * high ≤ U128MAX) × (paid * (BPS + bonus) ≤ U128MAX) × (worth * PRICE-ONE ≤ U128MAX)
+bought_width cost high bonus c h b =
+    let most : high ≤ 72057594037927936 = omega h in
+    let p = prod c most in
+    let paid : cost * high / PRICE-ONE ≤ 79228162514264337593543950336 = omega p in
+    let factor : BPS + bonus ≤ 75535 = omega b in
+    let q = prod paid factor in
+    (omega p, omega q, omega q)
+
+-- What a pool is worth, times `ONE`
+-- What less than the cost of the whole debt comes to, in atoms of it, and with what has to be left
+pub enough_width : (owed high worth least : ℕ)
+    → owed ≤ MOST-OWED
+    → high < PRICE-BOUND
+    → worth < ceilDiv (owed * high) PRICE-ONE
+    → least ≤ U64MAX
+    → (0 < high) × (worth * PRICE-ONE ≤ U128MAX) × (ceilDiv (worth * PRICE-ONE) high + least ≤ U128MAX)
+enough_width owed high worth least o h part l =
+    let most : high ≤ 72057594037927936 = omega h in
+    let p = prod o most in
+    let less : worth * PRICE-ONE < owed * high = omega (ceilDiv_bounds (owed * high) PRICE-ONE omega, part) in
+    let some-price : 0 < high = some-of high less in
+    (some-price, omega (less, p), omega (ceil_le (worth * PRICE-ONE) high owed some-price (omega less), o, l))
+  where
+    some-of : (n : ℕ) → worth * PRICE-ONE < owed * n → 0 < n
+    some-of zero h = let none : owed * 0 ≡ 0 = omega in absurd (omega (h, none))
+    some-of (suc n) h = omega
+
+pub book_width : (cash debt index : ℕ)
+    → cash ≤ U64MAX
+    → debt ≤ U64MAX
+    → index ≤ MAX-INDEX
+    → cash * ONE + debt * index + ONE ≤ U128MAX
+book_width cash debt index c d i = omega (c, prod d i)

@@ -1,0 +1,595 @@
+-- What `ledger.rs` changes in a standing
+from RattleGenerated.Prelude use ThisTarget
+mod Changes ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kernel.specs as specs
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.kernel.crate.invariants use changing
+from Rattle.kernel.crate.needs use
+    ledger-impl-Standing-borrow-may_leave-requires-goal, ledger-impl-Standing-borrow-overflow_add-owed-goal,
+    ledger-impl-Standing-borrow-returns-goal, ledger-impl-Standing-flag-returns-goal,
+    ledger-impl-Standing-liquidate-returns-goal, ledger-impl-Standing-liquidate-settle-requires-goal,
+    ledger-impl-Standing-set_flag-loop-i-init-goal, ledger-impl-Standing-set_flag-loop-i-preserved-goal,
+    ledger-impl-Standing-set_flag-returns-goal, ledger-impl-Standing-set_flag-returns-then-flag-flag-goal,
+    ledger-impl-Standing-unflag-returns-goal, ledger-impl-Standing-withdraw-returns-goal,
+    ledger-impl-Standing-write_off-loop-i-preserved-goal, ledger-impl-Standing-write_off-returns-goal
+from Rattle.kernel.specs.Facts use loan_at, loans_length, ok_same
+from Rattle.kernel.specs.Facts use loan_at, loans_length
+from Rattle.kernel.crate.proofs.Sums use turn
+from Rattle.kernel.types use ledger-Standing, ledger-Collateral, ledger-Loan, ledger-Payment, ledger-Pool
+from lendhouse.Code use
+    borrow_runs, change_length, change_skip, change_step, clear_length, clear_skip, clear_step, debt_shares_pos,
+    liquidate_runs, mark_runs, put_at_least, withdraw_runs
+from lendhouse.Local use Loan
+from lendhouse.Standing use
+    Standing, advance, agree, change-each, collect, local-liquidate, local-may-leave, local-may-liquidate,
+    local-reflag, local-settle, local-terms, local-write-off, move, with-pool
+from lendhouse.Spec use
+    Entry, PRICE-BOUND, Payment, Pool, Terms, addDebt, clearAll, cost, debtShares, enoughLeft, isEmpty, leave,
+    owedAt, pay, put, seizure, writeDown
+from lendhouse.Widths use owed_width
+from lendhouse.Lists use get_set, map_there
+from lendhouse.Lists use replaced, replaced_back, replaced_done
+from native.Bool use eqb
+from native.List use get_elem?, length, length-map, map-set, set
+from std.Bool use Bool, beq, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub loans_set : (o : ℕ → specs.Outside) (ls : List ledger-Loan) (i : ℕ) (l : ledger-Loan)
+    → specs.loans o (set ls i l) ≡ set (specs.loans o ls) i (specs.loan (o i) l)
+loans_set o [] i l = refl
+loans_set o (x ∷ ls) zero l = refl
+loans_set o (x ∷ ls) (suc i) l = ap (λ r. specs.loan (o zero) x ∷ r) (loans_set (λ i. o (suc i)) ls i l)
+
+-- `set_flag`
+
+pub ledger-impl-Standing-set_flag-returns-then-flag-flag {𝓁} : ledger-impl-Standing-set_flag-returns-then-flag-flag-goal {𝓁}
+unfolding local-reflag
+ledger-impl-Standing-set_flag-returns-then-flag-flag known o is =
+    rw (known.end-self, same known.args.flag known.args.self.old.portfolio.flag known.if-flag-flag.is) refl
+  where
+    same : (a b : Bool) → beq a b ≡ true → agree a b ≡ true
+    same true true h = refl
+    same true false h = absurd (grind_qf h)
+    same false true h = absurd (grind_qf h)
+    same false false h = refl
+
+differs : (a b : Bool) → beq a b ≡ false → agree a b ≡ false
+differs true true h = absurd (grind_qf h)
+differs true false h = refl
+differs false true h = refl
+differs false false h = absurd (grind_qf h)
+
+
+
+
+reflagged : (o : ℕ → specs.Outside) (a : ledger-Standing) (to : Bool)
+    → beq to a.portfolio.flag ≡ false
+    → local-reflag (specs.standing o a) to
+      ≡ record {
+        portfolio = record (specs.portfolio a.portfolio) { flag = to };
+        collateral = map specs.collateral a.collateral;
+        loans = change-each (λ s. with-pool (move a.portfolio.flag to s)) (map specs.entry a.portfolio.debts) (specs.loans o a.loans);
+      }
+unfolding local-reflag
+reflagged o a to h = rw (differs to a.portfolio.flag h) refl
+
+pub ledger-impl-Standing-set_flag-loop-i-init {𝓁} : ledger-impl-Standing-set_flag-loop-i-init-goal {𝓁}
+ledger-impl-Standing-set_flag-loop-i-init known =
+    (omega, refl, refl, λ o. rw (reflagged o known.args.self.old known.args.flag known.if-flag-flag.is)
+      (change_length _ (map specs.entry known.args.self.old.portfolio.debts) (specs.loans o known.args.self.old.loans)
+        ∙ loans_length o known.args.self.old.loans, refl))
+
+pub ledger-impl-Standing-set_flag-loop-i-preserved {𝓁} : ledger-impl-Standing-set_flag-loop-i-preserved-goal {𝓁}
+ledger-impl-Standing-set_flag-loop-i-preserved known =
+    rw known.i.is
+      (omega known.loop-i-test.is, refl, refl, λ o. ((known.loop-i.invariant.3 o).0, next o))
+  where
+    old : ledger-Standing
+    old = known.args.self.old
+
+    es : List Entry
+    es = map specs.entry old.portfolio.debts
+
+    h : ℕ → Loan → Loan
+    h s = with-pool (move old.portfolio.flag known.args.flag s)
+
+    e : Entry
+    e = specs.entry known.element-self-portfolio-debts.value
+
+    at-e : get_elem? es known.loop-i.i ≡ some e
+    at-e = map_there specs.entry old.portfolio.debts known.loop-i.i known.element-self-portfolio-debts.value
+      known.element-self-portfolio-debts.is
+
+    so-far : (o : ℕ → specs.Outside)
+        → specs.loans o known.loop-i.self-loans ≡ replaced (change-each h es (specs.loans o old.loans)) (specs.loans o old.loans) known.loop-i.i
+    so-far o =
+        (known.loop-i.invariant.3 o).1
+          ∙ ap (λ a. replaced a.loans (specs.loans o old.loans) known.loop-i.i) (reflagged o old known.args.flag known.if-flag-flag.is)
+
+    stepped : (o : ℕ → specs.Outside)
+        → specs.loans o known.if-shares-ne0.self-loans
+          ≡ replaced (change-each h es (specs.loans o old.loans)) (specs.loans o old.loans) (suc known.loop-i.i)
+    stepped o = elim known.if-shares-ne0.branch [
+      | inl way ↦
+        let l : ledger-Loan = way.element-self-loans.value in
+        let dropped : _ = way.drop_debt-pool.ensures.value way.in_ok-pool.field-0 (o known.loop-i.i) way.in_ok-pool.is in
+        let added : _ = way.add_debt-pool.ensures.value way.in_ok-pool-2.field-0 (o known.loop-i.i) way.in_ok-pool-2.is in
+        let new : specs.loan (o known.loop-i.i) record { pool = way.in_ok-pool-2.field-0; price = l.price; }
+            ≡ h e.amount (specs.loan (o known.loop-i.i) l) =
+          rw (added, dropped) refl in
+        rw way.self-loans-is
+          (loans_set o known.loop-i.self-loans known.loop-i.i _
+            ∙ ap (λ x. set (specs.loans o known.loop-i.self-loans) known.loop-i.i x) new
+            ∙ change_step h es (specs.loans o old.loans) (specs.loans o known.loop-i.self-loans) known.loop-i.i e
+              (specs.loan (o known.loop-i.i) l) (so-far o) at-e
+              (loan_at o known.loop-i.self-loans known.loop-i.i l way.element-self-loans.is) (omega way.if-shares-ne0.is))
+      | inr way ↦
+        rw way.self-loans-is
+          (change_skip h es (specs.loans o old.loans) (specs.loans o known.loop-i.self-loans) known.loop-i.i e (so-far o) at-e
+            way.if-shares-ne0.is
+            (omega (loans_length o old.loans, known.ranges.self-loans-length, known.loop-i-test.is)))
+    ]
+
+    next : (o : ℕ → specs.Outside)
+        → specs.loans o known.if-shares-ne0.self-loans
+          ≡ replaced (local-reflag (specs.standing o old) known.args.flag).loans (specs.loans o old.loans) (known.loop-i.i + 1)
+    next o =
+        rw (reflagged o old known.args.flag known.if-flag-flag.is)
+          (stepped o ∙ ap (λ n. replaced (change-each h es (specs.loans o old.loans)) (specs.loans o old.loans) n) (turn known.loop-i.i))
+
+-- Once a loop has changed all loans
+all-changed : (after : Standing → Standing) (o : ℕ → specs.Outside) (old now : ledger-Standing) (i : ℕ)
+    → changing after old now i
+    → length old.loans ≤ i
+    → specs.loans o now.loans ≡ (after (specs.standing o old)).loans
+all-changed after o old now i so-far done' =
+    let (long, is) = so-far o in
+    let count : _ = loans_length o old.loans in
+    is ∙ replaced_done (after (specs.standing o old)).loans (specs.loans o old.loans) i (long ∙ sym count)
+      (rw count done')
+
+pub ledger-impl-Standing-set_flag-returns {𝓁} : ledger-impl-Standing-set_flag-returns-goal {𝓁}
+ledger-impl-Standing-set_flag-returns known o is =
+    let old : ledger-Standing = known.args.self.old in
+    let loans : _ = all-changed (λ a. local-reflag a known.args.flag) o old
+      record { portfolio = old.portfolio; collateral = old.collateral; loans = known.loop-i.self-loans; } known.loop-i.i
+      known.loop-i.invariant.3 (omega (known.ranges.self-loans-length, known.loop-i-test.is)) in
+    let after : _ = reflagged o old known.args.flag known.if-flag-flag.is in
+    rw (known.end-self, after)
+      (ap (λ ls. record {
+        portfolio = record (specs.portfolio old.portfolio) { flag = known.args.flag };
+        collateral = map specs.collateral old.collateral;
+        loans = ls;
+      }) (loans ∙ ap (λ (a : Standing). a.loans) after))
+
+-- `write_off`
+
+pub ledger-impl-Standing-write_off-loop-i-preserved {𝓁} : ledger-impl-Standing-write_off-loop-i-preserved-goal {𝓁}
+ledger-impl-Standing-write_off-loop-i-preserved known =
+    rw known.i.is
+      (omega known.loop-i-test.is, refl, refl, refl,
+        λ o. debts-next ∙ ap (λ n. replaced (clearAll es) es n) (turn known.loop-i.i),
+        λ o. ((known.loop-i.invariant.5 o).0,
+          loans-next o ∙ ap (λ n. replaced (change-each h es (specs.loans o old.loans)) (specs.loans o old.loans) n) (turn known.loop-i.i)))
+  where
+    old : ledger-Standing
+    old = known.args.self.old
+
+    es : List Entry
+    es = map specs.entry old.portfolio.debts
+
+    h : ℕ → Loan → Loan
+    h s = with-pool (writeDown old.portfolio.flag s)
+
+    e : Entry
+    e = specs.entry known.element-self-portfolio-debts.value
+
+    now-e : get_elem? (map specs.entry known.loop-i.self-portfolio-debts) known.loop-i.i ≡ some e
+    now-e = map_there specs.entry known.loop-i.self-portfolio-debts known.loop-i.i known.element-self-portfolio-debts.value
+      known.element-self-portfolio-debts.is
+
+    debts-now : map specs.entry known.loop-i.self-portfolio-debts ≡ replaced (clearAll es) es known.loop-i.i
+    debts-now = known.loop-i.invariant.4 (λ _. specs.nothing)
+
+    at-e : get_elem? es known.loop-i.i ≡ some e
+    at-e = replaced_back (clearAll es) es known.loop-i.i e (clear_length es) (rw (sym debts-now) now-e)
+
+    debts-next : map specs.entry known.if-amount-ne0.self-portfolio-debts ≡ replaced (clearAll es) es (suc known.loop-i.i)
+    debts-next = elim known.if-amount-ne0.branch [
+      | inl way ↦ rw way.self-portfolio-debts-is
+        (map-set specs.entry known.loop-i.self-portfolio-debts known.loop-i.i _
+          ∙ (clear_step es (map specs.entry known.loop-i.self-portfolio-debts) known.loop-i.i e debts-now now-e).1)
+      | inr way ↦ rw way.self-portfolio-debts-is
+        (clear_skip es (map specs.entry known.loop-i.self-portfolio-debts) known.loop-i.i e debts-now now-e way.if-amount-ne0.is).1
+    ]
+
+    loans-next : (o : ℕ → specs.Outside)
+        → specs.loans o known.if-amount-ne0.self-loans
+          ≡ replaced (change-each h es (specs.loans o old.loans)) (specs.loans o old.loans) (suc known.loop-i.i)
+    loans-next o = elim known.if-amount-ne0.branch [
+      | inl way ↦
+        let l : ledger-Loan = way.element-self-loans.value in
+        let down : _ = way.write_down-pool.ensures.value way.in_ok-pool.field-0 (o known.loop-i.i) way.in_ok-pool.is in
+        let new : specs.loan (o known.loop-i.i) record { pool = way.in_ok-pool.field-0; price = l.price; }
+            ≡ h e.amount (specs.loan (o known.loop-i.i) l) =
+          rw down refl in
+        rw way.self-loans-is
+          (loans_set o known.loop-i.self-loans known.loop-i.i _
+            ∙ ap (λ x. set (specs.loans o known.loop-i.self-loans) known.loop-i.i x) new
+            ∙ change_step h es (specs.loans o old.loans) (specs.loans o known.loop-i.self-loans) known.loop-i.i e
+              (specs.loan (o known.loop-i.i) l) (known.loop-i.invariant.5 o).1 at-e
+              (loan_at o known.loop-i.self-loans known.loop-i.i l way.element-self-loans.is) (omega way.if-amount-ne0.is))
+      | inr way ↦
+        rw way.self-loans-is
+          (change_skip h es (specs.loans o old.loans) (specs.loans o known.loop-i.self-loans) known.loop-i.i e
+            (known.loop-i.invariant.5 o).1 at-e way.if-amount-ne0.is
+            (omega (loans_length o old.loans, known.ranges.self-loans-length, known.loop-i-test.is)))
+    ]
+
+pub ledger-impl-Standing-write_off-returns {𝓁} : ledger-impl-Standing-write_off-returns-goal {𝓁}
+ledger-impl-Standing-write_off-returns known o is =
+    let old : ledger-Standing = known.args.self.old in
+    let es : List Entry = map specs.entry old.portfolio.debts in
+    let loans : _ = all-changed local-write-off o old
+      record {
+        portfolio = record old.portfolio { debts = known.loop-i.self-portfolio-debts };
+        collateral = old.collateral;
+        loans = known.loop-i.self-loans;
+      } known.loop-i.i known.loop-i.invariant.5 (omega (known.ranges.self-loans-length, known.loop-i-test.is)) in
+    let debts : _ = known.loop-i.invariant.4 o
+      ∙ replaced_done (clearAll es) es known.loop-i.i (clear_length es)
+        (omega (length-map old.portfolio.debts specs.entry, known.ranges.self-portfolio-debts-length, known.loop-i-test.is)) in
+    rw (known.end-self, loans, debts) refl
+
+-- `withdraw`
+
+pub ledger-impl-Standing-withdraw-returns {𝓁} : ledger-impl-Standing-withdraw-returns-goal {𝓁}
+ledger-impl-Standing-withdraw-returns known new o is =
+    let listing : _ = known.take.ensures.value new is in
+    (rw known.end-self (withdraw_runs (specs.standing o old) known.args.place known.args.amount e
+      (map_there specs.entry old.portfolio.held known.args.place known.element-self-portfolio-held.value
+        known.element-self-portfolio-held.is) pos left.1 may ∙ ap (λ hs. some (record (specs.standing o old) {
+      portfolio = record (specs.portfolio old.portfolio) { held = hs };
+    })) (sym held-is)), listing.0, listing.1)
+  where
+    old : ledger-Standing
+    old = known.args.self.old
+
+    e : Entry
+    e = specs.entry known.element-self-portfolio-held.value
+
+    left : (known.in_ok-left.field-0 ≡ e.amount - known.args.amount) × (known.args.amount ≤ e.amount)
+    left = known.minus-left.ensures.ok _ known.in_ok-left.is
+
+    held-is : map specs.entry (set old.portfolio.held known.args.place record {
+          asset = known.element-self-portfolio-held.value.asset;
+          amount = known.in_ok-left.field-0;
+        })
+        ≡ leave (map specs.entry old.portfolio.held) known.args.place e (e.amount - known.args.amount)
+    held-is =
+        map-set specs.entry old.portfolio.held known.args.place _
+          ∙ ap (λ n. leave (map specs.entry old.portfolio.held) known.args.place e n) left.0
+
+    may : local-may-leave (record (specs.standing o old) {
+        portfolio = record (specs.portfolio old.portfolio) {
+          held = leave (map specs.entry old.portfolio.held) known.args.place e (e.amount - known.args.amount);
+        };
+      }) ≡ true
+    may = rw (sym held-is) (known.may_leave.ensures.value o known.in_ok-may_leave.is)
+
+    pos : 0 < known.args.amount
+    pos = grind_qf (known.check.ensures.ok known.in_ok-check.is)
+
+-- `flag` and `unflag`
+
+pub ledger-impl-Standing-flag-returns {𝓁} : ledger-impl-Standing-flag-returns-goal {𝓁}
+ledger-impl-Standing-flag-returns known o is =
+    let unset : known.args.self.old.portfolio.flag ≡ false = grind_qf (known.check.ensures.ok known.in_ok-check.is) in
+    let bad : _ = sym (known.short.ensures.value o) ∙ known.check-2.ensures.ok known.in_ok-check-2.is in
+    (mark_runs (specs.standing o known.args.self.old)).0 unset bad ∙ ap some (sym (known.set_flag.ensures.value o is))
+
+pub ledger-impl-Standing-unflag-returns {𝓁} : ledger-impl-Standing-unflag-returns-goal {𝓁}
+ledger-impl-Standing-unflag-returns known o is =
+    let good : _ = sym (known.covered.ensures.value o) ∙ known.check-2.ensures.ok known.in_ok-check-2.is in
+    (mark_runs (specs.standing o known.args.self.old)).1 (known.check.ensures.ok known.in_ok-check.is) good
+      ∙ ap some (sym (known.set_flag.ensures.value o is))
+
+-- `borrow`
+
+-- A standing whose loan at one place has another pool, of the same index, kink, cut, window and reserve, is as ready.
+ready_set : (a : ledger-Standing) (i : ℕ) (l new : ledger-Loan)
+    → specs.Ready a
+    → get_elem? a.loans i ≡ some l
+    → (new.pool.terms.curve.kink ≡ l.pool.terms.curve.kink)
+      × (new.pool.index ≡ l.pool.index)
+      × (new.price ≡ l.price)
+      × (new.pool.terms.cut ≡ l.pool.terms.cut)
+      × (new.pool.terms.window ≡ l.pool.terms.window)
+      × (new.pool.reserve ≡ l.pool.reserve)
+    → (j : ℕ) (x : ledger-Loan)
+    → get_elem? (set a.loans i new) j ≡ some x
+    → specs.Sound x.pool × (x.price.high < PRICE-BOUND) × (x.price.last < PRICE-BOUND)
+ready_set a i l new ready at same j x at-x = elim (get_set a.loans i j new x at-x) [
+  | inl (_, is) ↦
+    let (sound, high, last) = ready i l at in
+    rw is (record {
+      kink = rw same.0 sound.kink;
+      index = rw same.1 sound.index;
+      cut = rw same.3 sound.cut;
+      window = rw same.4 sound.window;
+      reserve = rw same.5 sound.reserve;
+    }, rw same.2 high, rw same.2 last)
+  | inr (_, old) ↦ ready j x old
+]
+
+pub ledger-impl-Standing-borrow-overflow_add-owed {𝓁} : ledger-impl-Standing-borrow-overflow_add-owed-goal {𝓁}
+ledger-impl-Standing-borrow-overflow_add-owed known =
+    omega (known.owed.ensures.value, known.ranges-value-field-0-4.pool-lost,
+      (owed_width known.in_ok-pool.field-0.index known.in_ok-debt.field-0
+        (omega known.ranges-value-field-0-4.pool-index) (omega known.ranges-value-field-0-5.value)).1)
+
+pub lent : (o : specs.Outside) (b new : ledger-Pool) (cash room amount shares : ℕ)
+    → (cash ≡ b.cash - amount) × (amount ≤ b.cash)
+    → (room ≡ b.room - amount) × (amount ≤ b.room)
+    → specs.pool o new ≡ addDebt false shares (specs.pool o record b { cash = cash; room = room })
+    → specs.pool o new ≡ advance amount shares (specs.pool o b)
+lent o b new cash room amount shares (is, le) (less, _) h =
+    let vault : cash + o.surplus ≡ b.cash + o.surplus - amount = omega (is, le) in
+    h ∙ rw (sym vault, sym is, sym less) refl
+
+pub ledger-impl-Standing-borrow-may_leave-requires {𝓁} : ledger-impl-Standing-borrow-may_leave-requires-goal {𝓁}
+ledger-impl-Standing-borrow-may_leave-requires known =
+    let l : ledger-Loan = known.element-self-loans.value in
+    let is : _ = lent specs.nothing l.pool known.in_ok-pool.field-0 known.in_ok-cash.field-0 known.in_ok-room.field-0 known.args.amount
+      known.in_ok-shares.field-0 (known.minus-cash.ensures.ok _ known.in_ok-cash.is)
+        (known.minus-room.ensures.ok _ known.in_ok-room.is)
+      (known.add_debt-pool.ensures.value _ specs.nothing known.in_ok-pool.is) in
+    ready_set known.args.self.old known.args.place l record { pool = known.in_ok-pool.field-0; price = l.price; }
+      known.requires known.element-self-loans.is (ap (λ (b : Pool). b.kink) is, ap (λ (b : Pool). b.index) is, refl, ap (λ (b : Pool). b.cut) is,
+        ap (λ (b : Pool). b.window) is,
+        ap (λ (b : Pool). b.reserve) is)
+
+pub ledger-impl-Standing-borrow-returns {𝓁} : ledger-impl-Standing-borrow-returns-goal {𝓁}
+ledger-impl-Standing-borrow-returns known o is =
+    rw (known.end-self, new-loans)
+      (borrow_runs (specs.standing o old) known.args.place known.args.asset known.args.amount s (specs.loan here l)
+        (map specs.entry known.borrow-put.new) e
+        (loan_at o old.loans known.args.place l known.element-self-loans.is) some-amount
+        (known.narrow-shares.ensures.ok _ known.in_ok-shares.is ∙ known.ceil_div.ensures.value) placed at-e owes covered
+        allowed least cap may)
+  where
+    old : ledger-Standing
+    old = known.args.self.old
+
+    l : ledger-Loan
+    l = known.element-self-loans.value
+
+    s : ℕ
+    s = known.in_ok-shares.field-0
+
+    here : specs.Outside
+    here = o known.args.place
+
+    e : Entry
+    e = specs.entry known.element-self-portfolio-debts.value
+
+    some-amount : 0 < known.args.amount
+    some-amount = grind_qf (known.check.ensures.ok known.in_ok-check.is)
+
+    pool-is : specs.pool here known.in_ok-pool.field-0 ≡ advance known.args.amount s (specs.pool here l.pool)
+    pool-is =
+        lent here l.pool known.in_ok-pool.field-0 known.in_ok-cash.field-0 known.in_ok-room.field-0 known.args.amount s
+          (known.minus-cash.ensures.ok _ known.in_ok-cash.is)
+        (known.minus-room.ensures.ok _ known.in_ok-room.is) (known.add_debt-pool.ensures.value _ here known.in_ok-pool.is)
+
+    new-loans : specs.loans o (set old.loans known.args.place record { pool = known.in_ok-pool.field-0; price = l.price; })
+        ≡ set (specs.loans o old.loans) known.args.place (with-pool (advance known.args.amount s) (specs.loan here l))
+    new-loans =
+        loans_set o old.loans known.args.place _
+          ∙ ap (λ b. set (specs.loans o old.loans) known.args.place record { pool = b; price = specs.price l.price; }) pool-is
+
+    placed : put (map specs.entry old.portfolio.debts) known.args.place known.args.asset s ≡ some (map specs.entry known.borrow-put.new)
+    placed = known.put.ensures.value known.in_ok-put.is
+
+    at-e : get_elem? (map specs.entry known.borrow-put.new) known.args.place ≡ some e
+    at-e = map_there specs.entry known.borrow-put.new known.args.place known.element-self-portfolio-debts.value
+      known.element-self-portfolio-debts.is
+
+    index-pos : 0 < l.pool.index
+    index-pos = omega (known.requires known.args.place l known.element-self-loans.is).0.index.0
+
+    shares-pos : 0 < s
+    shares-pos =
+        rw (known.narrow-shares.ensures.ok _ known.in_ok-shares.is, known.ceil_div.ensures.value)
+          (debt_shares_pos known.args.amount l.pool.index some-amount index-pos)
+
+    owes : 0 < e.amount
+    owes =
+        let more : s ≤ e.amount =
+          put_at_least (map specs.entry old.portfolio.debts) known.args.place known.args.asset s
+            (map specs.entry known.borrow-put.new) e placed at-e in
+        omega (more, shares-pos)
+
+    covered : known.args.amount ≤ l.pool.cash
+    covered = (known.minus-cash.ensures.ok _ known.in_ok-cash.is).1
+
+    allowed : known.args.amount ≤ l.pool.room
+    allowed = (known.minus-room.ensures.ok _ known.in_ok-room.is).1
+
+    least : enoughLeft (specs.pool here l.pool) e.amount ≡ true
+    least =
+        subst (λ b. enoughLeft b e.amount ≡ true) pool-is
+          (sym (known.enough_left.ensures.value here) ∙ known.check-3.ensures.ok known.in_ok-check-3.is)
+
+    within : owedAt known.in_ok-pool.field-0.index (known.in_ok-pool.field-0.performing + known.in_ok-pool.field-0.flagged)
+          + known.in_ok-pool.field-0.lost
+        ≤ known.in_ok-pool.field-0.terms.debt_cap
+    within =
+        rw (sym (known.debt.ensures.value _ known.in_ok-debt.is), sym known.owed.ensures.value)
+          (grind_qf (known.check-4.ensures.ok known.in_ok-check-4.is))
+
+    cap : owedAt l.pool.index (l.pool.performing + l.pool.flagged + s) + l.pool.lost ≤ l.pool.terms.debt_cap
+    cap =
+        let moved : l.pool.performing + s + l.pool.flagged ≡ l.pool.performing + l.pool.flagged + s = omega in
+        rw (sym moved)
+          (subst (λ (b : Pool). owedAt b.index (debtShares b) + b.lost ≤ b.debtCap) pool-is within)
+
+    may : local-may-leave (record (specs.standing o old) {
+        portfolio = record (specs.portfolio old.portfolio) { debts = map specs.entry known.borrow-put.new };
+        loans = set (specs.loans o old.loans) known.args.place (with-pool (advance known.args.amount s) (specs.loan here l));
+      }) ≡ true
+    may = rw (sym new-loans) (known.may_leave.ensures.value o is)
+
+-- `liquidate`
+
+collected : (o : specs.Outside) (flag : Bool) (p : ledger-Payment) (b new : ledger-Pool)
+    → specs.pool o new ≡ collect flag (specs.payment p) (specs.pool o b)
+    → (new.terms.curve.kink ≡ b.terms.curve.kink)
+      × (new.index ≡ b.index)
+      × (new.terms.cut ≡ b.terms.cut)
+      × (new.terms.window ≡ b.terms.window)
+      × (new.reserve ≡ b.reserve)
+collected o true p b new h =
+    (ap (λ (b : Pool). b.kink) h, ap (λ (b : Pool). b.index) h, ap (λ (b : Pool). b.cut) h,
+      ap (λ (b : Pool). b.window) h, ap (λ (b : Pool). b.reserve) h)
+collected o false p b new h =
+    (ap (λ (b : Pool). b.kink) h, ap (λ (b : Pool). b.index) h, ap (λ (b : Pool). b.cut) h,
+      ap (λ (b : Pool). b.window) h, ap (λ (b : Pool). b.reserve) h)
+
+pub ledger-impl-Standing-liquidate-settle-requires {𝓁} : ledger-impl-Standing-liquidate-settle-requires-goal {𝓁}
+ledger-impl-Standing-liquidate-settle-requires known =
+    let l : ledger-Loan = known.element-self-loans.value in
+    let (kink, index, cut, window, reserve) = collected specs.nothing known.args.self.old.portfolio.flag known.in_ok-payment.field-0 l.pool
+      known.in_ok-pool.field-0 (known.collect-pool.ensures.value _ specs.nothing known.in_ok-pool.is) in
+    ready_set known.args.self.old known.args.owed l record { pool = known.in_ok-pool.field-0; price = l.price; }
+      known.requires known.element-self-loans.is (kink, index, refl, cut, window, reserve)
+
+pub ledger-impl-Standing-liquidate-returns {𝓁} : ledger-impl-Standing-liquidate-returns-goal {𝓁}
+ledger-impl-Standing-liquidate-returns known t o is =
+    let answer : _ = ok_same is in
+    let settled : _ = known.settle.ensures.value o known.in_ok-settle.is in
+    let listing : _ = known.take.ensures.value _ known.in_ok-take.is in
+    rw (sym answer) (rw (settled, held-is, debts-is, new-loans) runs, listing.0, listing.1)
+  where
+    old : ledger-Standing
+    old = known.args.self.old
+
+    here : specs.Outside
+    here = o known.args.owed
+
+    d : Entry
+    d = specs.entry known.element-self-portfolio-debts.value
+
+    c : Entry
+    c = specs.entry known.element-self-portfolio-held.value
+
+    l : ledger-Loan
+    l = known.element-self-loans.value
+
+    x : ledger-Collateral
+    x = known.element-self-collateral.value
+
+    r : Payment
+    r = specs.payment known.in_ok-payment.field-0
+
+    got : ℕ
+    got = known.bought-seized.result
+
+    held-is : map specs.entry (set old.portfolio.held known.args.held record { asset = c.asset; amount = c.amount - got; })
+        ≡ leave (map specs.entry old.portfolio.held) known.args.held c (c.amount - got)
+    held-is = map-set specs.entry old.portfolio.held known.args.held _
+
+    left : (known.in_ok-left.field-0 ≡ d.amount - r.cleared) × (r.cleared ≤ d.amount)
+    left = known.minus-left.ensures.ok _ known.in_ok-left.is
+
+    debts-is : map specs.entry (set old.portfolio.debts known.args.owed record { asset = d.asset; amount = known.in_ok-left.field-0; })
+        ≡ leave (map specs.entry old.portfolio.debts) known.args.owed d (d.amount - r.cleared)
+    debts-is =
+        map-set specs.entry old.portfolio.debts known.args.owed _
+          ∙ ap (λ n. leave (map specs.entry old.portfolio.debts) known.args.owed d n) left.0
+
+    new-loans : specs.loans o (set old.loans known.args.owed record { pool = known.in_ok-pool.field-0; price = l.price; })
+        ≡ set (specs.loans o old.loans) known.args.owed (with-pool (collect old.portfolio.flag r) (specs.loan here l))
+    new-loans =
+        loans_set o old.loans known.args.owed _
+          ∙ ap (λ b. set (specs.loans o old.loans) known.args.owed record { pool = b; price = specs.price l.price; })
+            (known.collect-pool.ensures.value _ here known.in_ok-pool.is)
+
+    q : Terms
+    q = specs.deal known.deal-deal.result
+
+    q-is : q ≡ local-terms (specs.standing o old) d c (specs.loan here l) (specs.collateral x) known.args.limit
+    q-is = known.deal-deal.ensures.value o here known.element-self-portfolio-debts.value
+      known.element-self-portfolio-held.value refl refl
+
+    paid : (r ≡ pay l.pool.index d.amount q.most)
+        × (0 < q.most)
+        × (r.cleared ≤ d.amount)
+        × (0 < d.amount → 0 < r.cleared)
+    paid = known.payment-payment.ensures.value _ known.in_ok-payment.is
+
+    owes : 0 < d.amount
+    owes = grind_qf (known.check-2.ensures.ok known.in_ok-check-2.is)
+
+    holds-some : 0 < c.amount
+    holds-some = grind_qf (known.check-3.ensures.ok known.in_ok-check-3.is)
+
+    prices : (l.price.fresh ≡ true) × (x.price.fresh ≡ true)
+    prices = elim known.after-if-fresh.branch [
+      | inl way ↦ (way.if-fresh.is, way.if-fresh-then-fresh.is)
+      | inr way ↦ absurd (grind_qf (known.check-4.ensures.ok known.in_ok-check-4.is, way.value-is))
+    ]
+
+    others : List Entry
+    others = leave (map specs.entry old.portfolio.debts) known.args.owed d (d.amount - r.cleared)
+
+    last : known.flag_alone-last.result ≡ old.portfolio.flag && isEmpty others
+    last = known.flag_alone-last.ensures.value ∙ ap (λ es. old.portfolio.flag && isEmpty es) debts-is
+
+    seized : got ≡ seizure (old.portfolio.flag && isEmpty others) r.cost l.price.high q.bonus x.price.sale c.amount
+    seized = known.bought-seized.ensures.value ∙ ap (λ b. seizure b r.cost l.price.high q.bonus x.price.sale c.amount) last
+
+    some-got : 0 < got
+    some-got = grind_qf (known.check-5.ensures.ok known.in_ok-check-5.is)
+
+    enough : known.args.least * r.cost ≤ got * known.args.limit
+    enough = grind_qf (known.check-6.ensures.ok known.in_ok-check-6.is)
+
+    rest : eqb got c.amount || enoughLeft (specs.pool here l.pool) (d.amount - r.cleared) ≡ true
+    rest = elim known.after-if-seized-amount.branch [
+      | inl way ↦ elim way.after-if-seized-amount-2.branch [
+        | inl a ↦ grind_qf (a.if-seized-amount.is)
+        | inr b ↦
+          let left-enough : enoughLeft (specs.pool here l.pool) (d.amount - r.cleared) ≡ true =
+            rw (sym left.0) (sym (b.enough_left.ensures.value here) ∙ b.if-enough_left.is) in
+          either left-enough
+      ]
+      | inr way ↦ absurd (grind_qf (known.check-7.ensures.ok known.in_ok-check-7.is, way.value-is))
+    ]
+      where
+        either : {a b : Bool} → b ≡ true → a || b ≡ true
+        either h = grind_qf
+
+    may : local-may-liquidate (specs.standing o old) ≡ true
+    may = (known.due-due.ensures.value _ o known.in_ok-due.is).1
+
+    runs : local-liquidate (specs.standing o old) known.args.owed known.args.held known.args.limit known.args.least
+      ≡ some (local-settle (record (specs.standing o old) {
+        portfolio = record (specs.portfolio old.portfolio) {
+          held = leave (map specs.entry old.portfolio.held) known.args.held c (c.amount - got);
+          debts = leave (map specs.entry old.portfolio.debts) known.args.owed d (d.amount - r.cleared);
+        };
+        loans = set (specs.loans o old.loans) known.args.owed (with-pool (collect old.portfolio.flag r) (specs.loan here l));
+      }), record { cost = r.cost; seized = got })
+    runs =
+        liquidate_runs (specs.standing o old) known.args.owed known.args.held known.args.limit known.args.least got d c
+          (specs.loan here l) (specs.collateral x) q r
+          (map_there specs.entry old.portfolio.debts known.args.owed known.element-self-portfolio-debts.value known.element-self-portfolio-debts.is)
+          (map_there specs.entry old.portfolio.held known.args.held known.element-self-portfolio-held.value known.element-self-portfolio-held.is)
+          (loan_at o old.loans known.args.owed l known.element-self-loans.is)
+          (map_there specs.collateral old.collateral known.args.held x known.element-self-collateral.is)
+          owes holds-some may prices.0 prices.1 q-is paid.0 (paid.3 owes) seized some-got enough rest

@@ -1,0 +1,13 @@
+-- Every call that the circle may make stays outside of its own memory.
+
+from Claim.Wanted use claim
+use Keeps.Whenever as whenever
+from RattleDenotation.Platform use Event
+from RattleMiniProof.Whole.Careful use is_careful
+from Solana.Loaded use no_inputs
+from std.Bool use true
+from std.List use List
+from std.Path use ◌≡◌
+
+pub careful : (trace : List Event) → (claim no_inputs).always trace → is_careful trace ≡ true
+careful = whenever.careful

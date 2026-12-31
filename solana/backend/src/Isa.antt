@@ -1,0 +1,138 @@
+-- Parts of this are Rattle's, from its bootstrap/backend/src/Code.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- The instructions of Solana's machine, version 3, as code.
+--
+-- Each instruction takes one slot of 8 bytes: the operation, two registers of 4 bits, an offset of
+-- 16 bits and a number of 32 bits. A jump counts slots, and code counts bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from RattleMini.Code use Code, given, nothing, piece, ◌++◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+
+abbrev pub Reg : Type 0
+Reg = ℕ
+
+-- `r9` points to the frame. Calls keep it, and `r6` to `r8`.
+abbrev pub frame : Reg
+frame = 9
+
+-- `offset` and `number` are what the bits say, so a negative one is given as a complement.
+unfoldable pub slot : (operation : ℕ) (to from : Reg) (offset number : ℕ) → Code
+slot operation to from offset number =
+    piece 8 (operation + 256 * (to + 16 * from) + 2 ^ 16 * (offset % 2 ^ 16) + 2 ^ 32 * (number % 2 ^ 32))
+
+pub data Op : Type 0 where
+  add sub mul div rem or and xor lsh rsh arsh mov : Op
+
+abbrev pub op_code : Op → ℕ
+op_code add = 0x07
+op_code sub = 0x17
+op_code mul = 0x27
+op_code div = 0x37
+op_code or = 0x47
+op_code and = 0x57
+op_code lsh = 0x67
+op_code rsh = 0x77
+op_code rem = 0x97
+op_code xor = 0xA7
+op_code mov = 0xB7
+op_code arsh = 0xC7
+
+-- The number has to be below 2^31, since the machine extends its sign.
+unfoldable pub alu : Op → Reg → (number : ℕ) → Code
+alu op r n = given (ltb n (2 ^ 31)) (slot (op_code op) r 0 0 n)
+
+unfoldable pub alu_reg : Op → (to from : Reg) → Code
+alu_reg op to from = slot (op_code op + 8) to from 0 0
+
+-- Copies the low 32 bits, and clears the others.
+unfoldable pub mov32 : (to from : Reg) → Code
+mov32 to from = slot 0xBC to from 0 0
+
+unfoldable pub load_number : Reg → ℕ → Code
+load_number r n = elim (ltb n (2 ^ 31)) [
+  | true ↦ alu mov r n
+  | false ↦ slot 0x18 r 0 0 n ++ slot 0 0 0 0 (n / 2 ^ 32)
+]
+
+abbrev pub width_code : Width → ℕ
+width_code Bits32 = 0x00
+width_code Bits16 = 0x08
+width_code Bits8 = 0x10
+width_code Bits64 = 0x18
+
+-- An address: a register, and an offset that is added, or else subtracted.
+pub data Address : Type 0 where
+  over under : Reg → (offset : ℕ) → Address
+
+unfoldable pub with_offset : Address → (Reg → (offset : ℕ) → Code) → Code
+with_offset (over r n) code = given (ltb n (2 ^ 15)) (code r n)
+with_offset (under r n) code = given (leb n (2 ^ 15)) (code r (2 ^ 16 - n))
+
+unfoldable pub load : Width → (to : Reg) → Address → Code
+load w to at = with_offset at λ r offset. slot (0x61 + width_code w) to r offset 0
+
+unfoldable pub store : Width → Address → (from : Reg) → Code
+store w at from = with_offset at λ r offset. slot (0x63 + width_code w) r from offset 0
+
+unfoldable pub store_number : Width → Address → (number : ℕ) → Code
+store_number w at n = with_offset at λ r offset. given (ltb n (2 ^ 31)) (slot (0x62 + width_code w) r 0 offset n)
+
+-- ---- Jumps, over a number of bytes of code, which has to be whole slots
+
+pub data Test : Type 0 where
+  eq ne lt ge gt slt sge : Test
+
+abbrev pub test_code : Test → ℕ
+test_code eq = 0x15
+test_code gt = 0x25
+test_code ge = 0x35
+test_code ne = 0x55
+test_code sge = 0x75
+test_code lt = 0xA5
+test_code slt = 0xC5
+
+abbrev pub jump_size : ℕ
+jump_size = 8
+
+abbrev pub reaches : (distance : ℕ) → Code → Code
+reaches distance = given (ltb distance (2 ^ 18) && eqb (distance % 8) 0)
+
+unfoldable pub jump : (distance : ℕ) → Code
+jump distance = reaches distance (slot 0x05 0 0 (distance / 8) 0)
+
+-- `distance` includes the jump itself.
+unfoldable pub jump_back : (distance : ℕ) → Code
+jump_back distance = reaches distance (slot 0x05 0 0 (2 ^ 16 - distance / 8) 0)
+
+pub data Operand : Type 0 where
+  reg : Reg → Operand
+  num : ℕ → Operand
+
+unfoldable pub jump_if : Test → Reg → Operand → (distance : ℕ) → Code
+jump_if test a (reg b) distance = reaches distance (slot (test_code test + 8) a b (distance / 8) 0)
+jump_if test a (num n) distance =
+    reaches distance (given (ltb n (2 ^ 31)) (slot (test_code test) a 0 (distance / 8) n))
+
+unfoldable pub jump_over : (distance : ℕ) → Code
+jump_over zero = nothing
+jump_over (suc less) = jump (suc less)
+
+-- ---- Calls
+
+unfoldable pub call_reg : Reg → Code
+call_reg r = slot 0x8D r 0 0 0
+
+-- By the hash of its name.
+unfoldable pub system_call : (hash : ℕ) → Code
+system_call hash = slot 0x85 0 0 0 hash
+
+unfoldable pub leave : Code
+leave = slot 0x95 0 0 0 0
+
+abbrev pub concat : List Code → Code
+concat [] = nothing
+concat (first ∷ rest) = first ++ concat rest

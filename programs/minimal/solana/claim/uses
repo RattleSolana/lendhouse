@@ -1,0 +1,7 @@
+kernel/model
+solana/accounts/model
+programs/minimal/model
+kernel
+solana/accounts
+programs/minimal
+solana/onchain

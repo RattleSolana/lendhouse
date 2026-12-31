@@ -1,0 +1,153 @@
+-- What ../src/layout.rt reads from the account
+from RattleGenerated.Prelude use ThisTarget
+mod Layout ⦃this_target : ThisTarget⦄ where
+
+use Rattle.minimal.specs as specs
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.kernel.specs.Facts use ok_same
+from Rattle.minimal.crate.needs use
+    layout-read_book-returns-goal, layout-read_price-returns-goal, layout-read_seat-returns-goal,
+    layout-write_count-returns-goal, layout-write_counts-returns-goal, layout-write_first-returns-goal,
+    layout-write_new_seat-returns-goal, layout-write_quotes-returns-goal, layout-write_seat-returns-goal,
+    layout-write_settings-returns-goal
+from lendhouse.Local use Price, no-price, price-of
+from lendhouse.Spec use Listing, PRICE-BOUND, Pool, Quote, expired, malformed, update
+from minimal.Book use Head, Seat, head-in, seat-in
+from minimal.Rows use update_here
+from minimal.Writing use
+    Rewrites, count_written, counts_written, first_written, quotes_written, seat_read, seat_written, settings_written,
+    then_seat, who_written
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from solana.Loops use cut_out
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub layout-read_seat-returns {𝓁} : layout-read_seat-returns-goal {𝓁}
+layout-read_seat-returns known =
+    rw (seat_read known.args.raw.now known.args.place, known.read_u64.ensures.value, known.read_u64-2.ensures.value,
+      known.read_u64-3.ensures.value, known.read_u64-4.ensures.value, known.seat_start-at.ensures.value) refl
+
+pub layout-read_book-returns {𝓁} : layout-read_book-returns-goal {𝓁}
+unfolding head-in
+layout-read_book-returns known b is =
+    rw (sym (ok_same is))
+      (ap (λ (l : Listing). record l { total = known.read_u64.result; vault = known.read_u64.result })
+          (known.read_listing.ensures.value _)
+        ∙ rw known.read_u64.ensures.value refl,
+        ap
+          (λ (p : Pool). record p {
+            cash = known.read_u64-2.result;
+            performing = known.read_u64-3.result;
+            flagged = known.read_u64-4.result;
+            lost = known.read_u64-5.result;
+            reserve = known.read_u128.result;
+            room = known.read_u64-8.result;
+            index = known.read_u64-6.result;
+            shares = known.read_u64-7.result;
+            vault = known.read_u64-2.result;
+          })
+          (known.read_new_pool.ensures.value _)
+          ∙ rw (known.read_u64-2.ensures.value, known.read_u64-3.ensures.value, known.read_u64-4.ensures.value, known.read_u64-5.ensures.value,
+            known.read_u128.ensures.value, known.read_u64-6.ensures.value, known.read_u64-7.ensures.value, known.read_u64-8.ensures.value, known.read_u64-9.ensures.value) refl,
+        known.sound.ensures.value (known.check.ensures.ok known.in_ok-check.is))
+
+pub layout-read_price-returns {𝓁} : layout-read_price-returns-goal {𝓁}
+layout-read_price-returns known =
+    let (is, small, last) = known.price.ensures.some _ refl in
+    (is ∙ rw (known.read_u64.ensures.value, known.read_u64-2.ensures.value, known.read_u64-3.ensures.value) refl, small, last)
+
+pub layout-write_seat-returns {𝓁} : layout-write_seat-returns-goal {𝓁}
+layout-write_seat-returns known =
+    let (circle, few) = known.requires in
+    let s : Seat = specs.seat (seat-in known.args.raw.old known.args.place).who known.args.seat in
+    let flag : known.if-flag.value ≡ cond known.args.seat.flag 1 0 =
+      elim known.if-flag.branch [ inl way ↦ rw (way.value-is, way.if-flag.is) refl | inr way ↦ rw (way.value-is, way.if-flag.is) refl ] in
+    subst (λ ys. Rewrites ys (head-in known.args.raw.old) (update (seat-in known.args.raw.old) known.args.place s))
+      (sym
+        (rw (known.end-raw, known.write_u64-4.ensures.value, known.write_u64-3.ensures.value, known.write_u64-2.ensures.value,
+          known.write_u64.ensures.value, known.seat_start-at.ensures.value, flag) refl))
+      (seat_written known.args.raw.old circle.long circle.tag known.args.place s few
+        (record { held = omega known.ranges.seat-held; debt = omega known.ranges.seat-debt; shares = omega known.ranges.seat-shares }) refl)
+
+-- The second of two writes to a seat is the one that counts.
+then_new : {ys zs new : List ℕ} {h : Head} {seats : ℕ → Seat} {i : ℕ} {s s' : Seat}
+    → new ≡ zs
+    → Rewrites ys h (update seats i s)
+    → Rewrites zs (head-in ys) (update (seat-in ys) i s')
+    → Rewrites new h (update seats i s')
+then_new {ys = ys} {zs} {new} {h} {seats} {i} {s} {s'} is one two =
+    let R = then_seat one two in
+    rw is (record {
+      long = R.long;
+      tag = R.tag;
+      head = R.head;
+      seated = λ j few. R.seated j few ∙ twice (eqb j i);
+    })
+  where
+    twice : {a : Seat} (c : Bool) → cond c s' (cond c s a) ≡ cond c s' a
+    twice true = refl
+    twice false = refl
+
+pub layout-write_new_seat-returns {𝓁} : layout-write_new_seat-returns-goal {𝓁}
+layout-write_new_seat-returns known =
+    let (circle, few) = known.requires in
+    let who = known.args.who.now in
+    let one : Rewrites known.borrow-write.new (head-in known.args.raw.old)
+        (update (seat-in known.args.raw.old) known.args.place (record (seat-in known.args.raw.old known.args.place) { who = who })) =
+      rw (known.write.ensures.value, known.seat_start.ensures.value)
+        (who_written known.args.raw.old circle.long circle.tag known.args.place who few known.ranges.who-length) in
+    let mine : (seat-in known.borrow-write.new known.args.place).who ≡ who =
+      ap (λ (s : Seat). s.who) (one.seated known.args.place few ∙ update_here (seat-in known.args.raw.old) known.args.place _) in
+    then_new {s = record (seat-in known.args.raw.old known.args.place) { who = who }} known.end-raw one
+      (subst (λ w. Rewrites known.borrow-write_seat.new (head-in known.borrow-write.new)
+            (update (seat-in known.borrow-write.new) known.args.place (record { who = w; held = 0; debt = 0; shares = 0; flag = false })))
+        mine known.write_seat.ensures.value)
+
+pub layout-write_counts-returns {𝓁} : layout-write_counts-returns-goal {𝓁}
+layout-write_counts-returns known =
+    rw (known.end-raw, known.write_u64-9.ensures.value, known.write_u128.ensures.value, known.write_u64-8.ensures.value, known.write_u64-7.ensures.value,
+      known.write_u64-6.ensures.value, known.write_u64-5.ensures.value, known.write_u64-4.ensures.value, known.write_u64-3.ensures.value,
+      known.write_u64-2.ensures.value, known.write_u64.ensures.value)
+      (counts_written known.args.raw.old known.requires.long known.requires.tag known.args.total (specs.count known.args.pool.now)
+        (omega known.ranges.total) (record {
+          cash = omega known.ranges.pool-cash;
+          performing = omega known.ranges.pool-performing;
+          flagged = omega known.ranges.pool-flagged;
+          lost = omega known.ranges.pool-lost;
+          index = omega known.ranges.pool-index;
+          shares = omega known.ranges.pool-shares;
+          time = omega known.ranges.pool-last_time;
+          reserve = omega known.ranges.pool-reserve;
+          room = omega known.ranges.pool-room;
+        }))
+
+pub layout-write_quotes-returns {𝓁} : layout-write_quotes-returns-goal {𝓁}
+layout-write_quotes-returns known =
+    rw (known.end-raw, known.write_u64-6.ensures.value, known.write_u64-5.ensures.value, known.write_u64-4.ensures.value,
+      known.write_u64-3.ensures.value, known.write_u64-2.ensures.value, known.write_u64.ensures.value)
+      (quotes_written known.args.raw.old known.requires.long known.requires.tag known.args.low known.args.high known.args.cash_low
+        known.args.cash_high known.args.now
+        (omega known.ranges.low, omega known.ranges.high, omega known.ranges.cash_low, omega known.ranges.cash_high, omega known.ranges.now))
+
+pub layout-write_count-returns {𝓁} : layout-write_count-returns-goal {𝓁}
+layout-write_count-returns known =
+    rw (known.end-raw, known.write_u64.ensures.value)
+      (count_written known.args.raw.old known.requires.long known.requires.tag known.args.count (omega known.ranges.count))
+
+pub layout-write_settings-returns {𝓁} : layout-write_settings-returns-goal {𝓁}
+layout-write_settings-returns known =
+    rw (known.end-raw, known.write.ensures.value, known.index.ensures.value, cut_out 1 104 known.args.data.now)
+      (settings_written known.args.raw.old known.requires.0.long known.requires.0.tag known.args.data.now known.requires.1)
+
+pub layout-write_first-returns {𝓁} : layout-write_first-returns-goal {𝓁}
+layout-write_first-returns known =
+    subst (λ ys. Rewrites ys (record (head-in ys) {
+          owner = known.args.owner.now; collateral-vault = known.args.collateral.now; cash-vault = known.args.cash.now; bump = known.args.bump; count = 0;
+        }) (seat-in ys))
+      (sym
+        (rw (known.end-raw, known.write_u64-2.ensures.value, known.write-4.ensures.value, known.write-3.ensures.value, known.write-2.ensures.value,
+          known.write.ensures.value, known.write_u64.ensures.value) refl))
+      (first_written known.args.raw.old known.args.owner.now known.args.collateral.now known.args.cash.now known.args.bump known.requires
+        known.ranges.owner-length known.ranges.collateral-length known.ranges.cash-length)

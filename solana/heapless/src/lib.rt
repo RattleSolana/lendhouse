@@ -1,0 +1,22 @@
+//! An allocator that has no memory to give. A program that doesn't name its allocator gets the one of `std`,
+//! whose statics can be written, and a program on Solana has nowhere to keep those.
+
+#![total]
+
+use core::alloc::{AllocError, Allocator};
+
+#[derive(Clone, Copy)]
+pub struct Nothing;
+
+unsafe impl Allocator for Nothing {
+    ghost heap = { λ _. specs.no_heap };
+    ghost Extra = { specs.Extra };
+
+    #[inline]
+    fn allocate(&self, _size: usize, _align: usize) -> Result<*mut u8, AllocError> {
+        Err(AllocError)
+    }
+
+    #[inline]
+    unsafe fn deallocate(&self, _block: *mut u8, _size: usize, _align: usize) {}
+}

@@ -1,0 +1,35 @@
+-- What a function's calls did, for a contract: the memory that they led to, and what they told
+from Prim.Native.Nat use ℕ
+from Rattle.onchain.specs.Calls use joined
+from Rattle.onchain.specs.World use Ask, HEAP, Honest, State, World, begin, put, read, run
+from Rattle.std.specs.System.Io use Exchange
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub Answers : Type 0
+Answers = ℕ → World
+
+-- The calls after `old` in `new` take the state to `next` of it, and `Told` holds of the one before.
+pub record Leads (old new : List Exchange) (next : Answers → State → State) (Told : Answers → State → Type 0) :
+    Type 0 where
+  pub shows : (answers : Answers) (first : World)
+      → Honest answers (begin first) new
+      → let s : State = run answers (begin first) old in
+        Honest answers (begin first) old × (run answers (begin first) new ≡ next answers s) × Told answers s
+
+abbrev pub same : Answers → State → State
+same _ s = s
+
+abbrev pub puts : (address : ℕ) → List ℕ → Answers → State → State
+puts address bytes _ s = record s { world = put address bytes s.world }
+
+-- After one of Solana's calls, which sends this
+abbrev pub asking : (hash : ℕ) → List (List ℕ) → Answers → State → State
+asking hash words answers s = record {
+  world = answers (length s.asked);
+  asked = s.asked ++ [ record { hash = hash; words = joined words; before = put HEAP (joined words) s.world } ];
+}
+
+abbrev pub Always : Answers → State → Type 0
+Always _ _ = Unit {0}

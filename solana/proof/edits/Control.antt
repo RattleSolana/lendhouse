@@ -1,0 +1,8 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== A system call goes to a routine of ours.
+pub mod Calls
+---- becomes
+pub mod Calls
+pub mod Asking

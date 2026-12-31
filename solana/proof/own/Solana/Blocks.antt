@@ -1,0 +1,136 @@
+-- Routines that work in the first registers only: straight lines, and choices between them.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Code use Code, nothing, size_of, ◌++◌
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of, size_of-join, size_of-nothing
+from RattleMiniProof.Solana.Instructions use IsReg, if_size_is, jump_size_is, operand_of, step_if, step_jump, test_for
+from RattleMiniProof.Solana.Lines use
+    AreRegisters, CanDo, Hold, Line, OnlyThese, Values, after_lines, is_simple, lines_code, lines_run, simple_can
+from RattleMiniProof.Solana.Running use From, Goal, Linked, Runner, World, same_address
+from RattleMiniProof.Solana.Station use Runs
+from Solana.Division use either, unless
+use Solana.Isa as I
+use SolanaMachine.Machine as M
+from SolanaMachine.Machine use Core
+from std.Bool use false, true
+from std.List use List
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+abbrev pub own : ℕ → I.Reg
+own k = k
+
+pub are_own : AreRegisters own 9
+are_own = record {
+  small = λ _ inside. omega only inside;
+  differ = λ _ _ _ _ same. same;
+}
+
+abbrev pub Holds : Values → Core → Type 0
+Holds = Hold own 9
+
+abbrev pub Alike : (s t : Core) → Type 0
+Alike = OnlyThese own 9
+
+pub alike : {s : Core} → Alike s s
+alike = record { others = λ _ _. refl; calls = refl; bytes = refl }
+
+pub alike_then : {s t u : Core} → Alike s t → Alike t u → Alike s u
+alike_then first second = record {
+  others = λ other differs. second.others other differs ∙ first.others other differs;
+  calls = second.calls ∙ first.calls;
+  bytes = second.bytes ∙ first.bytes;
+}
+
+abbrev pub operand_in : I.Operand → Values → ℕ
+operand_in (I.reg r) v = v r
+operand_in (I.num n) _ = n
+
+abbrev pub IsOwn : I.Operand → Type 0
+IsOwn (I.reg r) = r < 9
+IsOwn (I.num _) = Unit
+
+is_reg : (b : I.Operand) → IsOwn b → IsReg b
+is_reg (I.reg _) inside = omega only inside
+is_reg (I.num _) _ = tt
+
+has_operand : (b : I.Operand) (v : Values) (s : Core)
+    → IsOwn b → Holds v s → operand_of b s ≡ operand_in b v
+has_operand (I.reg r) _ _ inside hold = hold r inside
+has_operand (I.num _) _ _ _ _ = refl
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) (w : World runner) where
+  -- From these values, the code gets to its end with values such that this holds.
+  abbrev pub Takes : Code → Values → (Then : Values → Type 0) → Type 0
+  Takes code v Then =
+      (from : ℕ) (s : Core)
+      → At linked.text code from
+      → Holds v s
+      → Runs goal w code from s λ t. (u : Values) × Holds u t × Then u × Alike s t
+
+  mod _ {v : Values} {Then : Values → Type 0} where
+    pub lines_take : (lines : List Line)
+        → CanDo 9 lines v
+        → Then (after_lines lines v)
+        → Takes (lines_code own lines) v Then
+    lines_take lines can then from s at hold rest =
+        lines_run are_own lines v from s at can hold λ t held only.
+          rest t (after_lines lines v, held, then, only)
+
+    pub simply_take : (lines : List Line)
+        → is_simple 9 lines ≡ true
+        → Then (after_lines lines v)
+        → Takes (lines_code own lines) v Then
+    simply_take lines simple = lines_take lines (simple_can 9 lines v simple)
+
+    pub then_take : {first second : Code} {Between : Values → Type 0}
+        → Takes first v Between
+        → ((u : Values) → Between u → Takes second u Then)
+        → Takes (first ++ second) v Then
+    then_take one two from s at hold rest =
+        one from s (first_of at) hold λ t (u, held, between, only).
+          two u between _ t (rest_of at) held λ x (z, has, then, also).
+            same_address (past-join _ _ from) (rest x (z, has, then, alike_then only also))
+
+    pub unless_takes : (test : I.Test) (a : I.Reg) (b : I.Operand) (code : Code)
+        → (a < 9) × IsOwn b
+        → (M.holds (test_for test) (v a) (operand_in b v) ≡ true → Then v)
+        → (M.holds (test_for test) (v a) (operand_in b v) ≡ false → Takes code v Then)
+        → Takes (unless test a b code) v Then
+    unless_takes test a b code inside holds fails from s at hold rest =
+        let is_a = hold a inside.0 in
+        let is_b = has_operand b v s inside.1 hold in
+        let end = past-join (I.jump_if test a b (size_of code)) code from in
+        step_if test a b (size_of code) (past (unless test a b code) from) (first_of at)
+          (omega only inside, is_reg b inside.1) end
+          (λ it. rest s (v, hold, holds (rw (← is_a, ← is_b) it), alike))
+          λ it.
+            fails (rw (← is_a, ← is_b) it) _ s (rest_of at) hold λ t then.
+              same_address end (rest t then)
+
+    pub either_takes : (test : I.Test) (a : I.Reg) (b : I.Operand) (one two : Code)
+        → (a < 9) × IsOwn b
+        → (M.holds (test_for test) (v a) (operand_in b v) ≡ true → Takes one v Then)
+        → (M.holds (test_for test) (v a) (operand_in b v) ≡ false → Takes two v Then)
+        → Takes (either test a b one two) v Then
+    either_takes test a b one two inside holds fails from s at hold rest =
+        let is_a = hold a inside.0 in
+        let is_b = has_operand b v s inside.1 hold in
+        let over = I.jump (size_of one) in
+        let first = two ++ over in
+        let check = I.jump_if test a b (size_of first) in
+        let after_check = rest_of at in
+        let in_first = first_of after_check in
+        let sizes : (size_of (either test a b one two)
+              ≡ size_of check + size_of two + size_of over + size_of one)
+            × (size_of first ≡ size_of two + size_of over) =
+          omega only (size_of-join check (first ++ one), size_of-join first one, size_of-join two over) in
+        step_if test a b (size_of first) (past first (past check from)) (first_of at)
+          (omega only inside.0, is_reg b inside.1) refl
+          (λ it.
+            holds (rw (← is_a, ← is_b) it) _ s (rest_of after_check) hold λ t then.
+              same_address (omega only sizes) (rest t then))
+          λ it.
+            fails (rw (← is_a, ← is_b) it) _ s (first_of in_first) hold λ t then.
+              step_jump (size_of one) (past (either test a b one two) from) (rest_of in_first)
+                (omega only sizes) (rest t then)

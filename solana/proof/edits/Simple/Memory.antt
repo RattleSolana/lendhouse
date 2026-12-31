@@ -1,0 +1,12 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== The machine has other registers.
+record { rsp = it.rsp; rbp = it.rbp; others = it.others }
+---- becomes
+record { pointer = it.pointer; calls = it.calls }
+==== The frame has the thread pointer itself.
+                              omega only (sum.has_value,
+                                this.is_entry.is_call.passes.has_thread_pointer))))))
+---- becomes
+                              omega only sum.has_value)))))

@@ -1,0 +1,197 @@
+-- The invariant of the cross-margin model, properties 1 and 4 of docs/kernel.md §12: each
+-- total of a listing or a pool is the sum over all portfolios or stakes, and a portfolio with
+-- debts holds collateral. Of property 12, that a reserve is never more than what its pool has.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from native.Bool use eqb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+from lendhouse.Spec use
+    DEAD, Entry, MAX-INDEX, ONE, Pool, Portfolio, Stake, World, accrue, accruePool, amountIn, holding, isEmpty,
+    leave, nextIndex, owing, sumOf
+from lendhouse.Sums use Everywhere, everywhere_set, sumOf_set
+from lendhouse.Books use Reserved, accrue_reserved
+
+-- What `p` owes the pool `k`, if its flag is `fl`.
+abbrev pub owingAs : Bool → ℕ → Portfolio → ℕ
+owingAs true k p = cond p.flag (owing k p) 0
+owingAs false k p = cond p.flag 0 (owing k p)
+
+abbrev pub staked : ℕ → Stake → ℕ
+staked k s = cond (eqb s.pool k) s.shares 0
+
+-- What a pool's shares are, given the sum over the stakes.
+abbrev pub SharesOk : ℕ → ℕ → Type 0
+SharesOk all held = ((all ≡ 0) × (held ≡ 0)) ⊎ (all ≡ held + DEAD)
+
+pub record Backed (p : Portfolio) : Type 0 where
+  pub flag-owes : p.flag ≡ true → isEmpty p.debts ≡ false
+  pub debts-back : isEmpty p.debts ≡ false → isEmpty p.held ≡ false
+
+pub record Inv (w : World) : Type 0 where
+  pub total : (k : ℕ) → (w.listings k).total ≡ sumOf (holding k) w.portfolios
+  pub performing : (k : ℕ) → (w.pools k).performing ≡ sumOf (owingAs false k) w.portfolios
+  pub flagged : (k : ℕ) → (w.pools k).flagged ≡ sumOf (owingAs true k) w.portfolios
+  pub shares : (k : ℕ) → SharesOk (w.pools k).shares (sumOf (staked k) w.stakes)
+  pub cash : (k : ℕ) → (w.pools k).cash ≤ (w.pools k).vault
+  pub custody : (k : ℕ) → (w.listings k).total ≤ (w.listings k).vault
+  pub capped : (k : ℕ) → (w.listings k).total ≤ (w.listings k).cap
+  pub from-one : (k : ℕ) → ONE ≤ (w.pools k).index
+  pub to-max : (k : ℕ) → (w.pools k).index ≤ MAX-INDEX
+  pub clock : (k : ℕ) → (w.pools k).lastTime ≤ w.now
+  pub reserve : (k : ℕ) → Reserved (w.pools k)
+  pub backed : Everywhere Backed w.portfolios
+
+-- Accrual
+
+pub record Accrued (now : ℕ) (b b' : Pool) : Type 0 where
+  pub performing : b'.performing ≡ b.performing
+  pub flagged : b'.flagged ≡ b.flagged
+  pub shares : b'.shares ≡ b.shares
+  pub cash : b'.cash ≡ b.cash
+  pub vault : b'.vault ≡ b.vault
+  pub index-up : b.index ≤ MAX-INDEX → b.index ≤ b'.index
+  pub to-max : b.index ≤ MAX-INDEX → b'.index ≤ MAX-INDEX
+  pub clock : b.lastTime ≤ now → b'.lastTime ≤ now
+
+pub accrued : (c : Bool) (now : ℕ) (b : Pool) → Accrued now b (cond c (accruePool now b) b)
+unfolding nextIndex
+accrued true now b = record {
+  performing = refl;
+  flagged = refl;
+  shares = refl;
+  cash = refl;
+  vault = refl;
+  index-up = λ h. omega;
+  to-max = λ h. omega;
+  clock = λ h. omega;
+}
+accrued false now b = record {
+  performing = refl;
+  flagged = refl;
+  shares = refl;
+  cash = refl;
+  vault = refl;
+  index-up = λ h. omega;
+  to-max = λ h. h;
+  clock = λ h. h;
+}
+
+pub accrue_pres : (which : ℕ → Bool) (w : World) → Inv w → Inv (accrue which w)
+accrue_pres which w I = record {
+  total = I.total;
+  performing = λ k. (a k).performing ∙ I.performing k;
+  flagged = λ k. (a k).flagged ∙ I.flagged k;
+  shares = λ k. rw (a k).shares (I.shares k);
+  cash = λ k. omega (I.cash k, (a k).cash, (a k).vault);
+  custody = I.custody;
+  capped = I.capped;
+  from-one = λ k. omega (I.from-one k, (a k).index-up (I.to-max k));
+  to-max = λ k. (a k).to-max (I.to-max k);
+  clock = λ k. (a k).clock (I.clock k);
+  reserve = λ k. accrue_reserved (which k) w.now (w.pools k) (I.to-max k) (I.reserve k);
+  backed = I.backed;
+}
+  where
+    a : (k : ℕ) → Accrued w.now (w.pools k) ((accrue which w).pools k)
+    a k = accrued (which k) w.now (w.pools k)
+
+-- A change of one portfolio, from `p` to `p'`, with the listings and pools.
+pub record Moves (w w' : World) (p p' : Portfolio) : Type 0 where
+  pub total : (k : ℕ) → (w'.listings k).total + holding k p ≡ (w.listings k).total + holding k p'
+  pub performing : (k : ℕ)
+      → (w'.pools k).performing + owingAs false k p ≡ (w.pools k).performing + owingAs false k p'
+  pub flagged : (k : ℕ)
+      → (w'.pools k).flagged + owingAs true k p ≡ (w.pools k).flagged + owingAs true k p'
+  pub shares : (k : ℕ) → (w'.pools k).shares ≡ (w.pools k).shares
+  pub cash : (k : ℕ) → (w.pools k).cash ≤ (w.pools k).vault → (w'.pools k).cash ≤ (w'.pools k).vault
+  pub custody : (k : ℕ)
+      → (w.listings k).total ≤ (w.listings k).vault
+      → (w'.listings k).total ≤ (w'.listings k).vault
+  pub capped : (k : ℕ)
+      → (w.listings k).total ≤ (w.listings k).cap
+      → (w'.listings k).total ≤ (w'.listings k).cap
+  pub index : (k : ℕ) → (w'.pools k).index ≡ (w.pools k).index
+  pub lastTime : (k : ℕ) → (w'.pools k).lastTime ≡ (w.pools k).lastTime
+  pub reserve : (k : ℕ) → Reserved (w.pools k) → Reserved (w'.pools k)
+
+pub moves_trans : {w w1 w2 : World} {p p1 p2 : Portfolio}
+    → Moves w w1 p p1
+    → Moves w1 w2 p1 p2
+    → Moves w w2 p p2
+moves_trans a b = record {
+  total = λ k. omega (a.total k, b.total k);
+  performing = λ k. omega (a.performing k, b.performing k);
+  flagged = λ k. omega (a.flagged k, b.flagged k);
+  shares = λ k. b.shares k ∙ a.shares k;
+  cash = λ k h. b.cash k (a.cash k h);
+  custody = λ k h. b.custody k (a.custody k h);
+  capped = λ k h. b.capped k (a.capped k h);
+  index = λ k. b.index k ∙ a.index k;
+  lastTime = λ k. b.lastTime k ∙ a.lastTime k;
+  reserve = λ k R. b.reserve k (a.reserve k R);
+}
+
+pub inv_moves : {w w' : World} {i : ℕ} {p p' : Portfolio}
+    → Inv w
+    → get_elem? w.portfolios i ≡ some p
+    → Moves w w' p p'
+    → Backed p'
+    → w'.stakes ≡ w.stakes
+    → w'.now ≡ w.now
+    → w'.portfolios ≡ set w.portfolios i p'
+    → Inv w'
+inv_moves {w} {w'} {i} {p} {p'} I at m b same-stakes same-now after = record {
+  total = λ k. rw after (omega (I.total k, m.total k, sumOf_set (holding k) w.portfolios i p p' at));
+  performing =
+      λ k.
+        rw after
+          (omega (I.performing k, m.performing k, sumOf_set (owingAs false k) w.portfolios i p p' at));
+  flagged =
+      λ k.
+        rw after
+          (omega (I.flagged k, m.flagged k, sumOf_set (owingAs true k) w.portfolios i p p' at));
+  shares = λ k. rw (m.shares k, same-stakes) (I.shares k);
+  cash = λ k. m.cash k (I.cash k);
+  custody = λ k. m.custody k (I.custody k);
+  capped = λ k. m.capped k (I.capped k);
+  from-one = λ k. rw (m.index k) (I.from-one k);
+  to-max = λ k. rw (m.index k) (I.to-max k);
+  clock = λ k. rw (m.lastTime k, same-now) (I.clock k);
+  reserve = λ k. m.reserve k (I.reserve k);
+  backed = rw after (everywhere_set Backed w.portfolios i p' I.backed b);
+}
+
+-- Entries
+
+pub sumOf_leave : (f : Entry → ℕ) (es : List Entry) (slot : ℕ) (e : Entry) (a : ℕ)
+    → get_elem? es slot ≡ some e
+    → sumOf f (leave es slot e a) + f e ≡ sumOf f es + f (record e { amount = a })
+sumOf_leave f es slot e a at = sumOf_set f es slot e (record e { amount = a }) at
+
+pub amountIn_same : (k n : ℕ) → amountIn k (record { asset = k; amount = n }) ≡ n
+amountIn_same k n = grind_qf
+
+-- What `put` did.
+pub record Put (es es' : List Entry) (slot k a : ℕ) : Type 0 where
+  pub here : Entry
+  pub was-at : get_elem? es slot ≡ some here
+  pub same-asset : (eqb here.amount 0 ≡ true) ⊎ (here.asset ≡ k)
+  pub now-is : es' ≡ set es slot (record { asset = k; amount = here.amount + a })
+
+pub sumOf_put : {es es' : List Entry} {slot k a : ℕ} (j : ℕ)
+    → Put es es' slot k a
+    → sumOf (amountIn j) es' ≡ sumOf (amountIn j) es + cond (eqb j k) a 0
+sumOf_put {es} {es'} {slot} {k} {a} j r =
+    let moved = sumOf_set (amountIn j) es slot r.here
+        (record { asset = k; amount = r.here.amount + a }) r.was-at in
+    rw r.now-is (omega (moved, one r.same-asset))
+  where
+    one : (eqb r.here.amount 0 ≡ true) ⊎ (r.here.asset ≡ k)
+        → amountIn j (record { asset = k; amount = r.here.amount + a })
+          ≡ amountIn j r.here + cond (eqb j k) a 0
+    one s = grind_qf

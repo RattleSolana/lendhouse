@@ -1,0 +1,239 @@
+-- Every turn of a circle is calls of the kernel that do their part, as lendhouse.Contract has it.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌
+from native.Bool use eqb, ltb
+from native.List use set
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Contract use Calls, Passes, Stores, and, done
+use lendhouse.Contract as contract
+from lendhouse.Local use loan-of
+from lendhouse.Resets use reset-listing, resets-listing, resets-pool
+from lendhouse.Spec use
+    Entry, Listing, Pool, Portfolio, Quote, Stake, World, accrue, accruePool, amountIn, emptyPortfolio, nextIndex,
+    only, owed-by, sumOf, takeOut, update
+from lendhouse.Standing use Standing, Trade
+from solana.Bytes use piece
+from solana.Chain use Key
+
+from minimal.Book use
+    Head, Seat, accrued-if, alone, entry, first-pool, no-listing, no-pool, none-owed, owes, portfolio-of, rows, said, shown,
+    stake-of, u64, world
+from minimal.Rows use alone_new, rows_get, rows_same, rows_set, update_here, update_other
+from minimal.Shapes use Slim, borrow_slim, liquidate_slim, mark_slim, slim_pools, withdraw_slim
+from minimal.Turns use
+    Money, Same, Turn, amount, asked-listing, asked-pool, asker, borrows, deposits, joins, least, liquidates, marks, new-seat, other,
+    prices, redeems, repays, resets, seat, supplies, withdraws
+
+worlds : {w w' : World}
+    → w.listings ≡ w'.listings
+    → w.pools ≡ w'.pools
+    → w.portfolios ≡ w'.portfolios
+    → w.stakes ≡ w'.stakes
+    → w.now ≡ w'.now
+    → w ≡ w'
+worlds l b p s n = λ i. record { listings = l i; pools = b i; portfolios = p i; stakes = s i; now = n i }
+
+-- One seat changes. What `f` makes of it changes too, or stays if it is the same.
+mod _ {A : Type 0} (f : Seat → A) (n : ℕ) (seats : ℕ → Seat) (i : ℕ) (s : Seat) (inside : i < n) where
+  pub one_changes : rows n (λ j. f (update seats i s j)) ≡ set (rows n (λ j. f (seats j))) i (f s)
+  one_changes =
+      rows_set n (λ j. f (seats j)) (λ j. f (update seats i s j)) i inside (λ j e. ap f (update_other seats i j s e))
+        ∙ ap (λ s. set (rows n (λ j. f (seats j))) i (f s)) (update_here seats i s)
+
+  pub one_stays : f s ≡ f (seats i) → rows n (λ j. f (update seats i s j)) ≡ rows n (λ j. f (seats j))
+  one_stays same = rows_same n _ _ λ j _. go j (eqb j i) refl
+    where
+      go : (j : ℕ) (c : Bool) → eqb j i ≡ c → f (cond c s (seats j)) ≡ f (seats j)
+      go j true e = let is : j ≡ i = grind_qf in rw is same
+      go j false e = refl
+
+one_joins : {A : Type 0} (f : Seat → A) (n : ℕ) (seats : ℕ → Seat) (new : Seat)
+    → rows (suc n) (λ j. f (update seats n new j)) ≡ rows n (λ j. f (seats j)) ++ [ f new ]
+one_joins f n seats new =
+    rw (rows_same n (λ j. f (seats j)) (λ j. f (update seats n new j))
+          λ j less. ap f (update_other seats n j new (let far : j < n = less in grind_qf)),
+        update_here seats n new)
+      refl
+
+stakes_stay : (n : ℕ) (seats : ℕ → Seat) (i : ℕ) (s : Seat)
+    → i < n
+    → Same (seats i) s
+    → rows n (λ j. stake-of (update seats i s j)) ≡ rows n (λ j. stake-of (seats j))
+stakes_stay n seats i s inside same =
+    one_stays stake-of n seats i s inside (ap (λ x. record { pool = 0; shares = x }) same.shares)
+
+-- What the kernel gave back for a seat is stored, with the pool as that was if there was no debt.
+stores : {now : ℕ} {h h' : Head} {seats : ℕ → Seat} {i : ℕ} {s : Seat} {a : Standing} (debt : ℕ)
+    → i < h.count
+    → h'.count ≡ h.count
+    → a.portfolio ≡ portfolio-of s
+    → Same (seats i) s
+    → Slim a
+    → h'.pool ≡ first-pool a h.pool
+    → (debt ≡ 0 → h'.pool ≡ h.pool)
+    → Stores (world now h seats) (world now h' (update seats i s)) i (entry debt ∷ none-owed) a
+stores {now} {h} {h'} {seats} {i} {s} {a} debt inside count shape same S new old = record {
+  portfolio =
+      ap (λ n. rows n (λ j. portfolio-of (update seats i s j))) count ∙ one_changes portfolio-of h.count seats i s inside
+        ∙ ap (set (rows h.count (λ j. portfolio-of (seats j))) i) (sym shape);
+  pools = slim_pools {a = a} {b = h.pool} S debt (alone no-pool h'.pool) new;
+  other-pools = λ k z. others k (eqb k 0) refl z;
+  stakes = ap (λ n. rows n (λ j. stake-of (update seats i s j))) count ∙ stakes_stay h.count seats i s inside same;
+  time = refl;
+}
+  where
+    others : (k : ℕ) (c : Bool)
+        → eqb k 0 ≡ c
+        → sumOf (amountIn k) (entry debt ∷ none-owed) ≡ 0
+        → cond c h'.pool no-pool ≡ cond c h.pool no-pool
+    others k true e z =
+        let is : k ≡ 0 = grind_qf in
+        let sum : debt + 0 ≡ 0 = subst (λ k. sumOf (amountIn k) (entry debt ∷ none-owed) ≡ 0) is z in
+        old (omega sum)
+    others k false e z = refl
+
+passes : {now : ℕ} {h : Head} {seats : ℕ → Seat} {b : Pool} (i : ℕ) (which : ℕ → Bool)
+    → i < h.count
+    → accrued-if (which 0) now h.pool ≡ b
+    → Passes (accrue which (world now h seats)) i (shown now h.listing b (seats i))
+unfolding shown
+passes {now} {h} {seats} {b} i which inside is = record {
+  portfolio = rows_get h.count (λ j. portfolio-of (seats j)) i inside;
+  collateral = (inr refl, (inl refl, (inl refl, (inl refl, (inl refl, (inl refl, (inl refl, (inl refl, tt))))))));
+  loans = (inr (ap (loan-of now) is), (inl refl, (inl refl, (inl refl, tt))));
+}
+
+either : (c : Bool) → (c || true) ≡ true
+either true = refl
+either false = refl
+
+flip : {a b : ℕ} → eqb a b ≡ false → eqb b a ≡ false
+flip e = grind_qf
+
+accrued_index : (now : ℕ) (b : Pool) → 0 < b.index → 0 < (accruePool now b).index
+unfolding nextIndex
+accrued_index now b h = omega h
+
+owing_some : (n : ℕ) → 0 < n → ltb 0 (n + 0) ≡ true
+owing_some n h = let more : 0 < n + 0 = omega h in grind_qf
+
+pub turn_calls : {now : ℕ} {ix : List ℕ} {h : Head} {seats : ℕ → Seat} {who : Key} {h' : Head}
+    {seats' : ℕ → Seat} {m : Money}
+    → Turn now ix h seats who h' seats' m
+    → 0 < h.pool.index
+    → Calls (world now h seats) (world now h' seats')
+unfolding shown
+turn_calls {now} {ix} {h} {seats = seats} (resets _ L total B debts) _ =
+    let w1 : World = world now (record h { listing = reset-listing h.listing (asked-listing ix) }) seats in
+    and {w' = w1} (and {w = world now h seats} {w' = world now h seats} done
+        (contract.resets (resets-listing 0 (asked-listing ix) L total (worlds (alone_new _ h.listing _) refl refl refl refl))))
+      (contract.resets (resets-pool 0 (asked-pool now ix) B debts (worlds refl (alone_new _ h.pool _) refl refl refl)))
+turn_calls {now} {ix} {h} {seats = seats} (prices _ _ _) _ =
+    let l : Listing = record h.listing { quote = said (u64 1 ix) (u64 9 ix) now } in
+    let w1 : World = world now (record h { listing = l }) seats in
+    and {w' = w1} (and {w = world now h seats} {w' = world now h seats} done (contract.quotes-listing 0 _ (worlds (alone_new _ h.listing l) refl refl refl refl)))
+      (contract.quotes-pool 0 _ (worlds refl (alone_new _ h.pool _) refl refl refl))
+turn_calls {now} {ix} {h} {seats = seats} (joins _ _) _ =
+    let w : World = world now h seats in
+    let new : Seat = new-seat (piece 1 32 ix) in
+    let one-more : h.count + 1 ≡ suc h.count = omega in
+    and (and {w = w} {w' = w} {w'' = record w { portfolios = w.portfolios ++ [ emptyPortfolio ] }} done (contract.opens-portfolio refl))
+      (contract.opens-stake 0 (worlds refl refl
+          (ap (λ n. rows n (λ j. portfolio-of (update seats h.count new j))) one-more ∙ one_joins portfolio-of h.count seats new)
+          (ap (λ n. rows n (λ j. stake-of (update seats h.count new j))) one-more ∙ one_joins stake-of h.count seats new) refl))
+turn_calls {now} {ix} {h} {seats = seats} (supplies minted b _ inside run) _ =
+    let i : ℕ = seat ix in
+    let s : Seat = seats i in
+    let s' : Seat = record s { shares = s.shares + minted } in
+    and {w' = world now h seats} done (contract.supplies i (amount ix) (least ix) minted (stake-of s) b (rows_get h.count (λ j. stake-of (seats j)) i inside) run
+        (worlds refl (alone_new _ h.pool b) (one_stays portfolio-of h.count seats i s' inside refl)
+          (one_changes stake-of h.count seats i s' inside) refl))
+turn_calls {now} {ix} {h} {seats = seats} (redeems atoms b _ inside run) _ =
+    let i : ℕ = seat ix in
+    let s : Seat = seats i in
+    let s' : Seat = record s { shares = s.shares - amount ix } in
+    and {w' = world now h seats} done (contract.redeems i (amount ix) (least ix) atoms (stake-of s) b (rows_get h.count (λ j. stake-of (seats j)) i inside) run
+        (worlds refl (alone_new _ h.pool b) (one_stays portfolio-of h.count seats i s' inside refl)
+          (one_changes stake-of h.count seats i s' inside) refl))
+turn_calls {now} {ix} {h} {seats = seats} (deposits l s' _ inside run same) _ =
+    let i : ℕ = seat ix in
+    and {w' = world now h seats} done (contract.deposits i 0 0 (amount ix) (portfolio-of (seats i)) (portfolio-of s') l
+        (rows_get h.count (λ j. portfolio-of (seats j)) i inside) run
+        (worlds (alone_new _ h.listing l) refl (one_changes portfolio-of h.count seats i s' inside)
+          (stakes_stay h.count seats i s' inside same) refl))
+turn_calls {now} {ix} {h} {seats = seats} (repays cost b s' _ inside run same) _ =
+    let i : ℕ = seat ix in
+    let s : Seat = seats i in
+    and {w' = world now h seats} done (contract.repays i 0 (amount ix) cost (portfolio-of s) (portfolio-of s') (entry s.debt) b
+        (rows_get h.count (λ j. portfolio-of (seats j)) i inside) refl run
+        (worlds refl (alone_new _ h.pool b) (one_changes portfolio-of h.count seats i s' inside)
+          (stakes_stay h.count seats i s' inside same) refl))
+turn_calls {now} {ix} {h} {seats = seats} (withdraws a s' _ inside run shape same) _ =
+    let i : ℕ = seat ix in
+    let s : Seat = seats i in
+    let b : Pool = accrued-if (owes s) now h.pool in
+    let l : Listing = record h.listing { total = h.listing.total - amount ix; vault = h.listing.vault - amount ix } in
+    let h' : Head = record h { listing = l; pool = b } in
+    let (S, is) = withdraw_slim {l = h.listing} {b = b} {s = s} (amount ix) run in
+    and {w' = world now h seats} done (contract.withdraws i 0 (amount ix) (shown now h.listing b s) a (entry s.held)
+        (passes {h = h} {seats = seats} {b = b} i (owed-by (portfolio-of s)) inside (ap (λ n. accrued-if (ltb 0 n) now h.pool) omega)) run
+        (stores {h = h} {h' = h'} {seats = seats} s.debt inside refl shape same S (sym (is h.pool)) λ z. rw z refl) refl (alone_new _ h.listing _))
+turn_calls {now} {ix} {h} {seats = seats} (borrows a b s' _ inside run shape is same) index =
+    let i : ℕ = seat ix in
+    let s : Seat = seats i in
+    let now-b : Pool = accruePool now h.pool in
+    let h' : Head = record h { pool = b } in
+    let (S, some-debt) = borrow_slim {l = h.listing} {b = now-b} {s = s} (amount ix) run (accrued_index now h.pool index) in
+    and {w' = world now h seats} done (contract.borrows i 0 0 (amount ix) (shown now h.listing now-b s) a
+        (passes {h = h} {seats = seats} {b = now-b} i (λ j. owed-by (portfolio-of s) j || only 0 j) inside
+          (ap (λ c. accrued-if c now h.pool) (either (owed-by (portfolio-of s) 0))))
+        refl run
+        (subst (λ (p : Portfolio). Stores (world now h seats) (world now h' (update seats i s')) i p.debts a) (sym shape)
+          (stores {h = h} {h' = h'} {seats = seats} s'.debt inside refl shape same S is
+            λ z. absurd (some-debt (rw shape (ap (λ n. n + 0) z)))))
+        refl)
+turn_calls {now} {ix} {h} {seats = seats} (liquidates a t b l left got _ inside inside' apart run _ shape is same back same') _ =
+    let i : ℕ = seat ix in
+    let j : ℕ = other ix in
+    let o : Seat = seats j in
+    let s : Seat = seats i in
+    let now-b : Pool = accruePool now h.pool in
+    let (S, some-debt) = liquidate_slim {l = h.listing} {b = now-b} {s = o} (amount ix) (least ix) run in
+    let l1 : Listing = record h.listing { total = h.listing.total - t.seized; vault = h.listing.vault - t.seized } in
+    let h1 : Head = record h { listing = l1; pool = b } in
+    let seats1 : ℕ → Seat = update seats j left in
+    let still : seats1 i ≡ s = update_other seats j i left (flip apart) in
+    and
+      (and {w = world now h seats} {w' = world now h seats} {w'' = world now h1 seats1} done
+        (contract.liquidates j 0 0 (amount ix) (least ix) (shown now h.listing now-b o) a t (entry o.held)
+          (passes {h = h} {seats = seats} {b = now-b} j (owed-by (portfolio-of o)) inside'
+            (ap (λ c. accrued-if c now h.pool) {y = true} (owing_some o.debt some-debt)))
+          run
+          (stores {h = h} {h' = h1} {seats = seats} o.debt inside' refl shape same S is λ z. absurd (omega (z, some-debt)))
+          refl (alone_new _ h.listing l1)))
+      (contract.deposits i 0 0 t.seized (portfolio-of s) (portfolio-of got) l
+        (rows_get h.count (λ j. portfolio-of (seats1 j)) i inside ∙ ap (λ s. some (portfolio-of s)) still) back
+        (worlds (alone_new _ l1 l) refl (one_changes portfolio-of h.count seats1 i got inside)
+          (stakes_stay h.count seats1 i got inside (rw still same')) refl))
+turn_calls {now} {ix} {h} {seats = seats} (marks to a b s' _ inside run shape is same) _ =
+    let i : ℕ = seat ix in
+    let s : Seat = seats i in
+    let now-b : Pool = accrued-if (owes s) now h.pool in
+    let h' : Head = record h { pool = b } in
+    let (S, free) = mark_slim {l = h.listing} {b = now-b} {s = s} to run in
+    and {w' = world now h seats} done (contract.marks i to (shown now h.listing now-b s) a
+        (passes {h = h} {seats = seats} {b = now-b} i (owed-by (portfolio-of s)) inside (ap (λ n. accrued-if (ltb 0 n) now h.pool) omega)) run
+        (stores {h = h} {h' = h'} {seats = seats} s.debt inside refl shape same S is
+          λ z. is ∙ free z h.pool ∙ rw z refl) refl)
+
+-- Only the seats that are taken count.
+pub same_seats : (now : ℕ) (h : Head) (f g : ℕ → Seat)
+    → ((i : ℕ) → i < h.count → f i ≡ g i)
+    → world now h g ≡ world now h f
+same_seats now h f g same =
+    worlds refl refl (rows_same h.count _ _ λ j less. ap portfolio-of (sym (same j less)))
+      (rows_same h.count _ _ λ j less. ap stake-of (sym (same j less))) refl

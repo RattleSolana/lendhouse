@@ -1,0 +1,196 @@
+-- What a program's system calls say of the memory, as ../specs/World.antt has it, is what Solana's machine did.
+
+from Keeps.Calls use AreCalls, IsCall
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.onchain.specs.Steps use Answers
+from Rattle.onchain.specs.World use Ask, HEAP, Honest, ReadsWell, State, World, argument, ask, begin, got, put, read, run, sent, step
+from Rattle.std.specs.System.Io use Exchange
+from RattleDenotation.Platform use Event, calls_in
+from RattleGuarantees.Calls use calls_of, is_named
+from RattleIntegers.Integer use pos
+from SolanaMachine.Machine use outside, written
+from SolanaMachine.Runs use Asked
+from SolanaMachine.Story use Tells, asked_for, byte_of, exchange
+from native.List use get_or, length, length-append
+from native.Bool use leb, ltb
+from std.Bool use false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌, append_assoc
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record IsTold (first last : World) (calls : List Asked) (list : List Exchange) : Type 0 where
+  pub answers : Answers
+  pub honest : Honest answers (begin first) list
+  pub world : (run answers (begin first) list).world ≡ last
+  pub are_calls : AreCalls answers 0 (run answers (begin first) list).asked calls
+
+-- ---- Lists
+
+more_calls : (one two : List Event) → calls_of (one ++ two) ≡ calls_of one ++ calls_of two
+more_calls [] two = refl
+more_calls (Event.requested _ _ ∷ rest) two = more_calls rest two
+more_calls (Event.replied _ call ∷ rest) two = ap (λ calls. call ∷ calls) (more_calls rest two)
+more_calls (Event.map_refused _ ∷ rest) two = more_calls rest two
+more_calls (Event.spawn_refused _ ∷ rest) two = more_calls rest two
+
+pub same_calls : (events : List Event) → calls_of (calls_in events) ≡ calls_of events
+same_calls [] = refl
+same_calls (Event.requested _ _ ∷ rest) = same_calls rest
+same_calls (Event.replied _ call ∷ rest) = ap (λ calls. call ∷ calls) (same_calls rest)
+same_calls (Event.map_refused _ ∷ rest) = same_calls rest
+same_calls (Event.spawn_refused _ ∷ rest) = same_calls rest
+
+pick : List World → World → Answers
+pick laters none k = get_or laters k none
+
+at_the_end : (laters more : List World) (later none : World)
+    → pick (laters ++ (later ∷ more)) none (length laters) ≡ later
+unfolding pick
+at_the_end [] more later none = refl
+at_the_end (_ ∷ rest) more later none = at_the_end rest more later none
+
+-- What was received is what is there.
+is_read : (w : World) (size address : ℕ) (received : List ℕ)
+    → length received ≡ size
+    → ((i : ℕ) → i < size → byte_of received i ≡ w (address + i))
+    → received ≡ read w size address
+is_read w zero address [] long same = refl
+is_read w zero address (_ ∷ _) long same = absurd (omega only (long))
+is_read w (suc size) address [] long same = absurd (omega only (long))
+is_read w (suc size) address (byte ∷ rest) long same =
+    ap₂ ◌∷◌ (same 0 omega ∙ ap w omega)
+      (is_read w size (suc address) rest (omega only (long)) λ i small.
+        same (suc i) (omega only (small)) ∙ ap w omega)
+
+-- What was sent stands at the start of the heap.
+are_there : (words : List ℕ) (w : World) → read (put HEAP words w) (length words) HEAP ≡ words
+are_there words w = sym (is_read (put HEAP words w) (length words) HEAP words refl λ i small. at i small)
+  where
+    first : (i : ℕ) → leb HEAP (HEAP + i) ≡ true
+    first i = let low : HEAP ≤ HEAP + i = omega in grind_qf low
+
+    at : (i : ℕ) → i < length words → byte_of words i ≡ put HEAP words w (HEAP + i)
+    at i small =
+        let above : leb HEAP (HEAP + i) ≡ true = first i in
+        let below : ltb (HEAP + i) (HEAP + length words) ≡ true =
+          let high : HEAP + i < HEAP + length words = omega only small in grind_qf high in
+        let place : HEAP + i - HEAP ≡ i = omega in
+        rw (above, below, place) refl
+
+one_more : (answers : Answers) (k : ℕ) (asked : List Ask) (calls : List Asked) (it : Ask) (call : Asked)
+    → AreCalls answers k asked calls
+    → IsCall it (answers (k + length asked)) call
+    → AreCalls answers k (asked ++ [ it ]) (calls ++ [ call ])
+one_more answers k [] [] it call _ is = (subst (λ n. IsCall it (answers n) call) omega is, tt)
+one_more answers k (_ ∷ asked) (_ ∷ calls) it call (first, others) is =
+    (first, one_more answers (suc k) asked calls it call others (subst (λ n. IsCall it (answers n) call) omega is))
+one_more answers k [] (_ ∷ _) it call never _ = absurd never
+one_more answers k (_ ∷ _) [] it call never _ = absurd never
+
+-- ---- Each event
+
+-- One more of a story's calls, whatever the calls after it answer
+next : (first : World) (answers : Answers) (list : List Exchange) (call : Exchange)
+    → Honest answers (begin first) list
+    → ReadsWell (run answers (begin first) list) call
+    → Honest answers (begin first) (list ++ [ call ])
+        × (run answers (begin first) (list ++ [ call ]) ≡ step answers (run answers (begin first) list) call)
+next first answers list call = go (begin first) list
+  where
+    go : (s : State) (list : List Exchange)
+        → Honest answers s list
+        → ReadsWell (run answers s list) call
+        → Honest answers s (list ++ [ call ]) × (run answers s (list ++ [ call ]) ≡ step answers (run answers s list) call)
+    go s [] _ well = ((well, tt), refl)
+    go s (it ∷ rest) (here, others) well =
+        let (more, is) = go (step answers s it) rest others well in
+        ((here, more), is)
+
+record Story (first : World) (list : List Exchange) (calls : List Asked) (last : World) (all : List World) (n : ℕ) :
+    Type 0 where
+  honest : Honest (pick all first) (begin first) list
+  world : (run (pick all first) (begin first) list).world ≡ last
+  count : length (run (pick all first) (begin first) list).asked ≡ n
+  are_calls : AreCalls (pick all first) 0 (run (pick all first) (begin first) list).asked calls
+
+story : {first last : World} {events : List Event} {calls : List Asked}
+    → Tells first events calls last
+    → (laters : List World) × ((more : List World) → Story first (calls_of events) calls last (laters ++ more) (length laters))
+story Tells.nothing = ([], λ more. record { honest = tt; world = refl; count = refl; are_calls = tt })
+story {first} (Tells.reads {events} {calls} {bytes} file size address received before long same) =
+    let (laters, so_far) = story before in
+    (laters, λ more.
+      let it = so_far more in
+      let answers = pick (laters ++ more) first in
+      let call : Exchange = record { request = asked_for "pread64" [ file, size, address ] []; received = [ received ]; result = pos size } in
+      let well : ReadsWell (run answers (begin first) (calls_of events)) call =
+        λ _. is_read bytes size address received long same ∙ ap (λ w. read w size address) (sym it.world) in
+      let (honest, is) = next first answers (calls_of events) call it.honest well in
+      subst (λ list. Story first list calls bytes (laters ++ more) (length laters)) (sym (more_calls events _)) record {
+        honest = honest;
+        world = ap (λ s. s.world) is ∙ it.world;
+        count = ap (λ s. length s.asked) is ∙ it.count;
+        are_calls = subst (λ s. AreCalls answers 0 s.asked calls) (sym is) it.are_calls;
+      })
+story {first} (Tells.writes {events} {calls} {bytes} file size address bytes_sent before long) =
+    let (laters, so_far) = story before in
+    (laters, λ more.
+      let it = so_far more in
+      let answers = pick (laters ++ more) first in
+      let call : Exchange = record { request = asked_for "pwrite64" [ file, size, address ] [ bytes_sent ]; received = []; result = pos size } in
+      let (honest, is) = next first answers (calls_of events) call it.honest (λ never. absurd (false≢true never)) in
+      subst (λ list. Story first list calls (written address size (byte_of bytes_sent) bytes) (laters ++ more) (length laters))
+        (sym (more_calls events _)) record {
+        honest = honest;
+        world = ap (λ s. s.world) is ∙ ap (put address bytes_sent) it.world ∙ ap (λ n. written address n (byte_of bytes_sent) bytes) long;
+        count = ap (λ s. length s.asked) is ∙ it.count;
+        are_calls = subst (λ s. AreCalls answers 0 s.asked calls) (sym is) it.are_calls;
+      })
+story {first} (Tells.asks {events} {calls} {bytes} {later} size bytes_sent made before long same_before arguments succeeds same_after) =
+    let (laters, so_far) = story before in
+    (laters ++ [ later ], λ more.
+      let it = so_far (later ∷ more) in
+      let answers = pick (laters ++ (later ∷ more)) first in
+      let s = run answers (begin first) (calls_of events) in
+      let call : Exchange = record { request = asked_for "write" [ made.hash, size ] [ bytes_sent ]; received = []; result = pos size } in
+      let (honest, is) = next first answers (calls_of events) call it.honest (λ never. absurd (false≢true never)) in
+      let there : answers (length s.asked) ≡ later = ap answers it.count ∙ at_the_end laters more later first in
+      let is_call : IsCall (ask call s.world) (answers (0 + length s.asked)) made = record {
+          hash = refl;
+          arguments = arguments;
+          sent = are_there bytes_sent s.world;
+          before = λ address high.
+            same_before address high
+              ∙ ap (λ n. written outside n (byte_of bytes_sent) bytes address) (sym long)
+              ∙ ap (λ w. put HEAP bytes_sent w address) (sym it.world);
+          succeeds = succeeds;
+          after = λ address high. ap (λ (w : World). w address) (ap answers omega ∙ there) ∙ same_after address high;
+        } in
+      let full : Story first (calls_of events ++ [ call ]) (calls ++ [ made ]) later
+          (laters ++ (later ∷ more)) (suc (length laters)) = record {
+          honest = honest;
+          world = ap (λ s. s.world) is ∙ there;
+          count = ap (λ s. length s.asked) is ∙ length-append s.asked _ ∙ omega only (it.count);
+          are_calls =
+              subst (λ s. AreCalls answers 0 s.asked (calls ++ [ made ])) (sym is)
+                (one_more answers 0 s.asked calls (ask call s.world) made it.are_calls is_call);
+        } in
+      subst (λ list. Story first list (calls ++ [ made ]) later ((laters ++ [ later ]) ++ more) (length (laters ++ [ later ])))
+        (sym (more_calls events _))
+        (subst (λ all. Story first (calls_of events ++ [ call ]) (calls ++ [ made ]) later all (length (laters ++ [ later ])))
+          (sym (append_assoc laters [ later ] more))
+          (subst (λ n. Story first (calls_of events ++ [ call ]) (calls ++ [ made ]) later (laters ++ (later ∷ more)) n)
+            (omega (length-append laters [ later ])) full)))
+
+pub told : {first last : World} {events : List Event} {calls : List Asked}
+    → Tells first events calls last
+    → IsTold first last calls (calls_of events)
+told {first} it =
+    let (laters, all) = story it in
+    let known = all [] in
+    record {
+      answers = pick (laters ++ []) first;
+      honest = known.honest;
+      world = known.world;
+      are_calls = known.are_calls;
+    }

@@ -1,0 +1,199 @@
+//! The accounts and the instruction that Solana gives a program. `specs/Input.antt` has the layout.
+
+use crate::{read, SHORT};
+use accounts::bytes::{read_key, read_u64, Key};
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌, ◌<◌, ◌^◌, ℕ };
+ghost { from Rattle.onchain.specs.Calls use AllFine };
+ghost { from Rattle.onchain.specs.Input use count, entry, head as head_at, size_to };
+ghost { from Rattle.onchain.specs.Shown use IsContentsTo, ArePlaced, IsHeads, shown };
+ghost { from Rattle.onchain.specs.Steps use Leads, same };
+ghost { from Rattle.onchain.specs.World use HEAP, INPUT as INPUT_AT, number as number_at, read as read_from };
+ghost { from Rattle.std.specs.System.Io use Own };
+ghost { from native.List use get_elem?, length, take };
+ghost { from std.Option use some };
+
+/// Where the input starts
+pub const INPUT: usize = 0x4_0000_0000;
+/// More accounts than the program has room for, or an address that no input has
+pub const TOO_MUCH: u64 = 253;
+
+const LAST: usize = 1 << 62;
+const MOST: u64 = 1 << 32;
+
+/// An account in the input
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub start: usize,
+    pub long: usize,
+    pub signer: bool,
+    pub writable: bool,
+    pub runs: bool,
+}
+
+/// What stands before its data
+#[derive(Clone, Copy)]
+pub struct Head {
+    pub place: Place,
+    pub key: Key,
+    pub owner: Key,
+    pub lamports: u64,
+}
+
+pub const NO_HEAD: Head = Head {
+    place: Place { start: INPUT, long: 0, signer: false, writable: false, runs: false },
+    key: [0; 32],
+    owner: [0; 32],
+    lamports: 0,
+};
+
+/// The number in the 8 bytes from this address on
+pub fn number(address: usize) -> Result<u64, u64>
+    requires { HEAP ≤ address }
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures io {
+        AllFine io.new
+        × ((n : ℕ) → result ≡ Ok n → Leads io.old io.new same (λ _ s. n ≡ number_at s.world address))
+    }
+{
+    let mut bytes = [0; 8];
+    read(address, &mut bytes)?;
+    Ok(read_u64(&bytes, 0))
+}
+
+/// The account that starts here, with these 8 bytes
+fn head(start: usize, first: &[u8; 8]) -> Result<Head, u64>
+    requires { INPUT_AT ≤ start }
+    requires { start ≤ 2 ^ 62 }
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures { (h : _) → result ≡ Ok h → (h.place.start ≡ start) × (h.place.long ≤ 2 ^ 32) }
+    ensures io {
+        AllFine io.new
+        × ((h : _) → result ≡ Ok h
+          → Leads io.old io.new same (λ _ s. first.now ≡ read_from s.world 8 start → shown h ≡ head_at s.world start))
+    }
+{
+    let mut rest = [0; 80];
+    read(start + 8, &mut rest)?;
+    let long = read_u64(&rest, 72);
+    if long > MOST {
+        return Err(TOO_MUCH);
+    }
+    let place = Place {
+        start,
+        long: long as usize,
+        signer: first[1] != 0,
+        writable: first[2] != 0,
+        runs: first[3] != 0,
+    };
+    Ok(Head { place, key: read_key(&rest, 0), owner: read_key(&rest, 32), lamports: read_u64(&rest, 64) })
+}
+
+/// Reads the accounts, and says how many they are and where the instruction stands.
+pub fn heads(out: &mut [Head]) -> Result<(usize, usize), u64>
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures { length out.new ≡ length out.old }
+    ensures io {
+        AllFine io.new
+        × ((r : ℕ × ℕ) → result ≡ Ok r
+          → (r.0 ≤ length out.new) × (INPUT_AT ≤ r.1) × (r.1 ≤ 2 ^ 62) × ArePlaced out.new r.0
+            × Leads io.old io.new same
+              (λ _ s. (r.0 ≡ count s.world) × (r.1 ≡ entry s.world r.0) × IsHeads s.world out.new r.0))
+    }
+{
+    let count = number(INPUT)?;
+    if count > out.len() as u64 {
+        return Err(TOO_MUCH);
+    }
+    let count = count as usize;
+    let mut at = INPUT + 8;
+    let mut i = 0;
+    while i < count {
+        let mut first = [0; 8];
+        read(at, &mut first)?;
+        if first[0] == 255 {
+            let head = head(at, &first)?;
+            at = (at + 88 + head.place.long + 10240 + 7) / 8 * 8 + 8;
+            out[i] = head;
+        } else {
+            let earlier = first[0] as usize;
+            if earlier >= i {
+                return Err(SHORT);
+            }
+            out[i] = out[earlier];
+            at += 8;
+        }
+        if at > LAST {
+            return Err(TOO_MUCH);
+        }
+        i += 1;
+    }
+    Ok((count, at))
+}
+
+/// The most data that is shown of an account, unless the program sets another limit: what a pool takes with all its settings. One that is
+/// longer is shown without its data.
+pub const LIMIT: usize = 336;
+
+pub fn shown_size(long: usize, limit: usize) -> usize
+    ensures { result ≡ size_to limit long }
+    ensures small { result ≤ limit }
+{
+    if long <= limit { long } else { 0 }
+}
+
+/// Reads the data of these accounts, as much as is shown of it.
+pub fn contents<const EACH: usize>(heads: &[Head], out: &mut [[u8; EACH]]) -> Result<(), u64>
+    requires { length heads.now ≤ length out.old }
+    requires placed { (i : ℕ) (h : _) → get_elem? heads.now i ≡ some h → INPUT_AT ≤ h.place.start }
+    requires low { (i : ℕ) (h : _) → get_elem? heads.now i ≡ some h → h.place.start < 2 ^ 63 }
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures { length out.new ≡ length out.old }
+    ensures io {
+        AllFine io.new
+        × (result ≡ Ok tt
+          → Leads io.old io.new same (λ _ s. IsContentsTo EACH s.world heads.now out.new (length heads.now)))
+    }
+{
+    let mut i = 0;
+    while i < heads.len() {
+        let place = heads[i].place;
+        read(place.start + 88, &mut out[i][..shown_size(place.long, EACH)])?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Reads the instruction, whose length stands at this address, and the key of the program after it. Says how long the
+/// instruction is.
+pub fn instruction(at: usize, out: &mut [u8], program: &mut Key) -> Result<usize, u64>
+    requires { INPUT_AT ≤ at }
+    requires { at < 2 ^ 63 }
+    requires { length out.old ≤ 2 ^ 16 }
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures { length out.new ≡ length out.old }
+    ensures { (n : ℕ) → result ≡ Ok n → n ≤ length out.old }
+    ensures io {
+        AllFine io.new
+        × ((n : ℕ) → result ≡ Ok n
+          → Leads io.old io.new same
+            (λ _ s.
+              (n ≡ number_at s.world at)
+              × (take n out.new ≡ read_from s.world n (at + 8))
+              × (program.new ≡ read_from s.world 32 (at + 8 + n))))
+    }
+{
+    let long = number(at)?;
+    if long > out.len() as u64 {
+        return Err(TOO_MUCH);
+    }
+    let long = long as usize;
+    read(at + 8, &mut out[..long])?;
+    read(at + 8 + long, program)?;
+    Ok(long)
+}

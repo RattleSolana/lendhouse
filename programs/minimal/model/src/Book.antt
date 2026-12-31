@@ -1,0 +1,260 @@
+-- The one account of a lending circle: a listing, a pool, and a seat for each member, in this order.
+--
+--     0  tag                        120  settings, as an instruction has them    304  the collateral's price
+--     8  owner                      224  what members hold                       328  the cash's price
+--    40  vault of the collateral    232  the pool                                352  16 seats of 64 bytes
+--    72  vault of the cash                                                  1376  what may still leave the pool
+--   104  bump, in one byte
+--   112  how many seats are taken
+--
+-- The kernel knows many listings and pools. Here both have the number 0, and `world` puts empty ones at all others. A
+-- member's seat is a portfolio and a stake with the seat's number.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+from lendhouse.Local use Collateral, Loan, collateral-of, loan-of, no-price
+from lendhouse.Spec use Entry, Listing, ONE, Pool, Portfolio, Quote, Stake, U64MAX, World, accruePool, free
+from lendhouse.Standing use Standing
+from solana.Bytes use field, piece
+from solana.Chain use Key, Stored
+
+abbrev pub TAG : ℕ
+TAG = 0x656c63726963  -- "circle"
+
+abbrev pub SIZE : ℕ
+SIZE = 1384
+
+abbrev pub SEATS : ℕ
+SEATS = 16
+
+abbrev pub u64 : ℕ → List ℕ → ℕ
+u64 at xs = field 8 at xs
+
+-- What the account says
+
+pub record Head : Type 0 where
+  pub owner : Key
+  pub collateral-vault : Key
+  pub cash-vault : Key
+  pub bump : ℕ
+  pub count : ℕ
+  pub listing : Listing
+  pub pool : Pool
+
+pub record Seat : Type 0 where
+  pub who : Key
+  pub held : ℕ
+  pub debt : ℕ
+  pub shares : ℕ
+  pub flag : Bool
+
+-- The owner says what the prices are, so they are formed, and never wait for a jump to settle.
+abbrev pub said : ℕ → ℕ → ℕ → Quote
+said low high time = record { formed = true; low = low; high = high; time = time; settled = true }
+
+abbrev pub quote-in : ℕ → List ℕ → Quote
+quote-in at xs = said (u64 at xs) (u64 (at + 8) xs) (u64 (at + 16) xs)
+
+-- The settings stand at 120 in the account, and at 1 in an instruction.
+abbrev pub listing-at : ℕ → List ℕ → Quote → (total : ℕ) → Listing
+listing-at at xs q total = record {
+  quote = q;
+  maxPrice = u64 (at + 24) xs;
+  maxAge = u64 (at + 32) xs;
+  expiry = u64 (at + 40) xs;
+  initial = field 2 at xs;
+  maintenance = field 2 (at + 2) xs;
+  bonus = field 2 (at + 4) xs;
+  leastBonus = 0;
+  cap = u64 (at + 48) xs;
+  total = total;
+  vault = total;
+}
+
+-- What a pool counts, without its settings
+pub record Count : Type 0 where
+  pub cash : ℕ
+  pub performing : ℕ
+  pub flagged : ℕ
+  pub lost : ℕ
+  pub index : ℕ
+  pub shares : ℕ
+  pub time : ℕ
+  pub reserve : ℕ
+  pub room : ℕ
+
+abbrev pub pool-at : ℕ → List ℕ → Quote → Count → Pool
+pool-at at xs q c = record {
+  quote = q;
+  maxPrice = u64 (at + 80) xs;
+  maxAge = u64 (at + 88) xs;
+  expiry = u64 (at + 96) xs;
+  weight = field 2 (at + 6) xs;
+  base = field 4 (at + 12) xs;
+  kink = field 2 (at + 8) xs;
+  slope1 = field 4 (at + 16) xs;
+  slope2 = field 4 (at + 20) xs;
+  debtCap = u64 (at + 56) xs;
+  lossLimit = u64 (at + 64) xs;
+  minDebt = u64 (at + 72) xs;
+  cut = field 2 (at + 10) xs;
+  outflow = U64MAX;
+  window = 1;
+  cash = c.cash;
+  performing = c.performing;
+  flagged = c.flagged;
+  lost = c.lost;
+  reserve = c.reserve;
+  index = c.index;
+  shares = c.shares;
+  lastTime = c.time;
+  room = c.room;
+  vault = c.cash;
+}
+
+abbrev pub count-in : List ℕ → Count
+count-in xs = record {
+  cash = u64 232 xs;
+  performing = u64 240 xs;
+  flagged = u64 248 xs;
+  lost = u64 256 xs;
+  index = u64 264 xs;
+  shares = u64 272 xs;
+  time = u64 280 xs;
+  reserve = field 16 288 xs;
+  room = u64 1376 xs;
+}
+
+abbrev pub nothing-yet : ℕ → Count
+nothing-yet now = record {
+  cash = 0; performing = 0; flagged = 0; lost = 0; index = ONE; shares = 0; time = now; reserve = 0;
+  room = U64MAX;
+}
+
+unfoldable pub head-in : List ℕ → Head
+head-in xs = record {
+  owner = piece 8 32 xs;
+  collateral-vault = piece 40 32 xs;
+  cash-vault = piece 72 32 xs;
+  bump = field 1 104 xs;
+  count = u64 112 xs;
+  listing = listing-at 120 xs (quote-in 304 xs) (u64 224 xs);
+  pool = pool-at 120 xs (quote-in 328 xs) (count-in xs);
+}
+
+unfoldable pub seat-of : List ℕ → Seat
+seat-of xs = record {
+  who = piece 0 32 xs;
+  held = u64 32 xs;
+  debt = u64 40 xs;
+  shares = u64 48 xs;
+  flag = eqb (u64 56 xs) 1;
+}
+
+unfoldable pub seat-in : List ℕ → ℕ → Seat
+seat-in xs i = seat-of (piece (352 + 64 * i) 64 xs)
+
+-- An account of the program that is a circle
+pub record Own (program : Key) (a : Stored) : Type 0 where
+  pub owned : a.owner ≡ program
+  pub size : length a.bytes ≡ SIZE
+  pub tag : u64 0 a.bytes ≡ TAG
+
+-- What it is to the kernel
+
+abbrev pub none-held : List Entry
+none-held = [ free, free, free, free, free, free, free ]
+
+abbrev pub none-owed : List Entry
+none-owed = [ free, free, free ]
+
+abbrev pub entry : ℕ → Entry
+entry n = record { asset = 0; amount = n }
+
+abbrev pub one-of-each : (held debt : ℕ) → Bool → Portfolio
+one-of-each held debt flag = record {
+  held = entry held ∷ none-held;
+  debts = entry debt ∷ none-owed;
+  flag = flag;
+}
+
+abbrev pub portfolio-of : Seat → Portfolio
+portfolio-of s = one-of-each s.held s.debt s.flag
+
+abbrev pub stake-of : Seat → Stake
+stake-of s = record { pool = 0; shares = s.shares }
+
+abbrev pub rows : {A : Type 0} → ℕ → (ℕ → A) → List A
+rows zero f = []
+rows (suc n) f = rows n f ++ [ f n ]
+
+-- Settings that are valid, for the listings and pools that there aren't
+abbrev pub no-quote : Quote
+no-quote = said 0 0 0
+
+abbrev pub no-listing : Listing
+no-listing = record {
+  quote = no-quote; maxPrice = 1; maxAge = 1; expiry = 601; initial = 1; maintenance = 2; bonus = 0; leastBonus = 0; cap = 0;
+  total = 0;
+  vault = 0;
+}
+
+abbrev pub no-pool : Pool
+no-pool = record {
+  quote = no-quote; maxPrice = 1; maxAge = 1; expiry = 601; weight = 10000; base = 0; kink = 1; slope1 = 0; slope2 = 0;
+  debtCap = 1; lossLimit = 0; minDebt = 1; cut = 0; outflow = 1; window = 1; cash = 0; performing = 0; flagged = 0; lost = 0; reserve = 0;
+  index = ONE; shares = 0; lastTime = 0; room = 1; vault = 0;
+}
+
+abbrev pub alone : {A : Type 0} → A → A → ℕ → A
+alone other a k = cond (eqb k 0) a other
+
+abbrev pub world : (now : ℕ) → Head → (ℕ → Seat) → World
+world now h seats = record {
+  listings = alone no-listing h.listing;
+  pools = alone no-pool h.pool;
+  portfolios = rows h.count (λ i. portfolio-of (seats i));
+  stakes = rows h.count (λ i. stake-of (seats i));
+  now = now;
+}
+
+-- What the kernel is shown of one seat: its only collateral and its only debt, and nothing for the free entries
+
+abbrev pub no-collateral : Collateral
+no-collateral = record { initial = 0; maintenance = 0; bonus = 0; least-bonus = 0; price = no-price }
+
+abbrev pub no-loan : Loan
+no-loan = record {
+  pool = record {
+    quote = record { formed = false; low = 0; high = 0; time = 0; settled = false };
+    maxPrice = 0; maxAge = 0; expiry = 0; weight = 0; base = 0; kink = 1; slope1 = 0; slope2 = 0; debtCap = 0;
+    lossLimit = 0; minDebt = 0; cut = 0; outflow = 0; window = 1; cash = 0; performing = 0; flagged = 0; lost = 0;
+    reserve = 0; index = ONE; shares = 0; lastTime = 0; room = 0; vault = 0;
+  };
+  price = no-price;
+}
+
+unfoldable pub shown : (now : ℕ) → Listing → Pool → Seat → Standing
+shown now l b s = record {
+  portfolio = portfolio-of s;
+  collateral = [
+    collateral-of now l, no-collateral, no-collateral, no-collateral, no-collateral, no-collateral, no-collateral,
+    no-collateral
+  ];
+  loans = [ loan-of now b, no-loan, no-loan, no-loan ];
+}
+
+-- A pool that nobody asks about keeps its old time.
+abbrev pub accrued-if : Bool → ℕ → Pool → Pool
+accrued-if owes now b = cond owes (accruePool now b) b
+
+abbrev pub owes : Seat → Bool
+owes s = ltb 0 s.debt
+
+-- The pool that the kernel gave back for the debt
+abbrev pub first-pool : Standing → Pool → Pool
+first-pool a b = elim a.loans [ [] ↦ b | l ∷ _ ↦ l.pool ]

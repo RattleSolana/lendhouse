@@ -1,0 +1,202 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== 
+from Solana.Frames use result_depth
+---- becomes
+from Solana.Frames use first_home, result_depth
+from RattleMiniProof.Solana.Calling use step_leave
+from RattleMiniProof.Solana.Convention use HasLeft
+use Solana.Isa as I
+from SolanaMachine.Machine use Saved, is_kept
+from std.List use List
+from std.Bool use cond
+==== 
+from Rattle.assembler.specs.Instructions use Bits64, Lea, Mem, Mov, R11, Rax, Rbp, Ret, Rsp
+---- becomes
+from Rattle.assembler.specs.Instructions use Bits64
+==== 
+from Rattle.assembler.specs.Loaded use IsUserAddress
+---- becomes
+==== 
+from Rattle.assembler.specs.Machine use effective, load as read_bytes, unknown_flags
+---- becomes
+==== 
+from RattleMini.Code use above, ◌++◌
+---- becomes
+from RattleMini.Code use ◌++◌
+==== 
+from RattleMiniProof.Machine.X64.Steps use step
+---- becomes
+==== 
+from RattleMini.Statements.Calls use as_word, is_word, leave
+---- becomes
+from RattleMini.Statements.Calls use as_word, is_word
+==== 
+      (this.host.setting.stack.start + 4112 ≤ stack_pointer this)
+---- becomes
+      (this.host.setting.stack.start + 512 ≤ stack_pointer this)
+==== 
+      × (frame_pointer this + 16 ≤ arguments_top this)
+      × (frame_pointer this + 16 < 2 ^ 47)
+      × (64 ≤ this.plan.homes_end)
+---- becomes
+      × (frame_pointer this ≤ arguments_top this)
+      × (frame_pointer this < 2 ^ 47)
+      × (first_home ≤ this.plan.homes_end)
+==== 
+  signature = signature_for this.host.setting (routine_of this.site) this.site.arguments
+---- becomes
+  signature = signature_for (routine_of this.site) this.site.arguments
+==== 
+          (signature_for this.host.setting (function this.site.callee this.site.result_type way)
+---- becomes
+          (signature_for (function this.site.callee this.site.result_type way)
+==== 
+        (result_bytes this.host.setting (record signature { result = passing }) (entry_core this) t)
+---- becomes
+        (result_bytes this.host.setting (entry_core this) passing t)
+==== 
+      HasReturned this.host.setting signature (entry_core this) (encoding_in this h.memory) value pc
+        (record t { flags = unknown_flags })
+---- becomes
+      HasReturned this.host.setting (entry_core this) (encoding_in this h.memory) signature value pc t
+==== 
+                        record t {
+                          register = shows.register i;
+                          xmm = shows.xmm i;
+                          wide = shows.wide i;
+                        }))
+---- becomes
+                        record t { register = shows.register i; calls = shows.calls i }))
+==== The machine itself keeps the return address and the caller's registers.
+    has_return_address :
+        read_bytes 8 (frame_pointer this + 8) t.bytes
+        ≡ read_bytes 8 (frame_pointer this + 8) this.start.cpu.bytes
+    saves_rbp : read_bytes 8 (frame_pointer this) t.bytes ≡ (entry_core this).register Rbp
+    is_hidden :
+        (address : ℕ) → IsOwn this address → is_private this.host.setting h.memory address ≡ true
+
+  same_result : (t : Core) (top base : ℕ)
+      → HasResult signature.result t
+      → HasResult signature.result
+          (set_register Rsp (top + 8) (set_register Rbp base (set_register Rsp top t)))
+  same_result t top base it =
+---- becomes
+
+  same_result : (t : Core) (last : Saved) (others : List Saved)
+      → HasResult signature.result t
+      → HasResult signature.result
+          (record t {
+            register = λ r. cond (is_kept r) (last.register r) (t.register r);
+            calls = others;
+          })
+  same_result t last others it =
+==== 
+      → IsAt this leave from
+---- becomes
+      → IsAt this I.leave from
+==== 
+  unfolding leave
+  leaves from t code leaving has_result =
+…
+  mod _ (pc : ℕ) (s : Core) (it : Returns this scope value h.memory pc s)
+---- becomes
+  leaves from t code leaving has_result =
+      let (last, others, calls) = this.is_entry.is_call.passes.was_called in
+      step_leave last others code (leaving.registers.calls ∙ calls) (
+        is_out last.back _ leaving.in_frame (record {
+          has_result = same_result t last others has_result;
+          is_back = subst⁻¹
+              (λ saved. HasLeft this.host.setting (entry_core this) saved last.back
+                (record t {
+                  register = λ r. cond (is_kept r) (last.register r) (t.register r);
+                  calls = others;
+                }))
+              calls
+              (record { address = refl; calls = refl; registers = λ r is. rw is refl });
+        }))
+
+  mod _ (pc : ℕ) (s : Core) (it : Returns this scope value h.memory pc s)
+==== 
+        → bind (as_word this.context this.plan it.source) (λ own. some (put Rax own ++ leave))
+---- becomes
+        → bind (as_word this.context this.plan it.source) (λ own. some (put 0 own ++ I.leave))
+==== 
+        puts_word {scope = scope} Rax it.source own value is_own it.reads (first_of code)
+          it.ready.registers.rbp it.ready.frame
+          λ word holds.
+            leaves _ (set_register Rax word s) (rest_of code)
+              (record {
+                registers = record {
+                  rsp = it.ready.registers.rsp;
+                  rbp = it.ready.registers.rbp;
+                  others = it.ready.registers.others;
+                };
+                in_frame = frame.in_frame;
+                has_return_address = frame.has_return_address;
+                saves_rbp = frame.saves_rbp;
+                is_hidden = λ a own_it. is_hidden a (inl own_it);
+              })
+              (subst⁻¹ (λ passing. HasResult passing (set_register Rax word s))
+---- becomes
+        puts_word {scope = scope} 0 it.source own value omega is_own it.reads (first_of code)
+          it.ready.registers.pointer it.ready.frame
+          λ word holds.
+            leaves _ (set_register 0 word s) (rest_of code)
+              (record {
+                registers = record {
+                  pointer = it.ready.registers.pointer;
+                  calls = it.ready.registers.calls;
+                };
+                in_frame = frame.in_frame;
+              })
+              (subst⁻¹ (λ passing. HasResult passing (set_register 0 word s))
+==== 
+        Is (scene_at now) (load Bits64 (below result_depth)) ((entry_core this).register R11)
+---- becomes
+        Is (scene_at now) (load Bits64 (below result_depth)) ((entry_core this).register 7)
+==== 
+            (λ writes. some (command_code this.host.places writes ++ leave))
+---- becomes
+            (λ writes. some (command_code this.host.places writes ++ I.leave))
+==== 
+        let target = (entry_core this).register R11 in
+---- becomes
+        let target = (entry_core this).register 7 in
+==== 
+          ap (λ own. result_place setting (record signature { result = own }) (entry_core this) ty)
+            passing
+---- becomes
+          ap (λ own. result_place setting (entry_core this) this.site.arguments own ty) passing
+==== 
+          subst (IsInCaller setting signature (entry_core this) _ _) is_place
+---- becomes
+          subst (IsInCaller setting (entry_core this) _ _ this.site.arguments) is_place
+==== 
+        run_command command frame (first_of code) it.ready.registers frame.has_image
+          done.changes.can_run
+          λ t registers agrees.
+            let keeps : (a : ℕ)
+                → (frame_pointer this ≤ a) × (a < frame_pointer this + 16)
+                → t.bytes a ≡ s.bytes a =
+              λ a within. elim (changes t agrees a) [
+                | inl kept ↦ kept
+                | inr other ↦ absurd (omega only (other, within, limits, is_above))
+              ] in
+---- becomes
+        run_command command frame (first_of code) it.ready.registers done.changes.can_run
+          λ t registers agrees.
+==== 
+                has_return_address =
+                    same_load 8 _ t.bytes s.bytes (λ a low high. keeps a (omega only (low, high)))
+                    ∙ frame.has_return_address;
+                saves_rbp =
+                    same_load 8 _ t.bytes s.bytes (λ a low high. keeps a (omega only (low, high)))
+                    ∙ frame.saves_rbp;
+                is_hidden = λ a own_it. is_hidden a (inl own_it);
+---- becomes
+==== 
+        let is_place : result_place setting signature (entry_core this) ty
+---- becomes
+        let is_place : result_place setting (entry_core this) this.site.arguments signature.result ty

@@ -1,0 +1,245 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR's first memory has the program's statics, as the loader gives them.
+--
+-- Partly copied from Rattle's `runtime/theory/lemmas/Memory/Statics` (Apache-2.0).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use
+    AreDistinct, Each, each_at, each_passes, each_weaken, each_with_last
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use Agree, Encodes, IsWellFormed, block_is, has_byte, is_outside_mir, is_real
+from RattleFunction.Proofs.Blocks use any_found
+from RattleLanguage.Bytes use Bytes, Range, end_of, overlap, overwrite, range
+from RattleLanguage.Layout use Layout as TypeLayout
+from RattleLanguage.Options use all, any, bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Target use address_space, x86_64
+from RattleLanguage.Types use instantiate
+use RattleLanguage.Value as Values
+from RattleLanguage.Value use BlockId, uninit
+from RattleMachine.Statics use add_static, add_statics, initial_memory, value_of_constant
+from RattleMemory.Memory use Block, Memory, allocate, holds_static, is_clear_of, new_block, static
+from RattleMemory.Result use Result, done, required, ◌>>=◌
+from RattleMini.Item use Places, static_item
+from RattleMiniProof.Data.Given use IsGiven, address_in
+from RattleMiniProof.Data.Statics use Described, IsEmitted, is_emitted, placement
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+with_required : {A B : Type 0} {found : Option A} {a : A} (next : A → Result B) {result : Result B}
+    → found ≡ some a
+    → next a ≡ result
+    → (required found >>= next) ≡ result
+with_required _ is_found same = rw is_found same
+
+-- What is at an index of a longer list
+pub data At {A : Type 0} (list : List A) (new : A) (index : ℕ) (a : A) : Type 0 where
+  before_it : index < length list → get_elem? list index ≡ some a → At list new index a
+  is_it : index ≡ length list → new ≡ a → At list new index a
+
+pub at_index : {A : Type 0} (list : List A) (new : A) (index : ℕ) (a : A)
+    → get_elem? (list ++ [ new ]) index ≡ some a
+    → At list new index a
+at_index [] new zero a found = is_it refl (some-injective new a found)
+at_index [] _ (suc _) _ never = absurd (cc only never)
+at_index (_ ∷ _) _ zero _ found = before_it omega found
+at_index (_ ∷ rest) new (suc index) a found =
+    elim (at_index rest new index a found) [
+      | before_it inside there ↦ before_it (omega only inside) there
+      | is_it same is_new ↦ is_it (omega only same) is_new
+    ]
+
+mod _ {known : (address : ℕ) → Option ℕ} (base : ℕ) {program : Program} {places : Places}
+    {is_listed : StaticId → Bool} (given : IsGiven known base places program is_listed) where
+  abbrev Emitted : Static → Type 0
+  Emitted = IsEmitted base given
+
+  abbrev pub place_of : (item : Static) → Emitted item → Range
+  place_of _ emitted = range (base + emitted.offset) emitted.layout.size
+
+  abbrev pub block_of : (item : Static) → Emitted item → Bytes → Block
+  block_of item emitted bytes =
+      let addresses = place_of item emitted in
+      record (new_block (static item.id) addresses (overwrite addresses bytes λ _. uninit)) {
+        writable = item.writable;
+      }
+
+  pub record IsStatic (fill : Bytes → Bytes) (rest : List Static) (block : Block) : Type 0 where
+    pub item : Static
+    pub emitted : Emitted item
+    pub is_block : block ≡ block_of item emitted (fill emitted.bytes)
+    pub differs : Each (λ (other : Static). ¬ (item.id ≡ other.id)) rest
+
+  are_apart : (one other : Static) (a : Emitted one) (b : Emitted other)
+      → ¬ (one.id ≡ other.id)
+      → (end_of (place_of one a) ≤ (place_of other b).start) ⊎ (end_of (place_of other b) ≤ (place_of one a).start)
+  are_apart one other a b differ =
+      let cases : (a.offset < b.offset) ⊎ ((b.offset < a.offset) ⊎ (a.offset ≡ b.offset)) = omega in
+      elim cases [
+        | inl before ↦ inl (omega only (a.is_apart (static_item other.id) b.offset b.is_placed before))
+        | inr (inl after) ↦ inr (omega only (b.is_apart (static_item one.id) a.offset a.is_placed after))
+        | inr (inr same) ↦ absurd (
+            differ (given.statics_differ one.id other.id a.offset a.is_placed (b.is_placed ∙ ap some (sym same))))
+      ]
+
+  -- No byte is in two blocks.
+  abbrev pub AreApart : Memory → Type 0
+  AreApart memory =
+      (id other : BlockId) (first second : Block) (address : ℕ)
+      → get_elem? memory id ≡ some first
+      → get_elem? memory other ≡ some second
+      → has_byte address first ≡ true
+      → has_byte address second ≡ true
+      → id ≡ other
+
+  mod _ (contents : Static → Context → TypeLayout → Option Bytes) (fill : Bytes → Bytes)
+      (has_contents : (item : Static) (emitted : Emitted item)
+        → contents item emitted.context emitted.layout ≡ some (fill emitted.bytes)) where
+    adds_static :
+        (item : Static) (emitted : Emitted item) (rest : List Static) (memory : Memory)
+        → Each (IsStatic fill (item ∷ rest)) memory
+        → add_static program (placement base given) contents item memory
+          ≡ done (memory ++ [ block_of item emitted (fill emitted.bytes) ])
+    adds_static item emitted rest memory earlier =
+        let addresses = place_of item emitted in
+        let is_at : address_in base places (static_item item.id) ≡ addresses.start =
+          rw emitted.is_placed refl in
+        let is_context : Path Context
+            (record {
+              declarations = program.declarations;
+              environment = emitted.context.environment;
+            })
+            emitted.context =
+          rw (← emitted.has_context.0) in
+        let is_new =
+          each_passes (IsStatic fill (item ∷ rest)) (λ old. not (holds_static item.id old))
+            (λ _ old. rw old.is_block (grind_qf only old.differs.0)) memory earlier in
+        let is_clear =
+          each_passes (IsStatic fill (item ∷ rest)) (is_clear_of addresses)
+            (λ _ old.
+              let is_apart : overlap (place_of old.item old.emitted) addresses ≡ false =
+                grind_qf only (are_apart old.item item old.emitted emitted old.differs.0) in
+              rw (old.is_block, is_apart))
+            memory earlier in
+        let is_aligned : addresses.start % emitted.layout.align ≡ 0 = emitted.is_aligned in
+        let is_above : ltb 0 addresses.start ≡ true = grind_qf only given.is_above_null in
+        let is_below : ltb (end_of addresses) (address_space program.declarations.target) ≡ true =
+          rw given.is_for_x86 (grind_qf only emitted.is_low) in
+        let with_bytes = λ (layout : TypeLayout) (bytes : Bytes).
+          let own = range (address_in base places (static_item item.id)) layout.size in
+          allocate program.declarations.target
+            (record (new_block (static item.id) own (overwrite own bytes λ _. uninit)) {
+              writable = item.writable;
+            })
+            layout.align memory
+          >>= λ (allocated : Values.Pointer × Memory). done allocated.1 in
+        let with_layout = λ (context : Context) (layout : TypeLayout).
+          required (contents item context layout) >>= with_bytes layout in
+        let with_context = λ (context : Context).
+          required (type_layout context item.type) >>= with_layout context in
+        let allocates : with_bytes emitted.layout (fill emitted.bytes)
+            ≡ done (memory ++ [ block_of item emitted (fill emitted.bytes) ]) =
+          rw is_at (rw (is_above, is_aligned, is_below, is_clear)) in
+        rw is_new (
+          with_required
+            (λ environment.
+              with_context
+                (record { declarations = program.declarations; environment = environment }))
+            emitted.has_context.1
+            (ap with_context is_context
+              ∙ with_required (with_layout emitted.context) emitted.has_layout (
+                  with_required (with_bytes emitted.layout) (has_contents item emitted)
+                    allocates)))
+
+    never_both : (item : Static) (emitted : Emitted item) (rest : List Static) (memory : Memory)
+        → Each (IsStatic fill (item ∷ rest)) memory
+        → (id : BlockId) (old : Block) (address : ℕ)
+        → get_elem? memory id ≡ some old
+        → has_byte address old ≡ true
+        → ¬ (has_byte address (block_of item emitted (fill emitted.bytes)) ≡ true)
+    never_both item emitted rest memory earlier id old address there has too =
+        let it = each_at (IsStatic fill (item ∷ rest)) memory earlier id old there in
+        let own = subst (λ block. has_byte address block ≡ true) it.is_block has in
+        grind_qf only (own, too, are_apart it.item item it.emitted emitted it.differs.0)
+
+    pub adds_statics : (rest : List Static)
+        → Each Emitted rest
+        → AreDistinct rest
+        → (memory : Memory) → Each (IsStatic fill rest) memory
+        → AreApart memory
+        → (larger : Memory)
+          × (add_statics program (placement base given) contents rest memory ≡ done larger)
+          × Each (IsStatic fill []) larger
+          × AreApart larger
+          × (length larger ≡ length memory + length rest)
+    adds_statics [] _ _ memory earlier apart = (memory, refl, earlier, apart, omega)
+    adds_statics (item ∷ rest) (emitted, others) (differs, distinct) memory earlier apart =
+        let block = block_of item emitted (fill emitted.bytes) in
+        let still =
+          each_weaken (IsStatic fill (item ∷ rest)) (IsStatic fill rest)
+            (λ _ old. record {
+              item = old.item;
+              emitted = old.emitted;
+              is_block = old.is_block;
+              differs = old.differs.1;
+            })
+            memory earlier in
+        let never = never_both item emitted rest memory earlier in
+        let still_apart : AreApart (memory ++ [ block ]) =
+          λ id other first second address at_first at_second has has_too.
+            elim (at_index memory block id first at_first) [
+              | before_it _ was ↦ elim (at_index memory block other second at_second) [
+                | before_it _ was_too ↦ apart id other first second address was was_too has has_too
+                | is_it _ same ↦ absurd (
+                    never id first address was has (ap (has_byte address) same ∙ has_too))
+              ]
+              | is_it here same ↦ elim (at_index memory block other second at_second) [
+                | before_it _ was_too ↦ absurd (
+                    never other second address was_too has_too (ap (has_byte address) same ∙ has))
+                | is_it here_too _ ↦ here ∙ sym here_too
+              ]
+            ] in
+        let (larger, is_done, are_statics, are_apart, has_count) =
+          adds_statics rest others distinct (memory ++ [ block ])
+            (each_with_last (IsStatic fill rest) memory block still
+              (record { item = item; emitted = emitted; is_block = refl; differs = differs }))
+            still_apart in
+        (larger, rw (adds_static item emitted rest memory earlier) is_done, are_statics, are_apart,
+          omega only (has_count, length-append memory [ block ]))
+
+  pub record FirstMemory : Type 0 where
+    pub memory : Memory
+    pub is_first : initial_memory program (placement base given) ≡ done memory
+    pub are_statics : Each (IsStatic (λ bytes. bytes) []) memory
+    pub are_apart : AreApart memory
+    pub count : length memory ≡ length program.statics
+
+  pub first_memory : AreDistinct program.statics → FirstMemory
+  first_memory distinct =
+      let emitted = each_weaken _ Emitted (is_emitted base given) program.statics given.statics in
+      let nothing : AreApart [] = λ _ _ _ _ _ never _ _ _. absurd (cc only never) in
+      let (_, is_placed, _, _, _) =
+        adds_statics (λ _ _ _. some λ _. uninit) (λ _ _. uninit) (λ _ _. refl) program.statics emitted
+          distinct [] tt nothing in
+      let (memory, is_done, are_statics, are_apart, count) =
+        adds_statics
+          (λ item context layout.
+            bind (value_of_constant program (placement base given) item.id context item.initial)
+              (layout.encode 0))
+          (λ bytes. bytes) (λ _ emitted. emitted.has_bytes) program.statics emitted distinct [] tt nothing in
+      record {
+        memory = memory;
+        is_first = rw is_placed is_done;
+        are_statics = are_statics;
+        are_apart = are_apart;
+        count = omega only count;
+      }

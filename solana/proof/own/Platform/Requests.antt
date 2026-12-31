@@ -1,0 +1,93 @@
+-- MIR's two steps for a system call: the request, and the reply
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleDenotation.Operations use await_reply, on_world, system_call
+from RattleDenotation.Platform use Event, OpenCall, SystemCall
+from RattleDenotation.Program use Program
+from RattleFunction.Operations use at_builtin, resumed
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use Steps, calls_platform, faulted, halted, misuses_platform, performs, stopped, violates
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use World, perform, start_call
+from RattleMemory.Result use done, undefined
+from RattleMiniProof.Whole.Careful use event_is_careful, is_careful
+from RattleMiniProof.Whole.Worlds use Faults, alone, one_step
+from std.Bool use cond, false, not
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+not_careful : (trace : List Event) (event : Event)
+    → event_is_careful event ≡ false
+    → is_careful (trace ++ [ event ]) ≡ false
+not_careful [] _ is_not = rw is_not refl
+not_careful (first ∷ rest) event is_not = grind_qf only (not_careful rest event is_not)
+
+mod _ {program : Program} (is_x86 : program.declarations.target ≡ x86_64) (world : World)
+    (is_awake : world.sleepers ≡ []) (next : ℤ → Computation) (callers : List Caller) where
+  mod _ (name : String) (operands : List Value) (row : SystemCall)
+      (is_row : program.system_calls name ≡ some row) (junk : ℕ → ℕ) where
+    pub misused : start_call x86_64 0 (some row) name operands junk world ≡ undefined
+        → Faults program (alone (at_builtin (system_call name operands) next callers) world)
+    misused never =
+        (halted faulted world.trace,
+          one_step world is_awake
+            (misuses_platform name operands next callers junk (rw (is_x86, is_row) never)),
+          refl)
+
+    pub requests : (it : OpenCall) (after : World)
+        → start_call x86_64 0 (some row) name operands junk world ≡ done (it, after)
+        → it.row.exits ≡ false
+        → Steps program (alone (at_builtin (system_call name operands) next callers) world)
+            (alone (at_builtin (on_world (await_reply it)) next callers) after)
+    requests it after went stays =
+        let step =
+          one_step {program = program} world is_awake
+            (calls_platform name operands next callers junk it after (rw (is_x86, is_row) went)) in
+        subst
+          (λ exits.
+            Steps program (alone (at_builtin (system_call name operands) next callers) world)
+              (cond exits (halted stopped after.trace)
+                (alone (at_builtin (on_world (await_reply it)) next callers) after)))
+          stays step
+
+  -- The call has completed, and it wasn't careful.
+  pub careless : {before thread : Thread} (after : World) (first last : Event)
+      → Steps program (alone before world) (alone thread after)
+      → after.trace ≡ (world.trace ++ [ first ]) ++ [ last ]
+      → event_is_careful last ≡ false
+      → Faults program (alone before world)
+  careless {thread = thread} after first last went same is_not =
+      (alone thread after, went,
+        ap not (ap is_careful same ∙ not_careful (world.trace ++ [ first ]) last is_not))
+
+  -- A name that Rattle doesn't know, or operands that the call can't have
+  pub never_starts : (name : String) (operands : List Value) (found : Option SystemCall)
+      → program.system_calls name ≡ found
+      → start_call x86_64 0 found name operands (λ _. 0) world ≡ undefined
+      → Faults program (alone (at_builtin (system_call name operands) next callers) world)
+  never_starts name operands found is_found never =
+      (halted faulted world.trace,
+        one_step world is_awake
+          (misuses_platform name operands next callers (λ _. 0) (rw (is_x86, is_found) never)),
+        refl)
+
+  mod _ (it : OpenCall) (received : List (List ℕ)) (answer : ℤ) where
+    pub unanswerable : perform x86_64 0 (await_reply it) (received, answer) world ≡ undefined
+        → Faults program (alone (at_builtin (on_world (await_reply it)) next callers) world)
+    unanswerable never =
+        (halted faulted world.trace,
+          one_step world is_awake
+            (violates (await_reply it) next callers (received, answer) (rw is_x86 never)),
+          refl)
+
+    pub replies : (after : World)
+        → perform x86_64 0 (await_reply it) (received, answer) world ≡ done (answer, after)
+        → Steps program (alone (at_builtin (on_world (await_reply it)) next callers) world)
+            (alone (resumed (next answer) callers) after)
+    replies after went =
+        one_step world is_awake
+          (performs (await_reply it) next callers (received, answer) answer after (rw is_x86 went))

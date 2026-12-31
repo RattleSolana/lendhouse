@@ -1,0 +1,178 @@
+-- The bytes of an item are at its offset, and items at one offset are the same.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleLanguage.Options use repeat
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLemmas.Proofs.Quantifiers use Contains-cons_cases
+from RattleLemmas.Quantifiers use Contains
+from RattleMini.Item use Item
+from RattleMini.Linker.Directory use Entry
+from Solana.Linker use Row, first_offset, row_bytes, rows
+from native.Bool use leb, ltb
+from native.List use get_or, get_or-append, get_or-append_right, length, length-append
+from std.Bool use ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+length-repeat : (count n : ℕ) → length (repeat count n) ≡ count
+length-repeat zero _ = refl
+length-repeat (suc count) n = ap suc (length-repeat count n)
+
+-- Pieces are made of words.
+abbrev pub IsWhole : List ℕ → Type 0
+IsWhole bytes = (count : ℕ) × (length bytes ≡ 8 * count)
+
+mod _ (define : Item → (offset : ℕ) → Option (List ℕ)) where
+  -- These rows have these bytes, one after another.
+  abbrev pub Yield : List Row → (bytes : List ℕ) → Type 0
+  Yield [] bytes = bytes ≡ []
+  Yield (first ∷ rest) bytes =
+      (own later : List ℕ) × (row_bytes define first ≡ some own) × IsWhole own
+      × Yield rest later
+      × (bytes ≡ own ++ later)
+
+  pub record HasRow (it : Row) (row : List ℕ) : Type 0 where
+    pub bytes : List ℕ
+    pub is_defined : define it.item it.offset ≡ some bytes
+    pub is_not_empty : it.offset < it.end
+    pub fits : it.offset + length bytes ≤ it.end
+    pub size : it.offset + length row ≡ it.end
+    pub holds : (i : ℕ) → i < length bytes → get_or row i 0 ≡ get_or bytes i 0
+
+  has_row : (it : Row) (row : List ℕ) → row_bytes define it ≡ some row → HasRow it row
+  unfolding row_bytes
+  has_row it row found =
+      let (bytes, is_defined, checked) = bind_found (define it.item it.offset) _ found in
+      let size = it.end - it.offset in
+      let padding = repeat (size - length bytes) 0 in
+      let (passes, same) =
+        only_if_found (ltb it.offset it.end && leb (length bytes) size) (bytes ++ padding) checked in
+      let long : it.offset + length bytes ≤ it.end × it.offset < it.end = grind_qf only passes in
+      record {
+        bytes = bytes;
+        is_defined = is_defined;
+        is_not_empty = long.1;
+        fits = long.0;
+        size =
+            omega only (ap length same, length-append bytes padding, length-repeat (size - length bytes) 0,
+              long);
+        holds = λ i inside.
+            ap (λ it. get_or it i 0) (sym same) ∙ get_or-append bytes padding 0 i inside;
+      }
+
+  -- This item's bytes are at its offset, where the first byte is at `start`.
+  pub record Lies (start end : ℕ) (all : List ℕ) (at : Entry) : Type 0 where
+    pub bytes : List ℕ
+    pub is_defined : define at.item at.offset ≡ some bytes
+    pub place : ℕ
+    pub is_there : at.offset ≡ start + 8 * place
+    pub is_before : at.offset < end
+    pub fits : at.offset + length bytes ≤ end
+    pub holds : (i : ℕ) → i < length bytes → get_or all (at.offset - start + i) 0 ≡ get_or bytes i 0
+
+  pub record AreLaid (entries : List Entry) (start end : ℕ) (all : List ℕ) : Type 0 where
+    pub size : start + length all ≡ end
+    pub each : (at : Entry) → Contains entries at → Lies start end all at
+    pub are_apart : (one other : Entry)
+        → Contains entries one
+        → Contains entries other
+        → one.offset ≡ other.offset
+        → one ≡ other
+    pub are_disjoint : (one other : Entry) (bytes : List ℕ)
+        → Contains entries one
+        → Contains entries other
+        → define one.item one.offset ≡ some bytes
+        → one.offset < other.offset
+        → one.offset + length bytes ≤ other.offset
+
+  pub are_laid : (entries : List Entry) (end : ℕ) (all : List ℕ)
+      → Yield (rows entries end) all
+      → AreLaid entries (first_offset entries end) end all
+  are_laid [] end all same = record {
+    size = omega only (ap length same);
+    each = λ _ (_, never, _). absurd (omega only never);
+    are_apart = λ _ _ (_, never, _) _ _. absurd (omega only never);
+    are_disjoint = λ _ _ _ (_, never, _) _ _ _. absurd (omega only never);
+  }
+  are_laid (first ∷ rest) end all (own, later, has_own, whole, others, same) =
+      let start = first.offset in
+      let next = first_offset rest end in
+      let row = has_row (record { item = first.item; offset = start; end = next }) own has_own in
+      let more = are_laid rest end later others in
+      let past : (at : Entry) → Contains rest at → next ≤ at.offset =
+        λ at listed. omega only (more.each at listed).is_there in
+      record {
+        size = omega only (ap length same, length-append own later, row.size, more.size);
+        each = λ at listed. elim (Contains-cons_cases first rest at listed) [
+          | inl is_first ↦ subst (Lies start end all) is_first (record {
+              bytes = row.bytes;
+              is_defined = row.is_defined;
+              place = 0;
+              is_there = omega only;
+              is_before = omega only (row.is_not_empty, more.size);
+              fits = omega only (row.fits, more.size);
+              holds = λ i inside.
+                  let here : start - start + i ≡ i = omega only in
+                  ap (get_or all (start - start + i)) refl
+                  ∙ ap (λ j. get_or all j 0) here
+                  ∙ ap (λ it. get_or it i 0) same
+                  ∙ get_or-append own later 0 i (omega only (inside, row.fits, row.size))
+                  ∙ row.holds i inside;
+            })
+          | inr is_later ↦
+              let it = more.each at is_later in
+              record {
+                bytes = it.bytes;
+                is_defined = it.is_defined;
+                place = whole.0 + it.place;
+                is_there = omega only (it.is_there, whole.1, row.size);
+                is_before = it.is_before;
+                fits = it.fits;
+                holds = λ i inside.
+                    let there : at.offset - start + i - length own ≡ at.offset - next + i =
+                      omega only (it.is_there, row.size, row.is_not_empty) in
+                    ap (λ it. get_or it (at.offset - start + i) 0) same
+                    ∙ get_or-append_right own later 0 (at.offset - start + i)
+                        (omega only (it.is_there, row.size, row.is_not_empty))
+                    ∙ ap (λ j. get_or later j 0) there
+                    ∙ it.holds i inside;
+              }
+        ];
+        are_apart = λ one other has_one has_other at_once.
+            elim (Contains-cons_cases first rest one has_one) [
+              | inl is_first ↦ elim (Contains-cons_cases first rest other has_other) [
+                | inl is_too ↦ sym is_first ∙ is_too
+                | inr is_later ↦ absurd (
+                    omega only (past other is_later, at_once, ap (λ (it : Entry). it.offset) is_first,
+                      row.is_not_empty))
+              ]
+              | inr is_later ↦ elim (Contains-cons_cases first rest other has_other) [
+                | inl is_first ↦ absurd (
+                    omega only (past one is_later, at_once, ap (λ (it : Entry). it.offset) is_first,
+                      row.is_not_empty))
+                | inr is_too ↦ more.are_apart one other is_later is_too at_once
+              ]
+            ];
+        are_disjoint = λ one other bytes has_one has_other defined is_below.
+            elim (Contains-cons_cases first rest one has_one) [
+              | inl is_first ↦
+                  let same_bytes : row.bytes ≡ bytes =
+                    some-injective _ _ (
+                      sym row.is_defined ∙ ap (λ (it : Entry). define it.item it.offset) is_first ∙ defined) in
+                  let is_start = ap (λ (it : Entry). it.offset) is_first in
+                  elim (Contains-cons_cases first rest other has_other) [
+                    | inl is_too ↦ absurd (
+                        omega only (is_below, is_start, ap (λ (it : Entry). it.offset) is_too))
+                    | inr is_later ↦
+                        omega only (row.fits, past other is_later, is_start, ap length same_bytes)
+                  ]
+              | inr is_later ↦ elim (Contains-cons_cases first rest other has_other) [
+                | inl is_first ↦ absurd (
+                    omega only (past one is_later, is_below, ap (λ (it : Entry). it.offset) is_first,
+                      row.is_not_empty))
+                | inr is_too ↦ more.are_disjoint one other bytes is_later is_too defined is_below
+              ]
+            ];
+      }

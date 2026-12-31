@@ -1,0 +1,79 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== What a program for Solana needs
+from Rattle.link.specs.Loading use file_of
+from Rattle.linux.specs.Claim use MeetsClaim
+---- becomes
+
+==== 
+from RattleGuarantees.Guarantee use Claim
+from RattleGuarantees.Verified use IsVerified
+---- becomes
+from RattleGuarantees.Guarantee use Claim
+from RattleGuarantees.Verified use IsVerified, loaded
+==== 
+from RattleMini.Index use Index, Indices, empty, find, node, source_of
+from RattleMini.Linker.Directory use Hints
+from RattleMini.Program use program_of, statics_with, usual_config
+from RattleMiniProof.Link.Claim use file_from
+from RattleMiniProof.Theorem use AreComputed, pieces_meet_claim
+---- becomes
+from RattleMini.Index use Index, Indices, empty, find, node, source_of
+from RattleMini.Program use program_of, statics_with
+from RattleMiniProof.Linking.Pieces use ArePieces, Pieces, is_linked as pieces_are_linked, program_from
+from RattleMiniProof.Theorem use KeepsClaim, program_keeps_claim
+from RattleMiniProof.Whole.Careful use is_careful
+from Solana.Linker use Layout, code_start
+from Solana.Loaded use as_loaded, no_inputs
+from SolanaMachine.Loading use Starts, text_of
+from SolanaMachine.Machine use Core
+from SolanaMachine.Runs use Asked, Exits
+==== 
+    pub statics : statics_with (source_of limits it main) ids ≡ (all_code crates).statics
+
+  is_linked :
+      AreIndices → program_of (source_of limits it main) ids ≡ link x86_64 limits linux_calls crates
+  is_linked are i = record (link x86_64 limits linux_calls crates) {
+---- becomes
+    pub statics : statics_with (as_loaded (source_of limits it main)) ids
+        ≡ (all_code crates).statics ++ linux_loader.statics no_inputs
+
+  is_linked : AreIndices
+      → program_of (as_loaded (source_of limits it main)) ids
+        ≡ loaded linux_loader (link x86_64 limits linux_calls crates) main no_inputs
+  is_linked are i = record (loaded linux_loader (link x86_64 limits linux_calls crates) main no_inputs) {
+==== 
+  abbrev pub Meets : Hints → (Inputs → Claim {0, 0}) → Type 0
+…
+---- becomes
+  -- Whatever Solana gives the program, if it ends by itself then the claim holds of what it did.
+  abbrev pub Meets : Pieces → (Inputs → Claim {0, 0}) → Type 0
+  Meets pieces claim =
+      (first last : Core) (steps result : ℕ) (calls : List Asked)
+      → Starts (program_from pieces) first
+      → Exits (text_of (program_from pieces)) steps code_start first calls result last
+      → ∥ KeepsClaim (loaded linux_loader (link x86_64 limits linux_calls crates) main no_inputs) main
+            (claim no_inputs) first last calls result ∥₁
+
+  pub meets_claim :
+      AreIndices
+      → (layout : Layout) (pieces : Pieces)
+      → ArePieces (as_loaded (source_of limits it main)) ids layout pieces
+      → (claim : Inputs → Claim {0, 0})
+      → IsVerified x86_64 limits linux_calls linux_loader crates main claim
+      → ((trace : List Event) → (claim no_inputs).always trace → is_careful trace ≡ true)
+      → Meets pieces claim
+  meets_claim are layout pieces are_pieces claim verified careful =
+      program_keeps_claim (source_of limits it main) ids layout pieces
+        (pieces_are_linked (as_loaded (source_of limits it main)) ids layout pieces are_pieces) refl limits crates claim
+        (is_linked are) verified careful
+==== 
+from std.List use List, [], ◌∷◌
+---- becomes
+from std.List use List, [], ◌++◌, ◌∷◌
+==== 
+from RattleGuarantees.Crates use CrateCode, all_code, link, with_id
+---- becomes
+from RattleDenotation.Platform use Event
+from RattleGuarantees.Crates use CrateCode, all_code, link, with_id

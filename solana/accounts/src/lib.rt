@@ -1,0 +1,10 @@
+//! Accounts of Solana, as a program sees them: addresses, numbers in their data, and token accounts. It calls
+//! nothing, and knows nothing of lending.
+
+#![total]
+#![targets("x86_64-linux")]
+
+pub mod bytes;
+pub mod token;
+pub mod transfer;
+pub mod view;

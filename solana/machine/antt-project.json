@@ -1,0 +1,13 @@
+{
+  "name": "SolanaMachine",
+  "mounts": {
+    "Rattle.assembler": "../../.toolchain/rattle/build/mounts/assembler",
+    "RattleDenotation": "../../.toolchain/rattle/logic/semantics/denotation",
+    "RattleFunction": "../../.toolchain/rattle/compiler/backend/refinement/function",
+    "RattleIntegers": "../../.toolchain/rattle/logic/semantics/integers",
+    "RattleLanguage": "../../.toolchain/rattle/logic/semantics/language",
+    "native": "../../.toolchain/rattle/antt/lib/native",
+    "std": "../../.toolchain/rattle/antt/lib"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

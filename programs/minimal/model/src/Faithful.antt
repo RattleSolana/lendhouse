@@ -1,0 +1,358 @@
+-- That a lending circle keeps the kernel's contract, `lendhouse.Contract`: whatever the program is asked, by whomever, and
+-- whatever others do, each transaction takes the book in the circle's account to the next one by calls that do their part.
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use get_elem?, length
+from native.Nat use le_refl
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Contract use
+    Calls, Faithful, Kept, Program, Purpose, Reached, and, counted, done, faithful_keeps, first, for-cash, for-collateral, then, waits
+from lendhouse.Health use Valid, ValidListing, ValidPool
+from lendhouse.Reach use Start
+from lendhouse.Spec use Listing, ONE, Pool, World
+from solana.Chain use
+    Chain, Derivation, Key, Sealed, Stored, Unshared, Unsigned, View, balance, same-key?, same-view, stored
+from solana.Bytes use field
+from solana.Transfer use Effects, Executed, Genuine
+
+from minimal.Accounts use Accepted, Circle, Creates, Does, History, Passes, Works, begins, creates, passes, runs, works
+from minimal.Book use Head, Own, TAG, alone, head-in, no-listing, no-pool, seat-in, u64, world
+from minimal.Calls use same_seats, turn_calls
+from minimal.Stands use Stands, elsewhere, onward, passed
+from minimal.Tokens use turn_counted
+from minimal.Turns use Money, asked-listing, asked-pool
+
+-- All that there is
+pub record Site : Type 0 where
+  pub now : ℕ
+  pub chain : Chain
+
+abbrev pub site : ℕ → Chain → Site
+site now C = record { now = now; chain = C }
+
+-- The circle `x` begins when it is created.
+pub data Created (program token : Key) (derive : Derivation) (x : Key) : Site → Type 0 where
+  created : {now : ℕ} {C C' : Chain} (vs : List View) (ix : List ℕ) (out : Effects)
+      → (T : Creates program token derive vs ix now out)
+      → T.book.key ≡ x
+      → Executed program token derive (Circle program C) C C' vs out
+      → Created program token derive x (site now C')
+
+-- Then the program runs, for this circle or not, or others do what they can.
+pub data Goes (program token : Key) (derive : Derivation) : Site → Site → Type 0 where
+  by-us : {now : ℕ} {C C' : Chain} (vs : List View) (ix : List ℕ) (out : Effects)
+      → Unshared derive (Circle program C)
+      → Unsigned derive (Circle program C) vs
+      → Accepted program token derive vs ix now out
+      → (Genuine token vs 5 out → Executed program token derive (Circle program C) C C' vs out)
+      → Goes program token derive (site now C) (site now C')
+  by-others : {now now' : ℕ} {C C' : Chain}
+      → Passes program token derive now now' C C'
+      → Goes program token derive (site now C) (site now' C')
+
+-- The book that the account shows, as long as its vaults are what they should be
+abbrev pub Shows : (program token : Key) → Derivation → Key → Site → World → Type 0
+Shows program token derive x s w =
+    let bytes : List ℕ = (s.chain x).bytes in
+    Stands program token derive s.chain x (head-in bytes) × (w ≡ world s.now (head-in bytes) (seat-in bytes))
+
+-- Its two vaults. Only the number 0 has any tokens.
+pub data InVault (h : Head) : Purpose → Key → Type 0 where
+  collateral-in : InVault h (for-collateral 0) h.collateral-vault
+  cash-in : InVault h (for-cash 0) h.cash-vault
+
+abbrev pub circle : (program token : Key) → Derivation → Key → Program
+circle program token derive x = record {
+  State = Site;
+  Begins = Created program token derive x;
+  Next = Goes program token derive;
+  Book = Shows program token derive x;
+  now = λ s. s.now;
+  Vault = Key;
+  KeptIn = λ s. InVault (head-in (s.chain x).bytes);
+  holds = λ s v. balance (s.chain v);
+  Granted = λ _. Unit {0};
+}
+
+alone_each : {A : Type 0} {a other : A} (P : A → Type 0) → P other → P a → (k : ℕ) → P (alone other a k)
+alone_each {A} {a} {other} P rest here k = go (eqb k 0)
+  where
+    go : (c : Bool) → P (cond c a other)
+    go true = here
+    go false = rest
+
+valid_none : ValidListing no-listing
+valid_none = record {
+  initial = (omega, omega); maintenance = omega; bonus = omega; least = omega; room = omega; price = (omega, omega); age = (omega, omega);
+  expiry = (omega, omega); cap = omega;
+}
+
+valid_no_pool : ValidPool no-pool
+valid_no_pool = record {
+  weight = (omega, omega); price = (omega, omega); age = (omega, omega); expiry = (omega, omega); kink = (omega, omega);
+  rate = omega; cap = omega; loss = omega; least = (omega, omega); cut = omega; flow = (omega, omega);
+}
+
+mod _ {program token : Key} {derive : Derivation} {now : ℕ} {C C' : Chain} {vs : List View} {ix : List ℕ} {out : Effects}
+    (E : Executed program token derive (Circle program C) C C' vs out)
+  where
+  begun : (T : Creates program token derive vs ix now out)
+      → let bytes : List ℕ = (C' T.book.key).bytes in
+        Stands program token derive C' T.book.key (head-in bytes)
+          × Start (world now (head-in bytes) (seat-in bytes))
+          × Valid (world now (head-in bytes) (seat-in bytes))
+  begun T =
+      rw (after, T.head) (record {
+        own = record { owned = rw (after, was) T.owned; size = rw after T.writes.long; tag = rw after T.writes.tag };
+        funded = rw (after, was) (let some-lamports : 0 < T.book.lamports = T.funded in grind_qf);
+        shown = rw after T.head;
+        few = Prim.Native.Nat.zero-le;
+        authority = T.authority;
+        derives = T.derives;
+        collateral-mint = T.collateral-mint;
+        collateral = vault T.collateral T.collateral-there T.collateral-sealed;
+        cash-mint = T.cash-mint;
+        cash = vault T.cash T.cash-there T.cash-sealed;
+        apart = T.apart;
+        collateral-there = Prim.Native.Nat.zero-le;
+        cash-there = Prim.Native.Nat.zero-le;
+      }, starts, valid)
+    where
+      was : C T.book.key ≡ stored T.book
+      was = E.seen 0 T.book T.there
+
+      after : C' T.book.key ≡ record (C T.book.key) { bytes = T.new }
+      after = E.wrote 0 T.book T.new T.there T.writes.there
+
+      -- Nothing moves, so a vault is what it was. It can't be the new account, which has another size.
+      vault : (v : View) {m : Key} {place : ℕ}
+          → get_elem? vs place ≡ some v
+          → Sealed token m T.authority (stored v)
+          → Sealed token m T.authority (C' v.key)
+      vault v {m} {place} there is =
+          let same : C' v.key ≡ C v.key = E.still T.first T.second v.key λ p u xs at wrote e. untouched p u xs at wrote e in
+          rw (same, E.seen place v there) is
+        where
+          untouched : (p : ℕ) (u : View) (xs : List ℕ)
+              → get_elem? vs p ≡ some u
+              → out.written p ≡ some xs
+              → u.key ≡ v.key
+              → ⊥
+          untouched zero u xs at _ e =
+              let one : stored T.book ≡ stored v =
+                sym was ∙ ap C (ap (λ (v : View). v.key) (same-view T.there at) ∙ e) ∙ E.seen place v there in
+              absurd (grind_qf (T.size, is.size, ap (λ (a : Stored). length a.bytes) one))
+          untouched (suc p) u xs at wrote e = absurd (grind_qf (T.writes.alone p, wrote))
+
+      h : Head
+      h = record {
+        owner = T.admin.key; collateral-vault = T.collateral.key; cash-vault = T.cash.key; bump = field 1 105 ix; count = 0;
+        listing = asked-listing ix; pool = asked-pool now ix;
+      }
+
+      starts : Start (world now h (seat-in T.new))
+      starts = record {
+        listing = λ k. alone_each (λ (l : Listing). (l.total ≡ 0) × (l.vault ≡ 0)) (refl, refl) (refl, refl) k;
+        debts = λ k. alone_each (λ (b : Pool). (b.performing ≡ 0) × (b.flagged ≡ 0) × (b.lost ≡ 0)) (refl, refl, refl) (refl, refl, refl) k;
+        lenders = λ k. alone_each (λ (b : Pool). (b.cash ≡ 0) × (b.shares ≡ 0) × (b.vault ≡ 0)) (refl, refl, refl) (refl, refl, refl) k;
+        index = λ k. alone_each (λ (b : Pool). b.index ≡ ONE) refl refl k;
+        clock = λ k. alone_each (λ (b : Pool). b.lastTime ≤ now) Prim.Native.Nat.zero-le (le_refl now) k;
+        reserve = λ k. alone_each (λ (b : Pool). (b.cut ≤ 5000) × (b.reserve ≡ 0)) (omega, refl) (T.pool.cut, refl) k;
+        portfolios = refl;
+        stakes = refl;
+      }
+
+      valid : Valid (world now h (seat-in T.new))
+      valid = record {
+        listing = λ k. alone_each ValidListing valid_none T.listing k;
+        pool = λ k. alone_each ValidPool valid_no_pool T.pool k;
+      }
+
+-- Each instruction, and what others do
+
+abbrev Onward : (program token : Key) → Derivation → Key → Site → Site → Type 0
+Onward program token derive x s s' =
+    Stands program token derive s.chain x (head-in (s.chain x).bytes)
+    → Stands program token derive s'.chain x (head-in (s'.chain x).bytes)
+      × Calls (world s.now (head-in (s.chain x).bytes) (seat-in (s.chain x).bytes))
+        (world s'.now (head-in (s'.chain x).bytes) (seat-in (s'.chain x).bytes))
+
+-- Another circle's instruction changes nothing here.
+rests : {program token : Key} {derive : Derivation} {x : Key} {now : ℕ} {C C' : Chain}
+    → C' x ≡ C x
+    → Stands program token derive C' x (head-in (C x).bytes)
+    → Stands program token derive C' x (head-in (C' x).bytes)
+      × Calls (world now (head-in (C x).bytes) (seat-in (C x).bytes)) (world now (head-in (C' x).bytes) (seat-in (C' x).bytes))
+rests {program} {token} {derive} {x} {now} {C} {C'} same S =
+    subst
+      (λ (a : Stored). Stands program token derive C' x (head-in a.bytes)
+          × Calls (world now (head-in (C x).bytes) (seat-in (C x).bytes)) (world now (head-in a.bytes) (seat-in a.bytes)))
+      (sym same) (S, done)
+
+mod _ {program token : Key} {derive : Derivation} {now : ℕ} {C C' : Chain} {vs : List View} {ix : List ℕ} {out : Effects}
+    (one : Unshared derive (Circle program C)) (unsigned : Unsigned derive (Circle program C) vs)
+    (E : Executed program token derive (Circle program C) C C' vs out) (x : Key)
+  where
+  created_on : Creates program token derive vs ix now out → Onward program token derive x (site now C) (site now C')
+  created_on T S =
+      let (same, S') =
+        elsewhere one unsigned E T.second S {bump = 0} {money = Money.stays} T.book T.there
+          (λ e.
+            let tag : u64 0 T.book.bytes ≡ TAG = subst (λ (a : Stored). u64 0 a.bytes ≡ TAG) (ap C (sym e) ∙ E.seen 0 T.book T.there) S.own.tag in
+            absurd (grind_qf (tag, T.blank)))
+          T.writes.alone (inl T.first) in
+      rests {C = C} {C' = C'} same S'
+
+  worked_on : Works program vs ix now out → Onward program token derive x (site now C) (site now C')
+  worked_on T S = elim (same-key? T.book.key x) [
+      | inr else ↦
+        let (same, S') =
+          elsewhere one unsigned E T.second S {bump = (head-in T.book.bytes).bump} {money = T.money} T.book T.there else T.writes.alone
+            (inr (T.own, T.moves)) in
+        rests {C = C} {C' = C'} same S'
+      | inl is ↦ here is
+    ]
+    where
+      here : T.book.key ≡ x
+          → Stands program token derive C' x (head-in (C' x).bytes)
+            × Calls (world now (head-in (C x).bytes) (seat-in (C x).bytes)) (world now (head-in (C' x).bytes) (seat-in (C' x).bytes))
+      here is =
+          let was : C x ≡ stored T.book = ap C (sym is) ∙ E.seen 0 T.book T.there in
+          let now-is : C' x ≡ record (C x) { bytes = T.new } =
+            subst (λ x. C' x ≡ record (C x) { bytes = T.new }) is (E.wrote 0 T.book T.new T.there T.writes.there) in
+          let bytes : (C x).bytes ≡ T.book.bytes = ap (λ (a : Stored). a.bytes) was in
+          let bytes' : (C' x).bytes ≡ T.new = ap (λ (a : Stored). a.bytes) now-is in
+          let (counted, stable) = turn_counted T.turn in
+          let own' : Own program (C' x) =
+            rw now-is (record { owned = S.own.owned; size = T.writes.long; tag = T.writes.tag }) in
+          let S0 : Stands program token derive C x (head-in T.book.bytes) =
+            subst (λ xs. Stands program token derive C x (head-in xs)) bytes S in
+          let S' : Stands program token derive C' x T.after =
+            onward one unsigned E T.second S0 own' (rw now-is S.funded) (ap head-in bytes' ∙ T.head) counted stable T.moves in
+          (subst (Stands program token derive C' x) (sym (ap head-in bytes' ∙ T.head)) S',
+            subst
+              (λ (a : List ℕ × List ℕ).
+                Calls (world now (head-in a.0) (seat-in a.0)) (world now (head-in a.1) (seat-in a.1)))
+              (λ i. (sym bytes i, sym bytes' i))
+              (subst (λ h. Calls (world now (head-in T.book.bytes) (seat-in T.book.bytes)) (world now h (seat-in T.new))) (sym T.head)
+                (subst (Calls (world now (head-in T.book.bytes) (seat-in T.book.bytes)))
+                  (same_seats now T.after (seat-in T.new) T.seats λ i few. T.seated i (omega (few, stable.few S0.few)))
+                  (turn_calls T.turn T.sound))))
+
+  goes_on : Accepted program token derive vs ix now out → Onward program token derive x (site now C) (site now C')
+  goes_on A = elim A.does [ creates T ↦ created_on T | works T ↦ worked_on T ]
+
+-- The contract
+
+pub circle_faithful : (program token : Key) (derive : Derivation) (x : Key) → Faithful (circle program token derive x)
+unfolding head-in counted
+circle_faithful program token derive x = record {
+  begins = λ {s} b. starts s b;
+  calls = λ {s} {s'} b n. goes b n;
+  timely = λ (_, is). ap (λ (w : World). w.now) is;
+  backed = λ {s} (S, is) p. rw is (holds s S p);
+  apart = λ (S, _) _ p q v a b. two S.apart a b refl;
+}
+  where
+    starts : (s : Site)
+        → Created program token derive x s
+        → (w : World) × Shows program token derive x s w × Start w × Valid w
+    starts _ (created {now} {C' = C'} vs ix out T is E) =
+        subst (λ x. (w : World) × Shows program token derive x (site now C') w × Start w × Valid w) is
+          (let (S, start, valid) = begun E T in (_, (S, refl), start, valid))
+
+    goes : {s s' : Site} {w : World}
+        → Shows program token derive x s w
+        → Goes program token derive s s'
+        → (w' : World) × Shows program token derive x s' w' × Calls w w'
+    goes {w = w} (S, is) (by-us {now} {C' = C'} vs ix out one unsigned A E) =
+        let (S', C) =
+          goes_on one unsigned (E A.genuine) x A S in
+        (_, (S', refl), subst (λ w. Calls w (world now (head-in (C' x).bytes) (seat-in (C' x).bytes))) (sym is) C)
+    goes {w = w} (S, is) (by-others {now} {now'} {C} {C'} P) =
+        let same = P.ours x S.own.owned S.funded in
+        (_, (subst (λ (a : Stored). Stands program token derive C' x (head-in a.bytes)) (sym same) (passed P S), refl),
+          and (subst (λ w'. Calls w w') is done)
+            (waits now' P.later (rw same refl)))
+
+    holds : (s : Site)
+        → Stands program token derive s.chain x (head-in (s.chain x).bytes)
+        → (p : Purpose)
+        → let h : Head = head-in (s.chain x).bytes in
+          let w : World = world s.now h (seat-in (s.chain x).bytes) in
+          (counted w p ≡ 0) ⊎ ((v : Key) × InVault h p v × (counted w p ≤ balance (s.chain v)))
+    holds s S (for-collateral zero) = inr (_, collateral-in, S.collateral-there)
+    holds s S (for-collateral (suc k)) = let z : eqb (suc k) 0 ≡ false = grind_qf in inl (rw z refl)
+    holds s S (for-cash zero) = inr (_, cash-in, S.cash-there)
+    holds s S (for-cash (suc k)) = let z : eqb (suc k) 0 ≡ false = grind_qf in inl (rw z refl)
+
+    two : {h : Head} {p q : Purpose} {u v : Key}
+        → (h.collateral-vault ≡ h.cash-vault → ⊥)
+        → InVault h p u
+        → InVault h q v
+        → u ≡ v
+        → p ≡ q
+    two else collateral-in collateral-in _ = refl
+    two else collateral-in cash-in same = absurd (else same)
+    two else cash-in collateral-in same = absurd (else (sym same))
+    two else cash-in cash-in _ = refl
+
+-- And whatever happened on a chain, each circle on it has come there so.
+pub every_circle : {program token : Key} {derive : Derivation} {now : ℕ} {C : Chain}
+    → History program token derive now C
+    → (x : Key)
+    → Circle program C x
+    → Reached (circle program token derive x) (site now C)
+every_circle (begins blank) x own = absurd (grind_qf (blank x own.owned, own.tag))
+every_circle {program} (passes {C = C} H P) x own = elim (P.new x own.owned) [
+    | inl same ↦ then (every_circle H x (subst (Own program) same own)) (by-others P)
+    | inr blank ↦ absurd (grind_qf (blank, own.tag))
+  ]
+every_circle {program} {token} {derive} (runs {now} {C} {C'} vs ix out H one unsigned A E) x own = by (every_circle H x) A.does
+  where
+    X : Executed program token derive (Circle program C) C C' vs out
+    X = E A.genuine
+
+    Earlier : Type 0
+    Earlier = Circle program C x → Reached (circle program token derive x) (site now C)
+
+    before : Earlier → Circle program C x → Reached (circle program token derive x) (site now C')
+    before earlier own = then (earlier own) (by-us vs ix out one unsigned A E)
+
+    -- An account that isn't the one written has been the program's all along.
+    unwritten : (book : View)
+        → get_elem? vs 0 ≡ some book
+        → ((p : ℕ) → out.written (suc p) ≡ none)
+        → (book.key ≡ x → ⊥)
+        → Circle program C x
+    unwritten book at alone else =
+        subst (Own program) (X.ours x (inr own.owned) λ p v xs there is e. place p v xs there is e) own
+      where
+        place : (p : ℕ) (v : View) (xs : List ℕ) → get_elem? vs p ≡ some v → out.written p ≡ some xs → v.key ≡ x → ⊥
+        place zero v xs there is e = else (ap (λ (v : View). v.key) (same-view at there) ∙ e)
+        place (suc p) v xs there is e = absurd (grind_qf (alone p, is))
+
+    by : Earlier → Does program token derive vs ix now out → Reached (circle program token derive x) (site now C')
+    by earlier (creates T) = elim (same-key? T.book.key x) [
+        | inl is ↦ first (created vs ix out T is X)
+        | inr else ↦ before earlier (unwritten T.book T.there T.writes.alone else)
+      ]
+    by earlier (works T) = elim (same-key? T.book.key x) [
+        | inl is ↦ before earlier (subst (Circle program C) is (subst (Own program) (sym (X.seen 0 T.book T.there)) T.own))
+        | inr else ↦ before earlier (unwritten T.book T.there T.writes.alone else)
+      ]
+
+-- So the kernel's promises hold of every circle, always.
+pub circle_kept : {program token : Key} {derive : Derivation} {now : ℕ} {C : Chain}
+    → History program token derive now C
+    → (x : Key)
+    → Circle program C x
+    → Kept (circle program token derive x) (site now C)
+unfolding circle_faithful
+circle_kept {program} {token} {derive} H x own =
+    faithful_keeps (circle_faithful program token derive x) (every_circle H x own)

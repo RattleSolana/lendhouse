@@ -1,0 +1,74 @@
+-- How a call's parts come to stand one after the other, as many of them as there are
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌≤◌
+from Rattle.onchain.crate.proofs.Sending use append_nil, last_part
+from Rattle.onchain.specs.Calls use
+    AllPlaced, AreShort, Named, Placed, info_words, infos, joined, meta_words, metas, seed_words, signer_words, word
+from Rattle.onchain.specs.Naming use Adds, so_far
+from Rattle.onchain.specs.Stories use joined_append
+use Rattle.onchain.types
+from lendhouse.Lists use some_injective
+from native.List use get_elem?, length, length-append, take
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub none_yet : (a : types.invoking-Message) → Adds a a []
+none_yet a = record { is = sym (append_nil (so_far a)) }
+
+pub more : {a b c : types.invoking-Message} {parts others : List (List ℕ)} → Adds a b parts → Adds b c others → Adds a c (parts ++ others)
+more {a} {parts = parts} {others = others} one two = record {
+  is = two.is ∙ ap (λ l. l ++ joined others) one.is ∙ append_assoc (so_far a) (joined parts) (joined others)
+    ∙ ap (λ l. so_far a ++ l) (sym (joined_append parts others));
+}
+
+-- ---- One more of a list
+
+pub infos_more : (ns : List Named) (i : ℕ) (n : Named)
+    → get_elem? ns i ≡ some n
+    → infos (take (suc i) ns) ≡ infos (take i ns) ++ info_words n.place
+infos_more [] i n at = absurd grind
+infos_more (m ∷ ns) zero n at = ap (λ (n : Named). info_words n.place) (some_injective at)
+infos_more (m ∷ ns) (suc i) n at = ap (λ l. info_words m.place ++ l) (infos_more ns i n at)
+
+pub metas_more : (ns : List Named) (i : ℕ) (n : Named)
+    → get_elem? ns i ≡ some n
+    → metas (take (suc i) ns) ≡ metas (take i ns) ++ meta_words n.place n.writable n.signer
+metas_more [] i n at = absurd grind
+metas_more (m ∷ ns) zero n at = ap (λ (n : Named). meta_words n.place n.writable n.signer) (some_injective at)
+metas_more (m ∷ ns) (suc i) n at = ap (λ l. meta_words m.place m.writable m.signer ++ l) (metas_more ns i n at)
+
+pub seeds_more : (at : ℕ) (seeds : List (List ℕ)) (i : ℕ) (seed : List ℕ)
+    → get_elem? seeds i ≡ some seed
+    → seed_words at (take (suc i) seeds)
+      ≡ seed_words at (take i seeds) ++ [ word (at + length (joined (take i seeds))), word (length seed) ]
+seeds_more at [] i seed is = absurd grind
+seeds_more at (s ∷ seeds) zero seed is =
+    let here : at + 0 ≡ at = omega in
+    let same : s ≡ seed = some_injective is in
+    rw (here, same) refl
+seeds_more at (s ∷ seeds) (suc i) seed is =
+    let next : at + length (s ++ joined (take i seeds)) ≡ at + length s + length (joined (take i seeds)) =
+      omega only (length-append s (joined (take i seeds))) in
+    rw next (ap (λ l. word at ∷ (word (length s) ∷ l)) (seeds_more (at + length s) seeds i seed is))
+
+pub take_one : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → take (suc i) xs ≡ take i xs ++ [ x ]
+take_one [] i x at = absurd grind
+take_one (y ∷ ys) zero x at = ap (λ y. [ y ]) (some_injective at)
+take_one (y ∷ ys) (suc i) x at = ap (λ l. y ∷ l) (take_one ys i x at)
+
+pub seed_length : (seeds : List (List ℕ)) (i : ℕ) (seed : List ℕ)
+    → get_elem? seeds i ≡ some seed
+    → length (joined (take (suc i) seeds)) ≡ length (joined (take i seeds)) + length seed
+seed_length seeds i seed at =
+    ap (λ l. length (joined l)) (take_one seeds i seed at) ∙ ap length (last_part (take i seeds) seed)
+      ∙ length-append (joined (take i seeds)) seed
+
+pub placed_at : (ns : List Named) (i : ℕ) (n : Named) → AllPlaced ns → get_elem? ns i ≡ some n → Placed n.place
+placed_at [] i n all at = absurd grind
+placed_at (m ∷ ns) zero n (here, _) at = subst (λ (n : Named). Placed n.place) (some_injective at) here
+placed_at (m ∷ ns) (suc i) n (_, rest) at = placed_at ns i n rest at
+
+pub short_at : (seeds : List (List ℕ)) (i : ℕ) (seed : List ℕ) → AreShort seeds → get_elem? seeds i ≡ some seed → length seed ≤ 32
+short_at [] i seed all at = absurd grind
+short_at (s ∷ seeds) zero seed (here, _) at = subst (λ (s : List ℕ). length s ≤ 32) (some_injective at) here
+short_at (s ∷ seeds) (suc i) seed (_, rest) at = short_at seeds i seed rest at

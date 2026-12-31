@@ -1,0 +1,222 @@
+-- Every run of the linked program that exits is one of MIR's, from the first instruction to the last.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from Rattle.x64_refinement.specs.Convention use word_bytes
+use Rattle.x64_refinement.specs.Convention as Convention
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_int
+from RattleDenotation.Operations use call
+from RattleDenotation.Platform use Event
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Processor use Setting
+from RattleGuarantees.Guarantee use main_call
+from RattleLanguage.Syntax use StaticId, Ty, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from RattleIntegers.Integer use pos
+from RattleLanguage.Value use Value, int
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use Starts as MirStarts, State as MirState, Steps, halted, halts, returned
+use RattleInstances.Thread as Declaring
+use RattleMachine.Thread as MirThread
+from RattleMachine.Thread use at_node, new_thread
+from RattleMachine.World use World
+from RattleMini.Program use main_callee
+from RattleMini.Source use Source
+from RattleMiniProof.Host use Host
+from RattleMiniProof.Linking.Beginning use are_placed, at_first, given, is_formed
+from RattleMiniProof.Data.Statics use placement
+from RattleMiniProof.Linking.Hosted use host
+from RattleMiniProof.Linking.Pieces use IsLinked, Pieces
+from RattleMiniProof.Linking.Serving use is_closed, the_host
+from RattleMiniProof.Linking.Starting use HasBegun, Now, implements, main_site, starts_main, text, the_program, the_runner
+use RattleMiniProof.Linking.Starting as Starting
+from RattleMiniProof.Machine.Placed use At
+from RattleMiniProof.Platform.Finishing use the_outside
+from RattleMiniProof.Platform.Following use Ends, ended, left
+from RattleMiniProof.Sequential.Compose use functions_compose
+from RattleMiniProof.Sequential.Function use IsExit
+from RattleMiniProof.Sequential.Simulation use the_cache
+from RattleMiniProof.Solana.Convention use HasLeft, IsBack
+from RattleMiniProof.Solana.Running use Linked, Runner, core_of, state_of, the_processor
+from RattleMiniProof.Whole.Following use Arrived, Outside, Holds, IsClosed, follow, plain_step, runs_to_the_end
+from RattleMiniProof.Whole.Stepping use IsReal
+from RattleMiniProof.Whole.Worlds use Faults, alone, append_nothing, follows_move, one_step, steps_then
+use Solana.Isa as I
+from Solana.Linker use Layout, code_start, image_start
+from SolanaMachine.Loading use Starts
+use SolanaMachine.Machine as M
+from SolanaMachine.Machine use Core
+use SolanaMachine.Story as Story
+from SolanaMachine.Runs use Asked, Exits
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure
+from native.Nat use mod-eq_of_lt
+from std.Bool use false≢true
+from std.List use List, [], ◌++◌, ◌++◌ as append, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (source : Source) (ids : List StaticId) (layout : Layout) (pieces : Pieces)
+    (linked : IsLinked source ids layout pieces)
+    (is_for_x86 : source.declarations.target ≡ x86_64) where
+  abbrev the_text : Linked
+  the_text = text source ids layout pieces linked is_for_x86
+
+  abbrev runner : Runner the_text
+  runner = the_runner source ids layout pieces linked is_for_x86
+
+  abbrev setting : Setting
+  setting = runner.setting
+
+  abbrev first_world : World
+  first_world = record {
+    memory = (at_first source ids layout pieces linked is_for_x86).memory;
+    history = empty_history;
+    sleepers = [];
+    trace = [];
+  }
+
+  abbrev pub mir_start : MirState
+  mir_start = alone (new_thread (main_call source.main)) first_world
+
+  pub mir_starts : MirStarts setting.program (main_call source.main) mir_start
+  unfolding host
+  mir_starts =
+      (placement image_start (given source ids layout pieces linked is_for_x86),
+        rw (at_first source ids layout pieces linked is_for_x86).is_first refl)
+
+  mod _ (first : Core) (starts : Starts (the_program source ids layout pieces linked is_for_x86) first) where
+    abbrev outside_first : Outside
+    outside_first = the_outside first.bytes
+
+    -- MIR's machine returns from `main` with this byte, after the same calls.
+    pub record Returns (calls : List Asked) (result : ℕ) (last : Core) : Type 0 where
+      pub value : Value
+      pub trace : List Event
+      pub steps : Steps setting.program mir_start (halted (returned value) trace)
+      pub tells : outside_first.Tells trace calls last.bytes
+      pub is_status : (status : ℕ) → status < 256 → int u8 (pos status) ≡ value → result % 256 ≡ status
+
+    abbrev start_now : Now source ids layout pieces linked is_for_x86
+    start_now =
+        state_of (Starting.world source ids layout pieces linked is_for_x86 first starts)
+          (record { counter = code_start; register = first.register; calls = first.calls }) first.bytes 0 0
+
+    same_core : core_of start_now.cpu ≡ first
+    same_core i = record {
+      register = λ r. mod-eq_of_lt (starts.are_words r) i;
+      calls = first.calls;
+      bytes = first.bytes;
+    }
+
+    is_real : IsReal first
+    is_real = record {
+      registers = starts.are_words;
+      calls = rw starts.no_calls tt;
+      bytes = starts.are_bytes;
+    }
+
+    abbrev host_there : Host the_text
+    host_there = the_host source ids layout pieces linked is_for_x86
+
+    closed : IsClosed host_there outside_first
+    closed = is_closed source ids layout pieces linked is_for_x86 first.bytes
+
+    holds_first : Holds host_there outside_first start_now first_world []
+    unfolding host
+    holds_first = record {
+      formed = is_formed source ids layout pieces linked is_for_x86 first starts;
+      placed = are_placed source ids layout pieces linked is_for_x86 first starts;
+      spares = λ _ never. absurd (false≢true never);
+      is_real = subst⁻¹ IsReal same_core is_real;
+      same_memory = refl;
+      is_awake = refl;
+      tells = (first.bytes, Story.nothing, λ _ _. refl);
+    }
+
+    -- The first step of MIR's machine is into `main`.
+    into_main : Steps setting.program mir_start (alone start_now.thread first_world)
+    into_main =
+        follows_move first_world refl
+          (plain_step host_there outside_first closed
+            (Declaring.calls (call (main_callee source) [] (scalar (Ty.int u8))) pure []))
+
+    -- Once `main` has returned, the program's last instruction exits.
+    leaves : (steps result : ℕ) (last : Core) (calls : List Asked)
+        {begun : Now source ids layout pieces linked is_for_x86} {world : World}
+        → HasBegun source ids layout pieces linked is_for_x86 first starts begun
+        → Steps setting.program mir_start (alone begun.thread world)
+        → Arrived host_there outside_first setting.program
+            (IsExit (the_processor runner) setting (main_site source ids layout pieces linked is_for_x86) begun)
+            begun world steps calls result last
+        → Returns calls result last
+    leaves steps result last calls {begun = begun} has_begun mir it =
+        let exit = it.meets in
+        let core = core_of it.now.cpu in
+        let left_main : IsBack setting (core_of begun.cpu) has_begun.last [] it.now.cpu.registers.counter core =
+          subst (λ calls. HasLeft setting (core_of begun.cpu) calls it.now.cpu.registers.counter core)
+            has_begun.is_called exit.is_return.returns.is_back in
+        let at : At the_text.text I.leave it.now.cpu.registers.counter =
+          subst⁻¹ (At the_text.text I.leave) left_main.address has_begun.leaves in
+        let run : Ends {text = the_text.text} it.steps_left result last it.now.cpu.registers.counter core it.future =
+          record { steps = it.steps_left; is_bounded = omega; exits = it.exits } in
+        let (is_result, is_last, no_more) =
+          ended (left run at ∙ ap (λ calls. M.returned calls core) left_main.calls) run in
+        let all : it.past ≡ calls = sym (append_nothing it.past) ∙ ap (append it.past) no_more ∙ it.same_calls in
+        let there : Steps setting.program mir_start (alone (at_node (ret exit.result) [ pure ]) it.world_now) =
+          subst (λ thread. Steps setting.program mir_start (alone thread it.world_now)) exit.is_returning
+            (steps_then mir it.mir) in
+        record {
+          value = exit.result;
+          trace = it.world_now.trace;
+          steps =
+              steps_then there (
+                steps_then
+                  (subst
+                    (λ node.
+                      Steps setting.program (alone (at_node (ret exit.result) [ pure ]) it.world_now)
+                        (alone (at_node node []) it.world_now))
+                    (root-node (ret exit.result))
+                    (follows_move it.world_now it.holds.is_awake (MirThread.returns exit.result pure [])))
+                  (one_step it.world_now it.holds.is_awake
+                    (halts (at_node (ret exit.result) []) (returned exit.result) refl)));
+          tells =
+              subst (λ (last : Core). outside_first.Tells it.world_now.trace calls last.bytes) is_last
+                (subst (λ calls. outside_first.Tells it.world_now.trace calls it.now.cpu.bytes) all it.holds.tells);
+          is_status = λ status small same.
+              let Described = (the_cache (the_processor runner) setting).Describes it.now.tables in
+              let has = subst⁻¹
+                (λ value. Convention.Holds setting.program.declarations (Encodes Described it.now.memory) value (word_bytes (core.register 0))) same
+                exit.is_return.returns.has_result in
+              let (_, is_low) =
+                (holds_int setting.program.declarations host_there.is_for_x86 Described it.now.memory u8 (pos status) (core.register 0)).0
+                  has in
+              omega only (is_low, small, is_result);
+        }
+
+    pub explains : (steps result : ℕ) (last : Core) (calls : List Asked)
+        → Exits the_text.text steps code_start first calls result last
+        → Faults setting.program mir_start ⊎ Returns calls result last
+    explains steps result last calls exits =
+        let reached =
+          (starts_main source ids layout pieces linked is_for_x86 first starts).reaches start_now.cpu.registers 0 0
+            (record { is_at = refl; register = λ i. (same_core i).register; calls = refl }) (omega, omega) in
+        elim (
+          follow host_there outside_first closed reached first_world [] calls steps result last holds_first
+            (subst⁻¹ (λ (own : Core). Exits the_text.text steps code_start own calls result last) same_core exits)) [
+          | inl (later, goes_there, is_wrong) ↦ inl (later, steps_then into_main goes_there, is_wrong)
+          | inr begun ↦
+              let mir = steps_then into_main begun.mir in
+              let whole =
+                functions_compose (implements source ids layout pieces linked is_for_x86)
+                  (main_site source ids layout pieces linked is_for_x86) begun.now begun.meets.is_entry in
+              elim (
+                runs_to_the_end host_there outside_first closed whole begun.world_now begun.past begun.future
+                  begun.steps_left result last begun.holds begun.exits) [
+                | inl (later, goes_there, is_wrong) ↦ inl (later, steps_then mir goes_there, is_wrong)
+                | inr done ↦
+                    inr (subst (λ calls. Returns calls result last) begun.same_calls
+                      (leaves begun.steps_left result last (begun.past ++ begun.future) begun.meets mir done))
+              ]
+        ]

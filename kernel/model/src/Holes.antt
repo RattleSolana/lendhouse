@@ -1,0 +1,408 @@
+-- What a change of one portfolio does to the measures of `Losses.antt`, at the same prices: more
+-- collateral, a payment, and a payment for collateral. The last is the point of all this. Whatever the
+-- bad assets' prices say, nobody can take more good collateral than they pay for, but for rounding.
+from Prim.Native.Nat use suc, zero, zero-le, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from lendhouse.Arith use ceilDiv_bounds, ceilDiv_mono, div_mono
+from lendhouse.Inv use Put, amountIn_same, sumOf_leave, sumOf_put
+from lendhouse.Liquidation use ceil_add_floor, ceil_le, floor_le_ceil, owed_split
+from lendhouse.Losses use
+    Bad, SCALE, View, among, among_le, at-stake, costOf, doubt, good-debt, good-held, hidden, hole, junk, paidFor,
+    scaled_add, sumOf_le, sumOf_plus
+from lendhouse.Ops use sumOf_empty
+from lendhouse.Spec use
+    BPS, Entry, ONE, PRICE-ONE, Portfolio, amountIn, ceilDiv, holding, isEmpty, leave, owedAt, owing, sumOf, value
+from lendhouse.Sums use sumOf_set
+from native.Bool use eqb
+from native.List use get_elem?
+from native.Nat use
+    add-mul, div-mul-le_self, le_refl, le_trans, mul-le-mul_left, mul-le-mul_right, mul_assoc,
+    mul_right_comm
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, ◌≡◌
+
+-- Less of one entry
+
+-- The amounts in a list, before and after `n` are taken out of the entry `e`
+taken : (es : List Entry) (slot : ℕ) (e : Entry) (n : ℕ)
+    → get_elem? es slot ≡ some e
+    → n ≤ e.amount
+    → (a : ℕ)
+    → sumOf (amountIn a) (leave es slot e (e.amount - n))
+        + amountIn a (record { asset = e.asset; amount = n })
+      ≡ sumOf (amountIn a) es
+taken es slot e n at h a =
+    omega (sumOf_leave (amountIn a) es slot e (e.amount - n) at, parts (eqb e.asset a))
+  where
+    parts : (c : Bool) → cond c (e.amount - n) 0 + cond c n 0 ≡ cond c e.amount 0
+    parts true = omega
+    parts false = refl
+
+-- A measure of what a list has of each of some assets falls by at least the measure of what was taken,
+-- if that is of one of them.
+less_of : (g : ℕ → ℕ → ℕ) (xs : List ℕ) (es : List Entry) (slot : ℕ) (e : Entry) (n : ℕ)
+    → ((a m n : ℕ) → g a m + g a n ≤ g a (m + n))
+    → get_elem? es slot ≡ some e
+    → n ≤ e.amount
+    → among e.asset xs ≡ true
+    → sumOf (λ a. g a (sumOf (amountIn a) (leave es slot e (e.amount - n)))) xs + g e.asset n
+      ≤ sumOf (λ a. g a (sumOf (amountIn a) es)) xs
+less_of g xs es slot e n add at h mine = omega (among_le here e.asset xs mine,
+    ap (g e.asset) (amountIn_same e.asset n), sumOf_plus left here xs,
+    sumOf_le (λ a. left a + here a) (λ a. g a (sumOf (amountIn a) es)) xs
+      λ a. le_trans (add a _ _) (rw (taken es slot e n at h a) (le_refl _)))
+  where
+    left : ℕ → ℕ
+    left a = g a (sumOf (amountIn a) (leave es slot e (e.amount - n)))
+
+    here : ℕ → ℕ
+    here a = g a (amountIn a (record { asset = e.asset; amount = n }))
+
+-- and it never grows.
+no_more : (g : ℕ → ℕ → ℕ) (xs : List ℕ) (es : List Entry) (slot : ℕ) (e : Entry) (n : ℕ)
+    → ((a m n : ℕ) → m ≤ n → g a m ≤ g a n)
+    → get_elem? es slot ≡ some e
+    → n ≤ e.amount
+    → sumOf (λ a. g a (sumOf (amountIn a) (leave es slot e (e.amount - n)))) xs
+      ≤ sumOf (λ a. g a (sumOf (amountIn a) es)) xs
+no_more g xs es slot e n mono at h =
+    sumOf_le (λ a. g a (sumOf (amountIn a) (leave es slot e (e.amount - n))))
+      (λ a. g a (sumOf (amountIn a) es)) xs λ a. mono a _ _ (omega (taken es slot e n at h a))
+
+-- Rounding
+
+cost_mono : (v : View) (a : ℕ) {m n : ℕ}
+    → m ≤ n
+    → costOf v (record { asset = a; amount = m }) ≤ costOf v (record { asset = a; amount = n })
+unfolding owedAt
+cost_mono v a h =
+    ceilDiv_mono PRICE-ONE
+      (mul-le-mul_right (v.price a) (ceilDiv_mono ONE (mul-le-mul_right (v.index a) h)))
+
+pub scaled_mono : (c : ℕ) {m n : ℕ} → m ≤ n → m * c / SCALE ≤ n * c / SCALE
+scaled_mono c h = div_mono SCALE (mul-le-mul_right c h)
+
+-- The atoms paid for `n` shares are worth no more than these, and an atom.
+paid_atoms : (index n q : ℕ)
+    → 0 < owedAt index n
+    → owedAt index n * q / PRICE-ONE ≤ n * (index * q) / SCALE + ceilDiv q PRICE-ONE
+unfolding owedAt
+paid_atoms index n q pos = go (ceilDiv (n * index) ONE) refl
+  where
+    go : (c : ℕ)
+        → ceilDiv (n * index) ONE ≡ c
+        → c * q / PRICE-ONE ≤ n * (index * q) / SCALE + ceilDiv q PRICE-ONE
+    go zero e = absurd (omega (e, pos))
+    go (suc m) e =
+        let top : suc m * ONE < n * index + ONE =
+          omega (e, (ceilDiv_bounds (n * index) ONE omega).1) in
+        let fewer : m * ONE ≤ n * index = omega (top, add-mul m 1 ONE) in
+        let whole : m * q * ONE ≤ n * (index * q) =
+          omega (mul-le-mul_right q fewer, mul_assoc n index q, mul_right_comm m q ONE) in
+        let d : ℕ = m * q / PRICE-ONE in
+        let low : d * SCALE ≤ n * (index * q) =
+          omega (mul-le-mul_right ONE (div-mul-le_self (m * q) PRICE-ONE),
+            mul_assoc d PRICE-ONE ONE, whole) in
+        let less : d ≤ n * (index * q) / SCALE = below d (n * (index * q)) low in
+        omega
+          (less, floor_le_ceil (m * q) q PRICE-ONE omega, ap (λ x. x / PRICE-ONE) (add-mul m 1 q))
+      where
+        below : (d x : ℕ) → d * SCALE ≤ x → d ≤ x / SCALE
+        below d x h = omega
+
+-- The debts' side of a payment
+
+-- What a payment of `n` shares of the debt `d` leaves
+abbrev pub paid-down : Portfolio → ℕ → Entry → ℕ → Portfolio
+paid-down p slot d n = record p { debts = leave p.debts slot d (d.amount - n) }
+
+pub less_debt : (v : View) (bad : Bad) (p : Portfolio) (slot : ℕ) (d : Entry) (n : ℕ)
+    → get_elem? p.debts slot ≡ some d
+    → n ≤ d.amount
+    → (good-debt v bad (paid-down p slot d n) ≤ good-debt v bad p)
+      × (doubt v bad (paid-down p slot d n) ≤ doubt v bad p)
+unfolding good-debt doubt
+less_debt v bad p slot d n at h =
+    (omega
+        (sumOf_leave (λ e. cond (among e.asset bad.pools) 0 (costOf v e)) p.debts slot d
+            (d.amount - n) at,
+          smaller (among d.asset bad.pools)),
+      no_more (λ a m. m * (v.index a * v.most-owed a) / SCALE) bad.pools p.debts slot d n
+        (λ a m k le. scaled_mono (v.index a * v.most-owed a) le) at h)
+  where
+    smaller : (c : Bool)
+        → cond c 0 (costOf v (record d { amount = d.amount - n })) ≤ cond c 0 (costOf v d)
+    smaller true = zero-le
+    smaller false = cost_mono v d.asset omega
+
+-- A debt falls by the value of what was paid, but for one atom.
+debt_falls : (v : View) (d : Entry) (n : ℕ)
+    → n ≤ d.amount
+    → 0 < owedAt (v.index d.asset) n
+    → costOf v (record d { amount = d.amount - n })
+        + owedAt (v.index d.asset) n * v.price d.asset / PRICE-ONE
+      ≤ costOf v d + ceilDiv (v.price d.asset) PRICE-ONE
+debt_falls v d n h pos = go (owedAt i n) refl
+  where
+    i : ℕ
+    i = v.index d.asset
+
+    q : ℕ
+    q = v.price d.asset
+
+    x : ℕ
+    x = owedAt i (d.amount - n)
+
+    go : (c : ℕ)
+        → owedAt i n ≡ c
+        → ceilDiv (x * q) PRICE-ONE + c * q / PRICE-ONE
+          ≤ ceilDiv (owedAt i d.amount * q) PRICE-ONE + ceilDiv q PRICE-ONE
+    go zero e = absurd (omega (e, pos))
+    go (suc m) e =
+        let fewer : x + m ≤ owedAt i d.amount = omega (e, owed_split i d.amount n h) in
+        let most : ceilDiv (x * q) PRICE-ONE + m * q / PRICE-ONE
+            ≤ ceilDiv (owedAt i d.amount * q) PRICE-ONE =
+          le_trans (ceil_add_floor (x * q) (m * q) PRICE-ONE omega)
+            (ceilDiv_mono PRICE-ONE (omega (add-mul x m q, mul-le-mul_right q fewer))) in
+        omega
+          (most, floor_le_ceil (m * q) q PRICE-ONE omega, ap (λ x. x / PRICE-ONE) (add-mul m 1 q))
+
+-- Whether the asset is good or bad, a payment lifts at least its value off the lenders, but for `atom`.
+pub debt_side : (v : View) (bad : Bad) (p : Portfolio) (slot : ℕ) (d : Entry) (n atom : ℕ)
+    → get_elem? p.debts slot ≡ some d
+    → n ≤ d.amount
+    → 0 < owedAt (v.index d.asset) n
+    → v.price d.asset ≤ v.most-owed d.asset
+    → ceilDiv (v.most-owed d.asset) PRICE-ONE ≤ atom
+    → good-debt v bad (paid-down p slot d n)
+        + doubt v bad (paid-down p slot d n)
+        + owedAt (v.index d.asset) n * v.price d.asset / PRICE-ONE
+      ≤ good-debt v bad p + doubt v bad p + atom
+unfolding good-debt doubt
+debt_side v bad p slot d n atom at h pos below fits = go (among d.asset bad.pools) refl
+  where
+    f : Entry → ℕ
+    f e = cond (among e.asset bad.pools) 0 (costOf v e)
+
+    d' : Entry
+    d' = record d { amount = d.amount - n }
+
+    g : ℕ → ℕ → ℕ
+    g a m = m * (v.index a * v.most-owed a) / SCALE
+
+    moved : sumOf f (leave p.debts slot d (d.amount - n)) + f d ≡ sumOf f p.debts + f d'
+    moved = sumOf_leave f p.debts slot d (d.amount - n) at
+
+    go : (c : Bool)
+        → among d.asset bad.pools ≡ c
+        → sumOf f (leave p.debts slot d (d.amount - n))
+            + sumOf (λ a. g a (sumOf (amountIn a) (leave p.debts slot d (d.amount - n)))) bad.pools
+            + owedAt (v.index d.asset) n * v.price d.asset / PRICE-ONE
+          ≤ sumOf f p.debts + sumOf (λ a. g a (sumOf (amountIn a) p.debts)) bad.pools + atom
+    go true mine =
+        let all =
+          less_of g bad.pools p.debts slot d n (λ a. scaled_add (v.index a * v.most-owed a)) at h
+            mine in
+        let worth : owedAt (v.index d.asset) n * v.price d.asset / PRICE-ONE ≤ g d.asset n + atom =
+          le_trans (div_mono PRICE-ONE (mul-le-mul_left (owedAt (v.index d.asset) n) below))
+            (omega (paid_atoms (v.index d.asset) n (v.most-owed d.asset) pos, fits)) in
+        omega (moved, all, worth, ap (λ c. cond c 0 (costOf v d)) mine,
+          ap (λ c. cond c 0 (costOf v d')) mine)
+    go false good =
+        let rest =
+          no_more g bad.pools p.debts slot d n
+            (λ a m k le. scaled_mono (v.index a * v.most-owed a) le) at h in
+        omega (moved, rest, debt_falls v d n h pos, ceilDiv_mono PRICE-ONE below, fits,
+          ap (λ c. cond c 0 (costOf v d)) good, ap (λ c. cond c 0 (costOf v d')) good)
+
+-- The collateral's side
+
+-- Whoever gets collateral for a payment worth `w`, with the bonus, takes no more than `w` of what
+-- liquidators would pay for all of it.
+held_falls : (v : View) (c : Entry) (got w : ℕ)
+    → got ≤ c.amount
+    → got * v.worth c.asset ≤ w * (BPS + v.bonus c.asset) / BPS * PRICE-ONE
+    → paidFor v c ≤ paidFor v (record c { amount = c.amount - got }) + w
+held_falls v c got w h priced =
+    let q : ℕ = v.worth c.asset in
+    let m : ℕ = BPS + v.bonus c.asset in
+    let u : ℕ = w * m / BPS in
+    let left : ℕ = c.amount - got in
+    let all : left + got ≡ c.amount = omega in
+    let one : value q c.amount ≤ value q left + u = omega (ap (λ n. value q n) all,
+      ap (λ x. x / PRICE-ONE) (add-mul left got q),
+      floor_le_ceil (left * q) (got * q) PRICE-ONE omega,
+      ceil_le (got * q) PRICE-ONE u omega priced) in
+    let two : u * BPS ≤ w * m = div-mul-le_self (w * m) BPS in
+    le_trans (div_mono m (mul-le-mul_right BPS one)) (
+      omega (ap (λ x. x / m) (add-mul (value q left) u BPS),
+        floor_le_ceil (value q left * BPS) (u * BPS) m omega, ceil_le (u * BPS) m w omega two))
+
+pub held_side : (v : View) (bad : Bad) (p : Portfolio) (slot : ℕ) (c : Entry) (got w : ℕ)
+    → get_elem? p.held slot ≡ some c
+    → got ≤ c.amount
+    → got * v.worth c.asset ≤ w * (BPS + v.bonus c.asset) / BPS * PRICE-ONE
+    → good-held v bad p
+      ≤ good-held v bad (record p { held = leave p.held slot c (c.amount - got) }) + w
+unfolding good-held
+held_side v bad p slot c got w at h priced =
+    omega
+      (sumOf_leave (λ e. cond (among e.asset bad.listings) 0 (paidFor v e)) p.held slot c
+          (c.amount - got) at,
+        part (among c.asset bad.listings))
+  where
+    part : (b : Bool)
+        → cond b 0 (paidFor v c) ≤ cond b 0 (paidFor v (record c { amount = c.amount - got })) + w
+    part true = zero-le
+    part false = held_falls v c got w h priced
+
+-- More collateral
+
+-- What a measure of the entries gains when some are put in
+put_gains : {es es' : List Entry} {slot k a : ℕ} (f : Entry → ℕ)
+    → ((e : Entry) → e.amount ≡ 0 → f e ≡ 0)
+    → ((j m n : ℕ)
+        → m ≤ n
+        → f (record { asset = j; amount = m }) ≤ f (record { asset = j; amount = n }))
+    → Put es es' slot k a
+    → sumOf f es ≤ sumOf f es'
+put_gains {es} {es'} {slot} {k} {a} f none mono r = rw r.now-is (
+    omega (sumOf_set f es slot r.here (record { asset = k; amount = r.here.amount + a }) r.was-at,
+      more r.same-asset))
+  where
+    more :
+        (eqb r.here.amount 0 ≡ true) ⊎ (r.here.asset ≡ k)
+        → f r.here ≤ f (record { asset = k; amount = r.here.amount + a })
+    more (inl z) = omega (none r.here grind_qf)
+    more (inr same) =
+        subst (λ j. f r.here ≤ f (record { asset = j; amount = r.here.amount + a })) same
+          (mono _ _ _ omega)
+
+paid_none : (v : View) (e : Entry) → e.amount ≡ 0 → paidFor v e ≡ 0
+paid_none v e z = rw z (nothing_of (v.worth e.asset) (BPS + v.bonus e.asset))
+  where
+    nothing_of : (q m : ℕ) → 0 * q / PRICE-ONE * BPS / m ≡ 0
+    nothing_of q m = grind
+
+pub more_held : (v : View) (bad : Bad) (p : Portfolio) {held : List Entry} {slot k a : ℕ}
+    → Put p.held held slot k a
+    → (good-held v bad p ≤ good-held v bad (record p { held = held }))
+      × (junk v bad p ≤ junk v bad (record p { held = held }))
+unfolding good-held junk
+more_held v bad p {held} {slot} {k} {a} r =
+    (put_gains f (λ e z. drop (among e.asset bad.listings) (paid_none v e z)) grows r,
+      sumOf_le (λ j. value (v.most j) (holding j p))
+        (λ j. value (v.most j) (holding j (record p { held = held }))) bad.listings
+        λ j. div_mono PRICE-ONE (mul-le-mul_right (v.most j) (omega (sumOf_put j r))))
+  where
+    f : Entry → ℕ
+    f e = cond (among e.asset bad.listings) 0 (paidFor v e)
+
+    drop : {n : ℕ} (c : Bool) → n ≡ 0 → cond c 0 n ≡ 0
+    drop true h = refl
+    drop false h = h
+
+    within : {m n : ℕ} (c : Bool) → m ≤ n → cond c 0 m ≤ cond c 0 n
+    within true h = zero-le
+    within false h = h
+
+    grows : (j m n : ℕ)
+        → m ≤ n
+        → f (record { asset = j; amount = m }) ≤ f (record { asset = j; amount = n })
+    grows j m n h = within (among j bad.listings) (
+        div_mono (BPS + v.bonus j)
+          (mul-le-mul_right BPS (div_mono PRICE-ONE (mul-le-mul_right (v.worth j) h))))
+
+-- The measures
+
+pub hides_less : (v : View) (bad : Bad) (p p' : Portfolio)
+    → p'.flag ≡ p.flag
+    → good-debt v bad p' ≤ good-debt v bad p
+    → good-held v bad p ≤ good-held v bad p'
+    → junk v bad p ≤ junk v bad p'
+    → hidden v bad p' ≤ hidden v bad p
+unfolding hidden good-debt good-held junk
+hides_less v bad p p' same d g j = rw same (within p.flag omega)
+  where
+    within : {m n : ℕ} (c : Bool) → m ≤ n → cond c 0 m ≤ cond c 0 n
+    within true h = zero-le
+    within false h = h
+
+-- What is at stake grows by no more than the hole does.
+pub stake_grows : (v : View) (bad : Bad) (k atom : ℕ) (p p' : Portfolio)
+    → owing k p' ≤ owing k p
+    → good-debt v bad p' + doubt v bad p' + good-held v bad p
+      ≤ good-debt v bad p + doubt v bad p + good-held v bad p' + atom
+    → at-stake v bad k p' ≤ at-stake v bad k p + atom * SCALE
+unfolding at-stake hole
+stake_grows v bad k atom p p' owes h =
+    let c : ℕ = v.index k * v.price k in
+    let x : ℕ = good-debt v bad p + doubt v bad p - good-held v bad p in
+    let x' : ℕ = good-debt v bad p' + doubt v bad p' - good-held v bad p' in
+    let deeper : x' ≤ x + atom = omega h in
+    omega (mul-le-mul_right c owes, mul-le-mul_right SCALE deeper, add-mul x atom SCALE)
+
+-- Without a debt to the pool nothing is at stake for it.
+pub nothing_at_stake :
+    (v : View) (bad : Bad) (k : ℕ) (p : Portfolio) → owing k p ≡ 0 → at-stake v bad k p ≡ 0
+unfolding at-stake
+nothing_at_stake v bad k p z = rw z omega
+
+-- Without collateral the whole debt is.
+pub all_at_stake : (v : View) (bad : Bad) (k : ℕ) (p : Portfolio)
+    → isEmpty p.held ≡ true
+    → among k bad.pools ≡ false
+    → owing k p * (v.index k * v.price k) ≤ at-stake v bad k p
+unfolding at-stake hole good-debt good-held owedAt
+all_at_stake v bad k p none good =
+    let c : ℕ = v.index k * v.price k in
+    let f : Entry → ℕ = λ e. cond (among e.asset bad.pools) 0 (costOf v e) in
+    let nothing-held : sumOf (λ e. cond (among e.asset bad.listings) 0 (paidFor v e)) p.held ≡ 0 =
+      sumOf_empty (λ e. cond (among e.asset bad.listings) 0 (paidFor v e)) p.held
+        (λ e z. rw z (either (among e.asset bad.listings) (v.worth e.asset) (v.bonus e.asset)))
+        none in
+    let each : sumOf (amountIn k) p.debts * c ≤ sumOf f p.debts * SCALE = debts-cover p.debts in
+    omega (each, nothing-held,
+      mul-le-mul_right SCALE (more (sumOf f p.debts) (doubt v bad p) nothing-held))
+  where
+    either : (b : Bool) (q n : ℕ) → cond b 0 (0 * q / PRICE-ONE * BPS / (BPS + n)) ≡ 0
+    either true q n = refl
+    either false q n = nothing-of (BPS + n) omega
+      where
+        nothing-of : (m : ℕ) → 0 < m → 0 * q / PRICE-ONE * BPS / m ≡ 0
+        nothing-of m pos = grind
+
+    more : (a b : ℕ) {z : ℕ} → z ≡ 0 → a ≤ a + b - z
+    more a b h = omega
+
+    covers : (e : Entry)
+        → amountIn k e * (v.index k * v.price k)
+          ≤ cond (among e.asset bad.pools) 0 (costOf v e) * SCALE
+    covers e = go (eqb e.asset k) refl
+      where
+        go : (b : Bool)
+            → eqb e.asset k ≡ b
+            → cond b e.amount 0 * (v.index k * v.price k)
+              ≤ cond (among e.asset bad.pools) 0 (costOf v e) * SCALE
+        go false t = omega
+        go true t =
+            let is : e.asset ≡ k = grind_qf in
+            let o : ℕ = ceilDiv (e.amount * v.index k) ONE in
+            let a : e.amount * v.index k ≤ o * ONE =
+              (ceilDiv_bounds (e.amount * v.index k) ONE omega).0 in
+            let b : o * v.price k ≤ ceilDiv (o * v.price k) PRICE-ONE * PRICE-ONE =
+              (ceilDiv_bounds (o * v.price k) PRICE-ONE omega).0 in
+            rw (is, good)
+              (omega (mul-le-mul_right (v.price k) a, mul_assoc e.amount (v.index k) (v.price k),
+                mul_right_comm o ONE (v.price k), mul-le-mul_right ONE b))
+
+    debts-cover : (es : List Entry)
+        → sumOf (amountIn k) es * (v.index k * v.price k)
+          ≤ sumOf (λ e. cond (among e.asset bad.pools) 0 (costOf v e)) es * SCALE
+    debts-cover [] = omega
+    debts-cover (e ∷ es) = omega (debts-cover es, covers e,
+        add-mul (amountIn k e) (sumOf (amountIn k) es) (v.index k * v.price k),
+        add-mul (cond (among e.asset bad.pools) 0 (costOf v e))
+          (sumOf (λ e. cond (among e.asset bad.pools) 0 (costOf v e)) es) SCALE)

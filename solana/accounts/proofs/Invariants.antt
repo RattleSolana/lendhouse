@@ -1,0 +1,27 @@
+-- What holds at each turn of the loops
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.accounts.crate.given as given
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
+from solana.Bytes use overlay, piece
+from native.List use drop, length
+from std.Path use ◌≡◌
+
+-- To write what is left of the source still gives the same.
+abbrev pub bytes-write {𝓁} : given.bytes-write-given {𝓁, _}
+bytes-write = record {
+  loop-i = λ now.
+      (now.i ≤ length now.bytes.now)
+      × (length now.raw.old ≡ length now.args.raw.old)
+      × (overlay (now.at + now.i) (drop now.i now.bytes.now) now.raw.old ≡ overlay now.at now.bytes.now now.args.raw.old);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub bytes-read_key {𝓁} : given.bytes-read_key-given {𝓁, _}
+bytes-read_key = record {
+  loop-i = λ now.
+      (now.i ≤ 32)
+      × (overlay now.i (drop now.i (piece now.at 32 now.raw.now)) now.key ≡ piece now.at 32 now.raw.now);
+  loop-i-measure = λ now. 32 - now.i;
+}

@@ -1,0 +1,200 @@
+-- The accounts that were read, one after the other
+from RattleGenerated.Prelude use ThisTarget
+mod Heads ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.onchain.crate.needs
+from Rattle.onchain.specs.Facts use below, filled_part, same_or_not, set_there, take_set
+from Rattle.onchain.specs.Stories use at_rest, so, then
+from Rattle.onchain.specs.Calls use Placed
+from Rattle.onchain.specs.Input use Head, count, entry, head, heads, is_new, rounded, size_to, starts
+from Rattle.onchain.specs.Shown use ArePlaced, IsContentsTo, IsHeads, shown
+from Rattle.onchain.specs.Steps use Always, Leads, same
+from Rattle.onchain.specs.World use HEAP, INPUT, World, number, read
+from Rattle.onchain.types use input-Head
+from RattleGenerated.Prelude use Ok, Result, inl, inr
+from lendhouse.Lists use get_set, get_set_other, map_last, some_injective
+from native.Bool use eqb
+from native.List use drop, get_elem?, get_or, length, lengths, set, take, take-append_of_le, take_of_length-le
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+one_of : {A B C : Type 0} (f : A → C) (g : B → C) (xs : List A) (ys : List B) (n k : ℕ) (x : A) (other : B)
+    → map f (take n xs) ≡ map g ys
+    → k < n
+    → get_elem? xs k ≡ some x
+    → f x ≡ g (get_or ys k other)
+one_of f g [] ys n k x other all h is = absurd grind
+one_of f g (a ∷ xs) ys zero k x other all h is = absurd (omega h)
+one_of f g (a ∷ xs) [] (suc n) k x other all h is = absurd grind
+one_of f g (a ∷ xs) (y ∷ ys) (suc n) zero x other all h is =
+    ap f (sym (some_injective is)) ∙ grind_qf all
+one_of f g (a ∷ xs) (y ∷ ys) (suc n) (suc k) x other all h is =
+    one_of f g xs ys n k x other (grind_qf all) (omega h) is
+
+placed_more : (hs : List input-Head) (i : ℕ) (h : input-Head)
+    → ArePlaced hs i
+    → Placed (shown h).place
+    → ArePlaced (set hs i h) (suc i)
+placed_more hs i h before placed j g low there =
+    elim (get_set hs i j h g there) [
+      | inl (_, it) ↦ subst (λ x. Placed (shown x).place) (sym it) placed
+      | inr (other, it) ↦ before j g (below low other) it
+    ]
+
+-- One more account, whatever its place says
+one_more : (w : World) (hs : List input-Head) (i : ℕ) (h : input-Head) (start : ℕ)
+    → IsHeads w hs i
+    → i < length hs
+    → starts w (suc i) ≡ starts w i ++ [ start ]
+    → shown h ≡ head w start
+    → IsHeads w (set hs i h) (suc i)
+one_more w hs i h start before inside next is =
+    ap (map shown) (take_set hs i h inside) ∙ map_last shown (take i hs) h
+      ∙ ap (λ l. l ++ [ shown h ]) before ∙ ap (λ x. heads w i ++ [ x ]) is
+      ∙ sym (ap (map (head w)) next ∙ map_last (head w) (starts w i) start)
+
+one_new : (w : World) (hs : List input-Head) (i at : ℕ) (h : input-Head)
+    → IsHeads w hs i
+    → i < length hs
+    → at ≡ entry w i
+    → w at ≡ 255
+    → shown h ≡ head w at
+    → IsHeads w (set hs i h) (suc i) × (entry w (suc i) ≡ (at + 88 + number w (at + 80) + 10240 + 7) / 8 * 8 + 8)
+one_new w hs i at h before inside here new is =
+    let is_so : is_new w (entry w i) ≡ true = rw (sym here) (rw new refl) in
+    (one_more w hs i h at before inside (rw is_so (ap (λ x. starts w i ++ [ x ]) (sym here))) is,
+      rw is_so (rw (sym here) refl))
+
+one_again : (w : World) (hs : List input-Head) (i at k : ℕ) (h : input-Head)
+    → IsHeads w hs i
+    → i < length hs
+    → at ≡ entry w i
+    → w at ≡ k
+    → (k ≡ 255 → ⊥)
+    → k < i
+    → get_elem? hs k ≡ some h
+    → IsHeads w (set hs i h) (suc i) × (entry w (suc i) ≡ at + 8)
+one_again w hs i at k h before inside here is_k other early there =
+    let is_so : is_new w (entry w i) ≡ false = rw (sym here) (rw is_k (grind other)) in
+    let same_k : k ≡ w (entry w i) = sym is_k ∙ ap w here in
+    let is : shown h ≡ head w (get_or (starts w i) k 0) =
+      one_of shown (head w) hs (starts w i) i k h 0 before early there in
+    (one_more w hs i h (get_or (starts w i) k 0) before inside
+        (rw is_so (ap (λ x. starts w i ++ [ get_or (starts w i) x 0 ]) (sym same_k))) is,
+      rw is_so (rw (sym here) refl))
+
+pub input-heads-loop-i-init {𝓁} : needs.input-heads-loop-i-init-goal {𝓁}
+input-heads-loop-i-init known =
+    let counted = known.number-count.ensures.io.1 _ known.in_ok-count.is in
+    (omega, omega only known.at.is, omega only known.at.is, (λ _ _ low _. absurd (omega only low)),
+      (known.number-count.ensures.io.0,
+        so counted λ _ s is. (known.count.is ∙ is, known.at.is, refl)))
+
+first_byte : {w : World} {bytes : List ℕ} {at b : ℕ} → bytes ≡ read w 8 at → get_elem? bytes 0 ≡ some b → w at ≡ b
+first_byte is there = some_injective (ap (λ l. get_elem? l 0) (sym is) ∙ there)
+
+pub input-heads-loop-i-preserved {𝓁} : needs.input-heads-loop-i-preserved-goal {𝓁}
+unfolding native.List.replicate
+input-heads-loop-i-preserved known =
+    let (low, above, below, are_placed, (_, so_far)) = known.loop-i.invariant in
+    let inside : known.loop-i.i < length known.loop-i.out =
+      omega only (known.loop-i-test.is, known.count.is, known.if-count-len.is, known.len.ensures.value, known.loop-i.out-keeps_length) in
+    let next : known.i.result ≡ suc known.loop-i.i = omega only known.i.is in
+    let more : suc known.loop-i.i ≤ known.count.result = known.loop-i-test.is in
+    let went = then so_far (known.read.ensures.io.1 known.in_ok-read.is) in
+    let first = known.element-first.is in
+    elim known.if-first-eq255.branch [
+      | inl way ↦
+        let h = way.in_ok-head.field-0 in
+        let (starts_there, long) = way.head-head.ensures.plain.value h way.in_ok-head.is in
+        let placed : Placed (shown h).place =
+          (omega only (starts_there, above), omega only (starts_there, below), omega only long) in
+        let all = then went (way.head-head.ensures.io.1 h way.in_ok-head.is) in
+        rw (next, way.out-is, way.at-is, way.at-2.is, way.io-is)
+          (more, omega only above, subst (λ (a : ℕ). a ≤ 2 ^ 62) (way.at-is ∙ way.at-2.is) known.if-at-gt4611686018427387904.is,
+            placed_more _ _ h are_placed placed, (way.head-head.ensures.io.0,
+            so all λ _ s told.
+              let ((so_far, was_read), is) = told in
+              let is = is was_read in
+              let (heads, at) = one_new s.world _ _ _ h so_far.2 inside so_far.1 (first_byte {w = s.world} {at = known.loop-i.at} was_read first ∙ way.if-first-eq255.is) is in
+              (so_far.0,
+                ap (λ (n : ℕ). (known.loop-i.at + 88 + n + 10240 + 7) / 8 * 8 + 8) (ap (λ (x : Head). x.place.long) is) ∙ sym at,
+                heads)))
+      | inr way ↦
+        let h = way.element-out.value in
+        let early : known.element-first.value < known.loop-i.i = omega only (way.earlier.is, way.if-earlier-i.is) in
+        let there : get_elem? known.loop-i.out known.element-first.value ≡ some h =
+          ap (get_elem? known.loop-i.out) (sym way.earlier.is) ∙ way.element-out.is in
+        rw (next, way.out-is, way.at-is, way.at-2.is, way.io-is)
+          (more, omega only above, subst (λ (a : ℕ). a ≤ 2 ^ 62) (way.at-is ∙ way.at-2.is) known.if-at-gt4611686018427387904.is,
+            placed_more _ _ h are_placed (are_placed _ h early there), (known.read.ensures.io.0,
+            so went λ _ s told.
+              let (so_far, was_read) = told in
+              let (heads, at) =
+                one_again s.world _ _ _ known.element-first.value h so_far.2 inside so_far.1 (first_byte {w = s.world} {at = known.loop-i.at} was_read first)
+                  way.if-first-eq255.is early there in
+              (so_far.0, sym at, heads)))
+    ]
+
+-- ---- Their data
+
+one_content : (limit : ℕ) (w : World) (hs : List input-Head) (cs : List (List ℕ)) (i : ℕ) (h : input-Head) (c : List ℕ)
+    → IsContentsTo limit w hs cs i
+    → i < length cs
+    → get_elem? hs i ≡ some h
+    → take (size_to limit h.place.long) c ≡ read w (size_to limit h.place.long) (h.place.start + 88)
+    → IsContentsTo limit w hs (set cs i c) (suc i)
+one_content limit w hs cs i h c before inside there is j g low at =
+    elim (same_or_not j i) [
+      | inl same ↦
+        let its : g ≡ h = some_injective (sym at ∙ ap (get_elem? hs) same ∙ there) in
+        (c, ap (get_elem? (set cs i c)) same ∙ set_there cs i c inside,
+          subst (λ (x : input-Head). take (size_to limit x.place.long) c ≡ read w (size_to limit x.place.long) (x.place.start + 88))
+            (sym its) is)
+      | inr other ↦
+        let (old, was, reads) = before j g (below low other) at in
+        (old, get_set_other cs i j c other ∙ was, reads)
+    ]
+
+pub input-contents-loop-i-preserved {𝓁} : needs.input-contents-loop-i-preserved-goal {𝓁}
+input-contents-loop-i-preserved generics known =
+    let (_, (_, so_far)) = known.loop-i.invariant in
+    let next : known.i.result ≡ suc known.loop-i.i = omega only known.i.is in
+    let h = known.element-heads.value in
+    let k = size_to generics.EACH h.place.long in
+    let fits : k ≤ length known.element-out.value =
+      omega only (known.shown_size.ensures.value, known.shown_size.ensures.small, known.ranges-out.value-length) in
+    rw next (omega only (known.loop-i-test.is, known.len.ensures.value), (known.read.ensures.io.0,
+      so (then so_far (known.read.ensures.io.1 known.in_ok-read.is)) λ _ s told.
+        one_content generics.EACH s.world _ _ _ h known.borrow-index.new told.0
+          (omega only (known.loop-i-test.is, known.len.ensures.value, known.requires.plain.unnamed-1, known.loop-i.out-keeps_length)) known.element-heads.is
+          (filled_part s.world known.shown_size.ensures.value fits known.index.ensures.value known.end-value told.1)))
+
+-- ---- The instruction and the program
+
+pub input-instruction-returns {𝓁} : needs.input-instruction-returns-goal {𝓁}
+input-instruction-returns known =
+    let fits : known.long.result ≤ length known.args.out.old =
+      omega only (known.long.is, known.if-long-len.is, known.len.ensures.value) in
+    let program_long : length known.args.program.old ≡ 32 = known.ranges.program-length in
+    record {
+      plain = record {
+        value = ap length known.end-out ∙ known.borrow-index.length;
+        unnamed-2 = λ n is. subst (λ (n : ℕ). n ≤ length known.args.out.old) (ok_same is) fits;
+      };
+      io = (known.read-2.ensures.io.0, λ n is.
+        let went =
+          then (then (known.number-long.ensures.io.1 _ known.in_ok-long.is) (known.read.ensures.io.1 known.in_ok-read.is))
+            (known.read-2.ensures.io.1 known.in_ok-read-2.is) in
+        rw (sym (ok_same is), known.end-out) (so went λ _ s told.
+          (known.long.is ∙ told.0.0,
+            filled_part s.world refl fits known.index.ensures.value known.end-value told.0.1,
+            told.1 ∙ ap (λ n. read s.world n (known.args.at + 8 + known.long.result)) program_long)));
+    }
+  where
+    ok_same : {a b : ℕ} → (let one : Result ℕ ℕ = Ok a in one ≡ Ok b) → a ≡ b
+    ok_same is = grind_qf is

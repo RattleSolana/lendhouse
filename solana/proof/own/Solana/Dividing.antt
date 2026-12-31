@@ -1,0 +1,661 @@
+-- The routine for dividing numbers of 128 bits.
+
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMiniProof.Solana.Blocks use
+    Takes, alike_then, either_takes, own, lines_take, simply_take, then_take, unless_takes
+from RattleMiniProof.Solana.Lines use Hold, OnlyThese, Line, Values, after_lines, by, low, on, safe_can
+from RattleMiniProof.Machine.Placed use At, first_of, past, rest_of, size_of-join
+from RattleMiniProof.Solana.Instructions use back_size_is, if_size_is, step_back, step_if
+from RattleMiniProof.Solana.Station use Runs
+from SolanaMachine.Machine use Core
+from RattleMiniProof.Solana.Running use Goal, Linked, Runner, World
+from Solana.Division use take_away, by_word, by_one, by_halves, bring_down, by_bits, start
+use Solana.Isa as I
+from native.Bits use bit_or-div-two-pow, bit_or-mod-two-pow, bit_or-zero, bit_or_comm, zero-bit_or
+from native.Nat use
+    div-add-mod, div-add-mod', div-eq_of_lt, div-le_self, div-lt_iff_lt-mul, mod-eq_of_lt, mod-lt, mul-le-mul_right, pow-suc, mul-div_cancel, mul-mod_left, one-le-pow
+from Rattle.assembler.specs.Machine use negate, wrap
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Bits that don't overlap
+
+or_is_sum : (k a b : ℕ) → b < 2 ^ k → bit_or (a * 2 ^ k) b ≡ a * 2 ^ k + b
+or_is_sum k a b small =
+    let power : 0 < 2 ^ k = one-le-pow k 2 omega in
+    let high : bit_or (a * 2 ^ k) b / 2 ^ k ≡ a =
+      bit_or-div-two-pow k (a * 2 ^ k) b
+      ∙ (λ i. bit_or (mul-div_cancel a power i) (div-eq_of_lt small i))
+      ∙ bit_or-zero a in
+    let rest : bit_or (a * 2 ^ k) b % 2 ^ k ≡ b =
+      bit_or-mod-two-pow k (a * 2 ^ k) b
+      ∙ (λ i. bit_or (mul-mod_left a (2 ^ k) i) (mod-eq_of_lt small i))
+      ∙ zero-bit_or b in
+    grind_qf only (high, rest, div-add-mod (bit_or (a * 2 ^ k) b) (2 ^ k))
+
+-- ---- Taking the divisor away
+
+abbrev pub Fits : ℕ → Type 0
+Fits n = n < 2 ^ 64
+
+abbrev pub pair : (low_word high_word : ℕ) → ℕ
+pair low_word high_word = low_word + 2 ^ 64 * high_word
+
+-- `b` says whether the divisor fitted.
+record Took (v u : Values) : Type 0 where
+  b : ℕ
+  is_bit : b ≤ 1
+  lowest : u 1 ≡ v 1 + b
+  left : pair (u 6) (u 7) + b * pair (v 3) (v 4) ≡ pair (v 6) (v 7)
+  is_least : pair (v 6) (v 7) < 2 * pair (v 3) (v 4) → pair (u 6) (u 7) < pair (v 3) (v 4)
+  fits : Fits (u 6) × Fits (u 7)
+  same : (u 2 ≡ v 2) × (u 3 ≡ v 3) × (u 4 ≡ v 4) × (u 5 ≡ v 5) × (u 8 ≡ v 8)
+
+record IsReady (v : Values) : Type 0 where
+  half : ℕ
+  is_even : v 1 ≡ half * 2 ^ 1
+  fits : Fits (v 1) × Fits (v 3) × Fits (v 4) × Fits (v 6) × Fits (v 7)
+
+sets_bit : (n half : ℕ) → n ≡ half * 2 ^ 1 → bit_or n 1 ≡ n + 1
+sets_bit n half is = ap (λ m. bit_or m 1) is ∙ or_is_sum 1 half 1 omega ∙ ap (◌+ 1) (sym is)
+
+abbrev borrows : List Line
+borrows = [ by I.sub 7 1 ]
+
+abbrev last_two : List Line
+last_two = [ on I.sub 6 3, by I.or 1 1 ]
+
+-- Between the subtractions of the high and the low words
+record Halfway (v u : Values) : Type 0 where
+  borrow : ℕ
+  is_borrow : ((borrow ≡ 0) × (v 3 ≤ v 6)) ⊎ ((borrow ≡ 1) × (v 6 < v 3))
+  high : u 7 + v 4 + borrow ≡ v 7
+  same :
+      (u 1 ≡ v 1) × (u 2 ≡ v 2) × (u 3 ≡ v 3) × (u 4 ≡ v 4) × (u 5 ≡ v 5) × (u 6 ≡ v 6) × (u 8 ≡ v 8)
+
+-- What the routine is for: the quotient of `v`'s two numbers in `u`, and the remainder.
+pub record Divided (v u : Values) : Type 0 where
+  pub whole : pair (u 1) (u 2) * pair (v 3) (v 4) + pair (u 6) (u 7) ≡ pair (v 1) (v 2)
+  pub is_least : pair (u 6) (u 7) < pair (v 3) (v 4)
+  pub same : u 5 ≡ v 5
+  pub high_fits : Fits (u 2)
+
+-- One word of it: the remainder goes on from the one that `v` has.
+record Divided_word (v u : Values) : Type 0 where
+  whole : u 1 * pair (v 3) (v 4) + pair (u 6) (u 7) ≡ pair (v 6) (v 7) * 2 ^ 64 + v 1
+  is_least : pair (u 6) (u 7) < pair (v 3) (v 4)
+  same : (u 2 ≡ v 2) × (u 5 ≡ v 5)
+
+abbrev words : List Line
+words = [ on I.mov 6 1, on I.rem 6 3, on I.div 1 3, by I.mov 7 0 ]
+
+abbrev digits : List Line
+digits = [
+  on I.mov 0 1, by I.rsh 0 32, by I.lsh 6 32, on I.or 6 0,
+  on I.mov 8 6, on I.div 8 3, on I.rem 6 3,
+  low 0 1, by I.lsh 6 32, on I.or 6 0,
+  on I.mov 1 6, on I.div 1 3, on I.rem 6 3,
+  by I.lsh 8 32, on I.or 1 8
+]
+
+word_by_word : (a d y z : ℕ) → y ≡ 0 → z ≡ 0
+    → pair (a / d) y * pair d z + pair (a % d) 0 ≡ pair a y
+word_by_word a d y z no_y no_z =
+    rw (no_y, no_z) (
+      let whole = div-add-mod a d in
+      let swap : a / d * d ≡ d * (a / d) = grind_qf only in
+      let plain : (a / d + 2 ^ 64 * 0) * (d + 2 ^ 64 * 0) ≡ a / d * d = grind_qf only in
+      omega only (whole, swap, plain))
+
+-- ---- Two digits
+
+mod _ (r a d : ℕ) where
+  abbrev digit : ℕ
+  digit = (r * 2 ^ 32 + a) / d
+
+  abbrev left_over : ℕ
+  left_over = (r * 2 ^ 32 + a) % d
+
+  digit_is : (r < d) × (d < 2 ^ 32) × (a < 2 ^ 32)
+      → (digit * d + left_over ≡ r * 2 ^ 32 + a) × (left_over < d) × (digit < 2 ^ 32)
+  digit_is small =
+      (div-add-mod' (r * 2 ^ 32 + a) d, mod-lt (r * 2 ^ 32 + a) (omega only small),
+        (div-lt_iff_lt-mul (omega only small)).1 (
+          let bound : (r + 1) * 2 ^ 32 ≤ d * 2 ^ 32 = omega only small in
+          let swap : d * 2 ^ 32 ≡ 2 ^ 32 * d = omega only in
+          omega only (bound, small, swap)))
+
+-- A digit comes under what is left over.
+joins : (n a : ℕ) → n < 2 ^ 32 → a < 2 ^ 32 → bit_or (wrap (n * 2 ^ 32)) a ≡ n * 2 ^ 32 + a
+joins n a small also =
+    let whole : wrap (n * 2 ^ 32) ≡ n * 2 ^ 32 = omega only small in
+    ap (λ m. bit_or m a) whole ∙ or_is_sum 32 n a also
+
+-- The dividend is `r` and `n`, and the divisor `d`.
+mod _ (r n d : ℕ) where
+  abbrev above_digits : ℕ
+  above_digits = bit_or (wrap (r * 2 ^ 32)) (n / 2 ^ 32)
+
+  abbrev below_digits : ℕ
+  below_digits = bit_or (wrap (above_digits % d * 2 ^ 32)) (n % 2 ^ 32)
+
+  two_digits : (r < d) × (d < 2 ^ 32) × (n < 2 ^ 64)
+      → (bit_or (below_digits / d) (wrap (above_digits / d * 2 ^ 32)) * d + below_digits % d
+          ≡ r * 2 ^ 64 + n)
+        × (below_digits % d < d)
+  two_digits small =
+      let a = n / 2 ^ 32 in
+      let b = n % 2 ^ 32 in
+      let one = digit_is r a d (small.0, small.1, omega only small) in
+      let s = left_over r a d in
+      let two = digit_is s b d (one.1, small.1, omega only) in
+      let q1 = digit r a d in
+      let q0 = digit s b d in
+      let is_above : above_digits ≡ r * 2 ^ 32 + a = joins r a (omega only small) (omega only small) in
+      let is_below : below_digits ≡ s * 2 ^ 32 + b =
+        ap (λ k. bit_or (wrap (k % d * 2 ^ 32)) b) is_above ∙ joins s b (omega only (one, small)) (omega only) in
+      let quotient : bit_or (below_digits / d) (wrap (above_digits / d * 2 ^ 32)) ≡ q1 * 2 ^ 32 + q0 =
+        (λ i. bit_or (is_below i / d) (wrap (is_above i / d * 2 ^ 32)))
+        ∙ bit_or_comm q0 (wrap (q1 * 2 ^ 32)) ∙ joins q1 q0 one.2 two.2 in
+      let left : below_digits % d ≡ left_over s b d = ap (◌% d) is_below in
+      let gathers : (q1 * 2 ^ 32 + q0) * d ≡ 2 ^ 32 * (q1 * d) + q0 * d = grind_qf only in
+      (ap (λ k. k * d + below_digits % d) quotient ∙ omega only (gathers, left, one, two),
+        omega only (left, two))
+
+-- ---- One bit
+
+-- `n` has the bits that are still to come, and `q` those of the quotient so far.
+record Turning (m : ℕ) (start : Values) (left : ℕ) (v : Values) : Type 0 where
+  weight : ℕ
+  room : ℕ
+  n : ℕ
+  q : ℕ
+  is_weight : weight ≡ 2 ^ left
+  all : weight * room ≡ 2 ^ 64
+  in_order : (n < weight) × (q < room)
+  both : v 1 ≡ n * room + q
+  whole : (q * pair (start 3) (start 4) + pair (v 6) (v 7)) * weight + n ≡ m
+  is_least : pair (v 6) (v 7) < pair (start 3) (start 4)
+  fits : Fits (v 6) × Fits (v 7)
+  is_left : v 8 ≡ left
+  same : (v 2 ≡ start 2) × (v 3 ≡ start 3) × (v 4 ≡ start 4) × (v 5 ≡ start 5)
+
+-- What shifting `v 1` does. `p` is half the weight.
+mod _ (p room n q : ℕ) (all : 2 * p * room ≡ 2 ^ 64) (order : (n < 2 * p) × (q < room)) where
+  abbrev rest_bits : ℕ
+  rest_bits = n % p
+
+  abbrev top_bit : ℕ
+  top_bit = n / p
+
+  abbrev below_top : ℕ
+  below_top = rest_bits * room + q
+
+  shifts_out :
+      (top_bit * p + rest_bits ≡ n)
+        × (rest_bits < p)
+        × (n * room + q ≡ top_bit * 2 ^ 63 + below_top)
+        × (below_top < 2 ^ 63)
+        × (top_bit ≤ 1)
+  shifts_out =
+      let positive : 0 < p = omega only order in
+      let split = div-add-mod' n p in
+      let small = mod-lt n positive in
+      let half : p * room ≡ 2 ^ 63 =
+        let same : 2 * p * room ≡ 2 * (p * room) = grind_qf only in omega only (same, all) in
+      let spread : (top_bit * p + rest_bits) * room ≡ top_bit * (p * room) + rest_bits * room =
+        grind_qf only in
+      let whole : n * room ≡ top_bit * 2 ^ 63 + rest_bits * room =
+        ap (◌* room) (sym split) ∙ spread
+        ∙ ap (λ m. top_bit * m + rest_bits * room) half in
+      let next : (rest_bits + 1) * room ≤ p * room = mul-le-mul_right room (omega only small) in
+      let more : (rest_bits + 1) * room ≡ rest_bits * room + room = grind_qf only in
+      let one_bit : top_bit < 2 = (div-lt_iff_lt-mul positive).1 order.0 in
+      (split, small, omega only whole, omega only (next, more, half, order), omega only one_bit)
+
+-- `x` and `y` are the pair's words after `v 1`'s top bit has come into them.
+brings_down : (r6 r7 top : ℕ) → (r7 < 2 ^ 63) × (r6 < 2 ^ 64) × (top ≤ 1)
+    → (bit_or (wrap (r7 * 2 ^ 1)) (r6 / 2 ^ 63) ≡ r7 * 2 ^ 1 + r6 / 2 ^ 63)
+      × (bit_or (wrap (r6 * 2 ^ 1)) top ≡ wrap (r6 * 2 ^ 1) + top)
+brings_down r6 r7 top small =
+    let one : wrap (r7 * 2 ^ 1) ≡ r7 * 2 ^ 1 = omega only small in
+    let two : wrap (r6 * 2 ^ 1) ≡ r6 % 2 ^ 63 * 2 ^ 1 = omega only small in
+    (ap (λ m. bit_or m (r6 / 2 ^ 63)) one ∙ or_is_sum 1 r7 (r6 / 2 ^ 63) (omega only small),
+      ap (λ m. bit_or m top) two ∙ or_is_sum 1 (r6 % 2 ^ 63) top (omega only small)
+        ∙ ap (◌+ top) (sym two))
+
+abbrev shifting : List Line
+shifting = [
+  by I.lsh 7 1, on I.mov 0 6, by I.rsh 0 63, on I.or 7 0,
+  by I.lsh 6 1, on I.mov 0 1, by I.rsh 0 63, on I.or 6 0,
+  by I.lsh 1 1
+]
+
+-- The dividend's bits so far, with one more
+turned : (p t n q d r b next whole : ℕ)
+    → next + b * d ≡ 2 * r + t
+    → t * p + n ≡ whole
+    → ((2 * q + b) * d + next) * p + n ≡ (q * d + r) * (2 * p) + whole
+turned p t n q d r b next whole left split =
+    let gathers : (2 * q + b) * d + next ≡ 2 * (q * d) + (next + b * d) = grind_qf only in
+    let spreads : (2 * (q * d) + (2 * r + t)) * p + n ≡ (q * d + r) * (2 * p) + (t * p + n) =
+      grind_qf only in
+    ap (λ k. k * p + n) (gathers ∙ ap (2 * (q * d) +◌) left) ∙ spreads
+    ∙ ap ((q * d + r) * (2 * p) +◌) split
+
+-- What it is asked
+pub record IsQuestion (v : Values) : Type 0 where
+  pub small : Fits (v 1) × Fits (v 2) × Fits (v 3) × Fits (v 4)
+  pub is_positive : 0 < pair (v 3) (v 4)
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) (w : World runner) where
+  takes_runs : (v : Values)
+      → IsReady v
+      → pair (v 3) (v 4) ≤ pair (v 6) (v 7)
+      → Takes goal w
+          (I.concat [ I.alu_reg I.sub 7 4 ]
+            ++ (Solana.Division.unless I.ge 6 (I.reg 3) (I.concat [ I.alu I.sub 7 1 ])
+              ++ I.concat [ I.alu_reg I.sub 6 3, I.alu I.or 1 1 ]))
+          v (Took v)
+  takes_runs v ready fits =
+      let small = ready.fits in
+      let bit = sets_bit (v 1) ready.half ready.is_even in
+      then_take goal w {Between = λ u. u ≡ after_lines [ on I.sub 7 4 ] v}
+        (simply_take goal w [ on I.sub 7 4 ] refl refl)
+        λ u is.
+          let is7 : u 7 ≡ wrap (v 7 + negate (v 4)) = ap (λ (f : Values). f 7) is in
+          let others : (u 1 ≡ v 1) × (u 2 ≡ v 2) × (u 3 ≡ v 3) × (u 4 ≡ v 4) × (u 5 ≡ v 5)
+              × (u 6 ≡ v 6) × (u 8 ≡ v 8) =
+            (λ i. is i 1, λ i. is i 2, λ i. is i 3, λ i. is i 4, λ i. is i 5, λ i. is i 6, λ i. is i 8) in
+          then_take goal w {Between = Halfway v}
+            (unless_takes goal w I.ge 6 (I.reg 3) _ (omega, omega)
+              (λ holds.
+                let enough : v 3 ≤ v 6 = grind_qf only (holds, others) in
+                record {
+                  borrow = 0;
+                  is_borrow = inl (refl, enough);
+                  high = omega only (is7, enough, fits, small);
+                  same = others;
+                })
+              λ fails.
+                let less : v 6 < v 3 = grind_qf only (fails, others) in
+                simply_take goal w borrows refl
+                  (record {
+                    borrow = 1;
+                    is_borrow = inr (refl, less);
+                    high = omega only (is7, less, fits, small);
+                    same = others;
+                  }))
+            λ x mid.
+              simply_take goal w last_two refl
+                (record {
+                  b = 1;
+                  is_bit = omega;
+                  lowest = ap (λ m. bit_or m 1) mid.same.0 ∙ bit;
+                  left = omega only (mid.is_borrow, mid.high, mid.same, fits, small);
+                  is_least = λ early. omega only (mid.is_borrow, mid.high, mid.same, fits, small, early);
+                  fits = (omega only, omega only (mid.high, small));
+                  same = (mid.same.1, mid.same.2, mid.same.3, mid.same.4, mid.same.6);
+                })
+
+  nothing_taken : (v : Values)
+      → IsReady v → pair (v 6) (v 7) < pair (v 3) (v 4) → Took v v
+  nothing_taken v ready less = record {
+    b = 0;
+    is_bit = omega;
+    lowest = omega only;
+    left = omega only;
+    is_least = λ _. less;
+    fits = (ready.fits.3, ready.fits.4);
+    same = (refl, refl, refl, refl, refl);
+  }
+
+  take_away_runs : (v : Values) → IsReady v → Takes goal w take_away v (Took v)
+  unfolding take_away
+  take_away_runs v ready =
+      let small = ready.fits in
+      either_takes goal w I.ne 7 (I.reg 4) _ _ (omega, omega)
+        (λ holds.
+          let differ : ¬ (v 7 ≡ v 4) = grind_qf only holds in
+          unless_takes goal w I.lt 7 (I.reg 4) _ (omega, omega)
+            (λ below. nothing_taken v ready (
+                let less : v 7 < v 4 = grind_qf only below in omega only (less, small)))
+            λ above.
+              let more : v 4 ≤ v 7 = grind_qf only above in
+              takes_runs v ready (omega only (more, differ, small)))
+        λ fails.
+          let equal : v 7 ≡ v 4 = grind_qf only fails in
+          unless_takes goal w I.lt 6 (I.reg 3) _ (omega, omega)
+            (λ below. nothing_taken v ready (
+                let less : v 6 < v 3 = grind_qf only below in omega only (less, equal, small)))
+            λ above.
+              let more : v 3 ≤ v 6 = grind_qf only above in
+              takes_runs v ready (omega only (more, equal, small))
+
+  -- ---- One word by one word
+
+  pub by_word_runs : (v : Values)
+      → (v 2 ≡ 0) × (v 4 ≡ 0) × (0 < v 3) × Fits (v 1) × Fits (v 3)
+      → Takes goal w by_word v (Divided v)
+  unfolding by_word
+  by_word_runs v facts =
+      lines_take goal w words (safe_can 9 3 words v refl (omega only facts.2))
+        (record {
+          whole = word_by_word (v 1) (v 3) (v 2) (v 4) facts.0 facts.1;
+          is_least = omega only (facts, mod-lt (v 1) facts.2);
+          same = refl;
+          high_fits = omega only facts.0;
+        })
+
+  -- ---- Bit by bit
+
+  mod _ (m : ℕ) (start : Values)
+      (small : Fits (start 3) × (start 4 < 2 ^ 63)) where
+    abbrev d : ℕ
+    d = pair (start 3) (start 4)
+
+    turn_runs : (left : ℕ) (v : Values)
+        → Turning m start (suc left) v
+        → left < 64
+        → Takes goal w (bring_down ++ (take_away ++ I.concat [ I.alu I.sub 8 1 ])) v
+            (Turning m start left)
+    unfolding bring_down
+    turn_runs left v now in_word =
+        let p = 2 ^ left in
+        let twice : now.weight ≡ 2 * p = now.is_weight ∙ omega only (pow-suc 2 left) in
+        let all : 2 * p * now.room ≡ 2 ^ 64 = ap (◌* now.room) (sym twice) ∙ now.all in
+        let order : (now.n < 2 * p) × (now.q < now.room) = omega only (twice, now.in_order) in
+        let n = now.n in
+        let bits = shifts_out p now.room n now.q all order in
+        let low_part = below_top p now.room n now.q all order in
+        let top = n / p in
+        let is_top : v 1 / 2 ^ 63 ≡ top = omega only (now.both, bits) in
+        let is_rest : wrap (v 1 * 2 ^ 1) ≡ low_part * 2 ^ 1 = omega only (now.both, bits) in
+        let less : v 7 < 2 ^ 63 = omega only (now.is_least, small) in
+        let down = brings_down (v 6) (v 7) (v 1 / 2 ^ 63) (omega only (less, now.fits, is_top, bits)) in
+        then_take goal w {Between = λ u. u ≡ after_lines shifting v}
+          (simply_take goal w shifting refl refl)
+          λ u is.
+            let is1 : u 1 ≡ low_part * 2 ^ 1 = ap (λ (f : Values). f 1) is ∙ is_rest in
+            let is6 : u 6 ≡ wrap (v 6 * 2 ^ 1) + v 1 / 2 ^ 63 = ap (λ (f : Values). f 6) is ∙ down.1 in
+            let is7 : u 7 ≡ v 7 * 2 ^ 1 + v 6 / 2 ^ 63 = ap (λ (f : Values). f 7) is ∙ down.0 in
+            let is2 : u 2 ≡ start 2 = ap (λ (f : Values). f 2) is ∙ now.same.0 in
+            let is3 : u 3 ≡ start 3 = ap (λ (f : Values). f 3) is ∙ now.same.1 in
+            let is4 : u 4 ≡ start 4 = ap (λ (f : Values). f 4) is ∙ now.same.2 in
+            let is5 : u 5 ≡ start 5 = ap (λ (f : Values). f 5) is ∙ now.same.3 in
+            let is8 : u 8 ≡ suc left = ap (λ (f : Values). f 8) is ∙ now.is_left in
+            let doubled : pair (u 6) (u 7) ≡ 2 * pair (v 6) (v 7) + top =
+              omega only (is6, is7, now.fits, is_top) in
+            let same_d : pair (u 3) (u 4) ≡ d = omega only (is3, is4) in
+            let ready : IsReady u = record {
+              half = low_part;
+              is_even = is1;
+              fits = omega only (is1, is3, is4, is6, is7, bits, small, less, now.fits, is_top);
+            } in
+            then_take goal w {Between = Took u} (take_away_runs u ready)
+              λ x took.
+                simply_take goal w [ by I.sub 8 1 ] refl
+                  (record {
+                    weight = p;
+                    room = 2 * now.room;
+                    n = n % p;
+                    q = 2 * now.q + took.b;
+                    is_weight = refl;
+                    all = grind_qf only all;
+                    in_order = omega only (bits, order, took.is_bit);
+                    both = took.lowest ∙ grind_qf only is1;
+                    whole =
+                        turned p top (n % p) now.q d (pair (v 6) (v 7)) took.b (pair (x 6) (x 7)) n
+                          (ap (λ k. pair (x 6) (x 7) + took.b * k) (sym same_d) ∙ took.left ∙ doubled)
+                          bits.0
+                        ∙ ap (λ k. (now.q * d + pair (v 6) (v 7)) * k + n) (sym twice)
+                        ∙ now.whole;
+                    is_least = omega only (took.is_least (omega only (doubled, same_d, now.is_least, bits)), same_d);
+                    fits = took.fits;
+                    is_left = omega only (took.same, is8, in_word);
+                    same = omega only (took.same, is2, is3, is4, is5);
+                  })
+
+    abbrev turn : Code
+    turn = bring_down ++ (take_away ++ I.concat [ I.alu I.sub 8 1 ])
+
+    abbrev turns : Code
+    turns =
+        turn ++ (I.jump_if I.eq 8 (I.num 0) I.jump_size
+          ++ I.jump_back (size_of turn + 2 * I.jump_size))
+
+    one_turn : (left : ℕ) (v : Values)
+        → Turning m start (suc left) v
+        → left < 64
+        → (¬ (left ≡ 0) → (u : Values) → Turning m start left u → Takes goal w turns u (Turning m start 0))
+        → Takes goal w turns v (Turning m start 0)
+    one_turn left v now in_word again from s at hold rest =
+        let leaves = I.jump_if I.eq 8 (I.num 0) I.jump_size in
+        let back = I.jump_back (size_of turn + 2 * I.jump_size) in
+        let after_turn = rest_of at in
+        let sizes : (size_of turns ≡ size_of turn + 16) × (size_of leaves ≡ 8) × (size_of back ≡ 8) =
+          omega only (size_of-join turn (leaves ++ back), size_of-join leaves back,
+            if_size_is I.eq 8 (I.num 0) _ (first_of after_turn), back_size_is _ (rest_of after_turn)) in
+        turn_runs left v now in_word from s (first_of at) hold λ t (u, held, next, only).
+          let is8 : t.register 8 ≡ left = held 8 omega ∙ next.is_left in
+          step_if I.eq 8 (I.num 0) I.jump_size (past turns from)
+            (first_of after_turn) (omega, tt) (omega only sizes)
+            (λ holds.
+              let is_end : left ≡ 0 = grind_qf only (holds, is8) in
+              rest t (u, held, subst (λ k. Turning m start k u) is_end next, only))
+            λ fails.
+              step_back (size_of turn + 2 * I.jump_size) from (rest_of after_turn) (omega only sizes)
+                (again (grind_qf only (fails, is8)) u next from t at held λ x (z, has, then, also).
+                  rest x (z, has, then, alike_then only also))
+
+    loop : (left : ℕ) (v : Values)
+        → Turning m start (suc left) v
+        → left < 64
+        → Takes goal w turns v (Turning m start 0)
+    loop zero v now in_word = one_turn zero v now in_word λ never. absurd (never refl)
+    loop (suc left) v now in_word =
+        one_turn (suc left) v now in_word λ _ u next. loop left u next (omega only in_word)
+
+  -- What by_bits, by_halves need of the values
+  record IsWord (v : Values) : Type 0 where
+    is_less : pair (v 6) (v 7) < pair (v 3) (v 4)
+    small : Fits (v 1) × Fits (v 3) × (v 4 < 2 ^ 63) × Fits (v 6) × Fits (v 7)
+
+  by_bits_runs : (v : Values) → IsWord v → Takes goal w by_bits v (Divided_word v)
+  unfolding by_bits
+  by_bits_runs v is_word =
+      let m = pair (v 6) (v 7) * 2 ^ 64 + v 1 in
+      then_take goal w {Between = Turning m v 64}
+        (simply_take goal w [ by I.mov 8 64 ] refl
+          (record {
+            weight = 2 ^ 64;
+            room = 1;
+            n = v 1;
+            q = 0;
+            is_weight = refl;
+            all = refl;
+            in_order = (is_word.small.0, omega);
+            both = omega only;
+            whole = omega only;
+            is_least = is_word.is_less;
+            fits = (is_word.small.3, is_word.small.4);
+            is_left = refl;
+            same = (refl, refl, refl, refl);
+          }))
+        λ u begins from s at hold rest.
+          loop m v (is_word.small.1, is_word.small.2) 63 u begins omega from s at hold
+            λ t (x, held, ended, only).
+              let one : ended.weight ≡ 1 = ended.is_weight in
+              let nothing : ended.n ≡ 0 = omega only (ended.in_order, one) in
+              let is_q : x 1 ≡ ended.q = 
+                ended.both ∙ ap (λ k. k * ended.room + ended.q) nothing ∙ omega only in
+              let sum : ended.q * pair (v 3) (v 4) + pair (x 6) (x 7) ≡ m =
+                omega only (rw (one, nothing) at ended.whole) in
+              rest t (x, held,
+                record {
+                  whole =
+                      ap (λ k. k * pair (v 3) (v 4) + pair (x 6) (x 7)) is_q
+                      ∙ sum;
+                  is_least = ended.is_least;
+                  same = (ended.same.0, ended.same.3);
+                }, only)
+
+  by_halves_runs : (v : Values) → IsWord v → (v 4 ≡ 0) × (v 3 < 2 ^ 32)
+      → Takes goal w by_halves v (Divided_word v)
+  unfolding by_halves
+  by_halves_runs v is_word short =
+      let less : v 6 < v 3 = omega only (is_word.is_less, short) in
+      let no_high : v 7 ≡ 0 = omega only (is_word.is_less, short, is_word.small) in
+      let plain_d : pair (v 3) (v 4) ≡ v 3 = omega only short in
+      let both = two_digits (v 6) (v 1) (v 3) (less, short.1, is_word.small.0) in
+      lines_take goal w digits (safe_can 9 3 digits v refl (omega only less))
+        (record {
+          whole =
+              (λ i. after_lines digits v 1 * plain_d i + pair (after_lines digits v 6) (no_high i))
+              ∙ omega only (both.0, no_high);
+          is_least = omega only (both.1, no_high);
+          same = (refl, refl);
+        })
+
+  -- ---- The dividend's high word first
+
+  record Started (v u : Values) : Type 0 where
+    whole : u 2 * pair (v 3) (v 4) + pair (u 6) (u 7) ≡ v 2
+    is_less : pair (u 6) (u 7) < pair (v 3) (v 4)
+    fits : Fits (u 2) × Fits (u 6) × Fits (u 7)
+    same : (u 1 ≡ v 1) × (u 3 ≡ v 3) × (u 4 ≡ v 4) × (u 5 ≡ v 5)
+
+  start_runs : (v : Values)
+      → Fits (v 2) × Fits (v 3) × (0 < pair (v 3) (v 4))
+      → Takes goal w start v (Started v)
+  unfolding start
+  start_runs v small =
+      then_take goal w {Between = λ u. u ≡ after_lines [ by I.mov 7 0 ] v}
+        (simply_take goal w [ by I.mov 7 0 ] refl refl)
+        λ u is.
+          let is7 : u 7 ≡ 0 = λ i. is i 7 in
+          let others : (u 1 ≡ v 1) × (u 2 ≡ v 2) × (u 3 ≡ v 3) × (u 4 ≡ v 4) × (u 5 ≡ v 5) =
+            (λ i. is i 1, λ i. is i 2, λ i. is i 3, λ i. is i 4, λ i. is i 5) in
+          either_takes goal w I.ne 4 (I.num 0) _ _ (omega, tt)
+            (λ holds.
+              let wide : 0 < v 4 = grind_qf only (holds, others) in
+              simply_take goal w [ on I.mov 6 2, by I.mov 2 0 ] refl
+                (record {
+                  whole = omega only (is7, others);
+                  is_less = omega only (is7, others, small, wide);
+                  fits = omega only (is7, others, small);
+                  same = (others.0, others.2, others.3, others.4);
+                }))
+            λ fails.
+              let short : v 4 ≡ 0 = grind_qf only (fails, others) in
+              let positive : 0 < v 3 = omega only (small, short) in
+              let plain_d : pair (v 3) (v 4) ≡ v 3 = omega only short in
+              let is_left : u 2 % u 3 ≡ v 2 % v 3 = λ i. others.1 i % others.2 i in
+              let is_whole : u 2 / u 3 ≡ v 2 / v 3 = λ i. others.1 i / others.2 i in
+              lines_take goal w [ on I.mov 6 2, on I.rem 6 3, on I.div 2 3 ]
+                (safe_can 9 3 [ on I.mov 6 2, on I.rem 6 3, on I.div 2 3 ] u refl (omega only (positive, others)))
+                (record {
+                  whole =
+                      (λ i. is_whole i * plain_d i + pair (is_left i) (is7 i))
+                      ∙ omega only (div-add-mod' (v 2) (v 3));
+                  is_less = omega only (mod-lt (v 2) positive, is_left, is7, short);
+                  fits = omega only (is_whole, is_left, is7, small, mod-lt (v 2) positive,
+                    div-le_self (v 2) (v 3));
+                  same = (others.0, others.2, others.3, others.4);
+                })
+
+  -- ---- All of it
+
+  pub by_one_runs : (v : Values) → IsQuestion v → 2 ^ 63 ≤ v 4 → Takes goal w by_one v (Divided v)
+  unfolding by_one
+  by_one_runs v question wide =
+      let small = question.small in
+      let moves : List Line = [ on I.mov 6 1, on I.mov 7 2, by I.mov 1 0, by I.mov 2 0 ] in
+      then_take goal w {Between = λ u. u ≡ after_lines moves v} (simply_take goal w moves refl refl)
+        λ u is.
+          let has : (u 1 ≡ 0) × (u 2 ≡ 0) × (u 3 ≡ v 3) × (u 4 ≡ v 4) × (u 5 ≡ v 5) × (u 6 ≡ v 1) × (u 7 ≡ v 2) =
+            (λ i. is i 1, λ i. is i 2, λ i. is i 3, λ i. is i 4, λ i. is i 5, λ i. is i 6, λ i. is i 7) in
+          λ from s at hold rest.
+            take_away_runs u
+              (record { half = 0; is_even = has.0; fits = omega only (has, small) })
+              from s at hold λ t (x, held, took, only).
+                let q_is : pair (x 1) (x 2) ≡ took.b = omega only (took.lowest, took.same, has) in
+                rest t (x, held,
+                  record {
+                    whole =
+                        ap (λ k. k * pair (v 3) (v 4) + pair (x 6) (x 7)) q_is
+                        ∙ omega only
+                            (ap (λ (k : ℕ). took.b * k)
+                                (λ i. pair (has.2 i) (has.3 i)),
+                              took.left, has);
+                    is_least =
+                        omega only (took.is_least (omega only (has, small, wide)), has);
+                    same = omega only (took.same, has);
+                    high_fits = omega only (took.same, has);
+                  }, only)
+
+  -- The high word's quotient and the low word's make up the whole.
+  joins_words : (v u x : Values) → Started v u → Divided_word u x → Divided v x
+  joins_words v u x begun ended =
+      let d = pair (v 3) (v 4) in
+      let same_d : pair (u 3) (u 4) ≡ d = λ i. pair (begun.same.1 i) (begun.same.2 i) in
+      let low_word : x 1 * d + pair (x 6) (x 7) ≡ pair (u 6) (u 7) * 2 ^ 64 + u 1 =
+        ap (λ k. x 1 * k + pair (x 6) (x 7)) (sym same_d) ∙ ended.whole in
+      let spreads : pair (x 1) (x 2) * d ≡ x 1 * d + 2 ^ 64 * (x 2 * d) = grind_qf only in
+      let high_word : x 2 * d ≡ u 2 * d = ap (◌* d) ended.same.0 in
+      record {
+        whole = omega only (low_word, spreads, high_word, begun.whole, begun.same);
+        is_least = omega only (ended.is_least, same_d);
+        same = ended.same.1 ∙ begun.same.3;
+        high_fits = omega only (begun.fits, ended.same);
+      }
+
+  pub wide_runs : (v : Values) → IsQuestion v → v 4 < 2 ^ 63
+      → Takes goal w
+          (start ++ Solana.Division.either I.ne 4 (I.num 0) by_bits
+            (I.concat [ I.alu I.mov 0 1, I.alu I.lsh 0 32 ]
+              ++ Solana.Division.either I.ge 3 (I.reg 0) by_bits by_halves))
+          v (Divided v)
+  wide_runs v question narrow =
+      let small = question.small in
+      then_take goal w (start_runs v (small.1, small.2, question.is_positive))
+        λ u begun from s at hold rest.
+          let is_word : IsWord u = record {
+            is_less = omega only (begun.is_less, begun.same);
+            small = omega only (begun.fits, begun.same, small, narrow);
+          } in
+          let power : List Line = [ by I.mov 0 1, by I.lsh 0 32 ] in
+          either_takes goal w {Then = Divided_word u} I.ne 4 (I.num 0) _ _ (omega, tt)
+            (λ _. by_bits_runs u is_word)
+            (λ fails.
+              let short : u 4 ≡ 0 = grind_qf only fails in
+              then_take goal w {Between = λ x. x ≡ after_lines power u} (simply_take goal w power refl refl)
+                λ x is.
+                  let is0 : x 0 ≡ 2 ^ 32 = λ i. is i 0 in
+                  let same : (x 1 ≡ u 1) × (x 2 ≡ u 2) × (x 3 ≡ u 3) × (x 4 ≡ u 4) × (x 5 ≡ u 5)
+                      × (x 6 ≡ u 6) × (x 7 ≡ u 7) =
+                    (λ i. is i 1, λ i. is i 2, λ i. is i 3, λ i. is i 4, λ i. is i 5, λ i. is i 6, λ i. is i 7) in
+                  let still : IsWord x = record {
+                    is_less = omega only (is_word.is_less, same);
+                    small = omega only (is_word.small, same);
+                  } in
+                  let back : (y : Values) → Divided_word x y → Divided_word u y = λ y ended. record {
+                    whole =
+                        (λ i. y 1 * pair (sym same.2 i) (sym same.3 i) + pair (y 6) (y 7))
+                        ∙ ended.whole ∙ omega only same;
+                    is_least = omega only (ended.is_least, same);
+                    same = (ended.same.0 ∙ same.1, ended.same.1 ∙ same.4);
+                  } in
+                  λ start_at t code held after.
+                    either_takes goal w {Then = Divided_word x} I.ge 3 (I.reg 0) _ _ (omega, omega)
+                      (λ _. by_bits_runs x still)
+                      (λ below.
+                        let less : x 3 < 2 ^ 32 = grind_qf only (below, is0) in
+                        by_halves_runs x still (omega only (same, short), less))
+                      start_at t code held λ end (y, has, ended, only).
+                        after end (y, has, back y ended, only))
+            from s at hold λ t (x, held, ended, only).
+              rest t (x, held, joins_words v u x begun ended, only)

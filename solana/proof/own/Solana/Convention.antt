@@ -1,0 +1,104 @@
+-- Parts of this are Rattle's, from its compiler/backend/codegen/baseline/refinement/specs/Convention.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- The calling convention on Solana's machine.
+--
+-- `r9` points to the lowest byte of the caller's frame, and frames grow downward. Every argument takes
+-- one word: itself, or its address. The first six are in `r1` to `r6`, and the others from `r9` up. The
+-- address for a result that isn't a word is in `r7`. A result that is one comes back in `r0`.
+--
+-- The machine itself keeps the return address and `r6` to `r9`, so a function doesn't restore anything.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use load
+from Rattle.x64_refinement.specs.Convention use
+    Holds, Passing, Signature, by_address, bytes_from, padded, signature_by, type_size, word_bytes,
+    word_passing
+from RattleFunction.Processor use Encoding, Routine, Setting, function
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Value
+from SolanaMachine.Machine use Core, Saved, is_kept
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub in_registers : ℕ
+in_registers = 6
+
+abbrev pub signature_for : Routine → (arguments : List Value) → Signature
+signature_for (function _ result _) arguments = signature_by word_passing arguments result
+signature_for _ arguments = signature_by word_passing arguments (scalar Ty.unit)
+
+-- One call, which starts with the core `start`
+mod _ (setting : Setting) (start : Core) where
+  abbrev pub argument_word : (index : ℕ) → ℕ
+  argument_word index =
+      cond (ltb index in_registers) (start.register (suc index))
+        (load 8 (start.register 9 + 8 * (index - in_registers)) start.bytes)
+
+  -- The callee may overwrite the words that are passed on the stack, but not what they point to.
+  abbrev pub arguments_end : (arguments : List Value) → ℕ
+  arguments_end arguments = start.register 9 + 8 * (length arguments - in_registers)
+
+  abbrev pub place_for : Concrete → (address : ℕ) → Range
+  place_for ty address = range address (padded (type_size setting.program.declarations ty))
+
+  abbrev pub result_place : (arguments : List Value) → Passing → (result : Concrete) → Range
+  result_place arguments passing result = elim passing [
+    | by_address ↦ place_for result (start.register 7)
+    | _ ↦ range (arguments_end arguments) 0
+  ]
+
+  mod _ (Stands : Encoding) (is_private : (address : ℕ) → Bool) (arguments : List Value) where
+    -- These bytes are in a caller's frame, where MIR can't reach them.
+    pub record IsInCaller (part : Range) : Type 0 where
+      pub is_above : (arguments_end arguments ≤ part.start) × (end_of part ≤ end_of setting.stack)
+      pub each : (address : ℕ) → in_range part address ≡ true → is_private address ≡ true
+
+    -- An argument may share its place with the result, so the callee has to read it first.
+    abbrev pub HasArgument : Passing → Value → (index : ℕ) → Type 0
+    HasArgument by_address value index =
+        IsInCaller (place_for (Rattle.x64_refinement.specs.Convention.type_of value) (argument_word index))
+        × Holds setting.program.declarations Stands value
+            (bytes_from (argument_word index) start.bytes)
+    HasArgument _ value index =
+        Holds setting.program.declarations Stands value (word_bytes (argument_word index))
+
+    abbrev pub HasArguments : List Passing → List Value → (index : ℕ) → Type 0
+    HasArguments (passing ∷ others) (value ∷ rest) index =
+        HasArgument passing value index × HasArguments others rest (suc index)
+    HasArguments _ _ _ = Unit
+
+    pub record IsStart (signature : Signature) (result : Concrete) : Type 0 where
+      pub has_arguments : HasArguments signature.parameters arguments 0
+      pub has_result_place : IsInCaller (result_place arguments signature.result result)
+      -- The caller's temporaries, which the callee may overwrite
+      pub has_reserve : setting.stack.start + 512 ≤ start.register 9
+      -- Aligned storage counts on this. Every frame's size is a multiple of 16.
+      pub is_aligned : start.register 9 % 16 ≡ 0
+      pub was_called : (last : Saved) × (others : List Saved) × (start.calls ≡ last ∷ others)
+
+  -- The bytes that a result comes back in
+  abbrev pub result_bytes : Passing → Core → ℕ → ℕ
+  result_bytes passing s = elim passing [
+    | by_address ↦ bytes_from (start.register 7) s.bytes
+    | _ ↦ word_bytes (s.register 0)
+  ]
+
+  pub record IsBack (last : Saved) (others : List Saved) (pc : ℕ) (s : Core) : Type 0 where
+    pub address : pc ≡ last.back
+    pub calls : s.calls ≡ others
+    pub registers : (r : ℕ) → is_kept r ≡ true → s.register r ≡ last.register r
+
+  abbrev pub HasLeft : List Saved → (pc : ℕ) → Core → Type 0
+  HasLeft [] _ _ = ⊥
+  HasLeft (last ∷ others) pc s = IsBack last others pc s
+
+  pub record HasReturned (Stands : Encoding) (signature : Signature) (result : Value) (pc : ℕ)
+      (s : Core) : Type 0 where
+    pub has_result :
+        Holds setting.program.declarations Stands result (result_bytes signature.result s)
+    pub is_back : HasLeft start.calls pc s

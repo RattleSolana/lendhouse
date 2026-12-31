@@ -1,0 +1,462 @@
+-- One run of a program, from what it decided to what became of the chain: it had the token program move tokens, checked
+-- both balances after each transfer, and wrote its accounts. `executed` is what solana.Transfer says of that. What a
+-- program has to say for itself are the parameters: that it writes only its own accounts, each whole, that it writes the
+-- same if one is there twice, and that each transfer that it signs for names the authority of the account that pays.
+
+from Keeps.Accounts use Given, Left, Quiet, cut_to, held, shown_to
+from Keeps.Memory use
+    AllStand, Once, Stands, Unmoved, field_read, find, held_quiet, held_same, there_is, read_length, read_same, stands, starts_length
+from Keeps.Moving use Moved, SameHead, cut_small, same_long, same_owner
+from Keeps.Paying use Behaving, SignedFor, before_that, paid
+use Keeps.Writing as writing
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.onchain.specs.Calls use Placed
+from Rattle.onchain.specs.Input use Head, accounts, count, head, size_to, starts, there, view_to, views_to
+from Rattle.onchain.specs.Paying use Settles, pays, writes
+from Rattle.onchain.specs.Steps use Answers
+from Rattle.onchain.specs.World use INPUT, State, World, number, read
+from SolanaMachine.Machine use outside
+from solana.Bytes use field, same-bytes
+from solana.Chain use Chain, Derivation, Key, Sealed, Stored, TOKEN, View, balance, stored
+from solana.Transfer use Authorised, Effects, Executed, Move, Signs, at_key, brought, key-at, taken
+from lendhouse.Lists use get_inside, get_there, map_back, map_there
+from native.Bool use leb
+from native.List use get_elem?, length, length-map
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What the program is shown is what the model's chain has.
+
+pub shown_bytes : {limit : ℕ} (w : World) (n s : ℕ) → cond (leb (length (read w n s)) limit) (read w n s) [] ≡ read w (size_to limit n) s
+shown_bytes {limit} w n s =
+    ap (λ m. cond (leb m limit) (read w n s) []) (read_length w n s) ∙ go (leb n limit)
+  where
+    go : (c : Bool) → cond c (read w n s) [] ≡ read w (cond c n 0) s
+    go true = refl
+    go false = refl
+
+pub shown_same : {limit : ℕ} {w : World} (h : Head) → Stands w h → cut_to limit (held w h.place.start) ≡ stored (view_to limit w h)
+shown_same {limit} {w} h H =
+    subst (λ h'. cut_to limit (held w h.place.start) ≡ stored (view_to limit w h')) (sym H.is)
+      (λ i. record {
+        owner = read w 32 (h.place.start + 40);
+        funded = native.Bool.ltb 0 (number w (h.place.start + 72));
+        bytes = shown_bytes {limit = limit} w (number w (h.place.start + 80)) (h.place.start + 88) i;
+      })
+
+-- What the program sees of an account is what the chain has.
+pub seen : {limit : ℕ} {id : Key} {S : Chain} {w : World}
+    → AllStand w
+    → Given id S w
+    → (i : ℕ) (v : View)
+    → get_elem? (views_to limit w) i ≡ some v
+    → shown_to limit S v.key ≡ stored v
+seen {limit} {S = S} {w} all G i v at =
+    let (h, there, is) = map_back (view_to limit w) (accounts w) i v at in
+    subst (λ v. shown_to limit S v.key ≡ stored v) is
+      (ap (cut_to limit) (G.each i h there) ∙ shown_same {limit = limit} {w = w} h (all i h there))
+
+-- `s1` is the state once the program has decided. The accounts are then as at the start, when the memory was `w`.
+mod _ {limit : ℕ} {id : Key} {derive : Derivation} {now : ℕ} {S S' : Chain} {w last : World} {e : Effects} {answers : Answers}
+    {P : Key → Type 0} (tokens : ℕ) (s1 : State) (big : 165 ≤ limit) (other : id ≡ TOKEN → ⊥) (G : Given id S w)
+    (quiet : Quiet w s1.world)
+    (placed : (i : ℕ) (h : Head) → get_elem? (accounts w) i ≡ some h → Placed h.place)
+    (genuine : (t : Move)
+      → (e.first ≡ some t) ⊎ (e.second ≡ some t)
+      → (v : View) × (get_elem? (views_to limit w) tokens ≡ some v) × (v.key ≡ TOKEN))
+    (first_settles : Settles (accounts w) tokens e.first s1.world (pays (accounts w) tokens e.first answers s1).world)
+    (second_settles :
+      Settles (accounts w) tokens e.second (pays (accounts w) tokens e.first answers s1).world
+        (pays (accounts w) tokens e.second answers (pays (accounts w) tokens e.first answers s1)).world)
+    (behaves :
+      Behaving id derive now w answers
+        (pays (accounts w) tokens e.second answers (pays (accounts w) tokens e.first answers s1)).asked)
+    (leaves : (address : ℕ)
+      → outside ≤ address
+      → last address
+        ≡ writes (accounts w) e.written (count w)
+          (pays (accounts w) tokens e.second answers (pays (accounts w) tokens e.first answers s1)).world address)
+    (Z : Left S S' w last)
+    (fills : (i : ℕ) (h : Head) (xs : List ℕ)
+      → get_elem? (accounts w) i ≡ some h
+      → e.written i ≡ some xs
+      → (h.owner ≡ id) × (length xs ≡ size_to limit h.place.long))
+    (agree : (i j : ℕ) (a b : View) (xs ys : List ℕ)
+      → get_elem? (views_to limit w) i ≡ some a
+      → get_elem? (views_to limit w) j ≡ some b
+      → a.key ≡ b.key
+      → e.written i ≡ some xs
+      → e.written j ≡ some ys
+      → xs ≡ ys)
+    (fair : (t : Move)
+      → (e.first ≡ some t) ⊎ (e.second ≡ some t)
+      → (asset : ℕ × ℕ) (k m h : Key)
+      → t.asset ≡ some asset
+      → key-at (views_to limit w) t.from k ≡ true
+      → Sealed TOKEN m h (shown_to limit S k)
+      → Signs derive (views_to limit w) t.authority t.asset h)
+  where
+  abbrev hs : List Head
+  hs = accounts w
+
+  abbrev vs : List View
+  vs = views_to limit w
+
+  all : AllStand w
+  all i h at = stands i h at (placed i h at).0
+
+  abbrev s2 : State
+  s2 = pays hs tokens e.first answers s1
+
+  abbrev s3 : State
+  s3 = pays hs tokens e.second answers s2
+
+  abbrev done : World
+  done = writes hs e.written (count w) s3.world
+
+  -- A view is of an account.
+  given : (i : ℕ) (v : View) → get_elem? vs i ≡ some v → (h : Head) × (get_elem? hs i ≡ some h) × (view_to limit w h ≡ v)
+  given i v at = map_back (view_to limit w) hs i v at
+
+  genuine_there : (t : Move)
+      → (e.first ≡ some t) ⊎ (e.second ≡ some t)
+      → (h : Head) × (get_elem? hs tokens ≡ some h) × (h.key ≡ TOKEN)
+  genuine_there t is =
+      let (v, at, key) = genuine t is in
+      let (h, there, same) = given tokens v at in
+      (h, there, ap (λ (v : View). v.key) same ∙ key)
+
+  -- ---- The memory from one call to the next
+
+  abbrev Kept : World → Type 0
+  Kept later = (i : ℕ) (h : Head) → get_elem? hs i ≡ some h → SameHead w later h.place.start
+
+  kept1 : Kept s1.world
+  kept1 i h at a low _ = quiet a (omega only (low, (all i h at).above))
+
+  -- What a call does is assumed of all of them together, so this goes from the last back to the first.
+  one : Moved limit w e.first s1.world s2.world × SignedFor w s1.world e.first
+  one =
+      paid {limit = limit} {w = w} {answers = answers} e.first tokens s1 big all G.once placed kept1 (λ t is. genuine_there t (inl is))
+        first_settles (before_that hs e.second tokens s2 behaves)
+
+  kept2 : Kept s2.world
+  kept2 i h at a low inside = one.0.same_head i h at a low inside ∙ kept1 i h at a low inside
+
+  two : Moved limit w e.second s2.world s3.world × SignedFor w s2.world e.second
+  two =
+      paid {limit = limit} {w = w} {answers = answers} e.second tokens s2 big all G.once placed kept2 (λ t is. genuine_there t (inr is))
+        second_settles behaves
+
+  kept3 : Kept s3.world
+  kept3 i h at a low inside = two.0.same_head i h at a low inside ∙ kept2 i h at a low inside
+
+  -- An account that isn't the token program's is as it was after both.
+  untouched : (i : ℕ) (h : Head)
+      → get_elem? hs i ≡ some h
+      → (h.owner ≡ TOKEN → ⊥)
+      → Unmoved w s3.world h.place.start (number w (h.place.start + 80))
+  untouched i h at not_token a low high =
+      two.0.foreign i h at not_token a low high ∙ one.0.foreign i h at not_token a low high
+        ∙ quiet a (omega only (low, (all i h at).above))
+
+  -- ---- What it writes
+
+  inside : (i : ℕ) (h : Head) → get_elem? hs i ≡ some h → i < count w
+  inside i h at = omega only (get_inside hs i h at, long)
+    where
+      long : length hs ≡ count w
+      long = length-map (starts w (count w)) (head w) ∙ starts_length w (count w)
+
+  -- An account that stands at two places
+  same_account : (i j : ℕ) (h h' : Head)
+      → get_elem? hs i ≡ some h
+      → get_elem? hs j ≡ some h'
+      → h.place.start ≡ h'.place.start
+      → h.key ≡ h'.key
+  same_account i j h h' at at' close =
+      ap (λ (h : Head). h.key) (all i h at).is ∙ ap (λ s. read w 32 (s + 8)) close ∙ sym (ap (λ (h : Head). h.key) (all j h' at').is)
+
+  long_of : (i : ℕ) (h : Head) → get_elem? hs i ≡ some h → h.place.long ≡ number w (h.place.start + 80)
+  long_of i h at = ap (λ (h : Head). h.place.long) (all i h at).is
+
+  shorter : (n : ℕ) → size_to limit n ≤ n
+  shorter n = go (leb n limit)
+    where
+      go : (c : Bool) → cond c n 0 ≤ n
+      go true = omega
+      go false = omega
+
+  fits : (i : ℕ) (xs : List ℕ)
+      → i < count w
+      → e.written i ≡ some xs
+      → (h : Head) × (get_elem? hs i ≡ some h) × (length xs ≤ number w (h.place.start + 80))
+  fits i xs low is =
+      let long : length hs ≡ count w = length-map (starts w (count w)) (head w) ∙ starts_length w (count w) in
+      let (h, at) = get_there hs i (omega only (low, long)) in
+      (h, at, omega only ((fills i h xs at is).1, shorter h.place.long, long_of i h at))
+
+  once_only : (i j : ℕ) (h h' : Head) (xs ys : List ℕ)
+      → get_elem? hs i ≡ some h
+      → get_elem? hs j ≡ some h'
+      → h.place.start ≡ h'.place.start
+      → i < count w
+      → j < count w
+      → e.written i ≡ some xs
+      → e.written j ≡ some ys
+      → xs ≡ ys
+  once_only i j h h' xs ys at at' close _ _ is is' =
+      agree i j (view_to limit w h) (view_to limit w h') xs ys (map_there (view_to limit w) hs i h at) (map_there (view_to limit w) hs j h' at')
+        (same_account i j h h' at at' close) is is'
+
+  -- That nothing is written at any place of the account `h`
+  abbrev Never : Head → Type 0
+  Never h =
+      (j : ℕ) (h' : Head) (ys : List ℕ)
+      → get_elem? hs j ≡ some h'
+      → e.written j ≡ some ys
+      → h'.place.start ≡ h.place.start
+      → ⊥
+
+  -- At the end, an account is what the memory has.
+  ends : (i : ℕ) (h : Head) → get_elem? hs i ≡ some h → shown_to limit S' h.key ≡ cut_to limit (held done h.place.start)
+  ends i h at =
+      ap (cut_to limit) (Z.each i h at
+        ∙ held_quiet {w = done} {w' = last} h.place.start (all i h at).above (λ a high. leaves a (omega only high)))
+
+  -- What isn't written is as the calls left it.
+  left_alone : (i : ℕ) (h : Head) → get_elem? hs i ≡ some h → Never h → held done h.place.start ≡ held s3.world h.place.start
+  left_alone i h at never =
+      held_same {w = s3.world} {w' = done} h.place.start
+        (subst (Unmoved s3.world done h.place.start) (sym (same_long {w = w} {w' = s3.world} h.place.start (kept3 i h at)))
+          (writing.unwritten all e.written (count w) fits once_only i h s3.world at never))
+
+  -- Nor written, nor of the token program: as it was
+  stays : (i : ℕ) (h : Head)
+      → get_elem? hs i ≡ some h
+      → Never h
+      → Unmoved w s3.world h.place.start (number w (h.place.start + 80))
+      → shown_to limit S' h.key ≡ shown_to limit S h.key
+  stays i h at never same =
+      ends i h at
+        ∙ ap (cut_to limit) (left_alone i h at never ∙ held_same {w = w} {w' = s3.world} h.place.start same)
+        ∙ sym (ap (cut_to limit) (G.each i h at))
+
+  owner_at : (i : ℕ) (h : Head) → get_elem? hs i ≡ some h → (shown_to limit S h.key).owner ≡ h.owner
+  owner_at i h at = ap (λ (s : Stored). s.owner) (seen {limit = limit} {S = S} {w = w} all G i (view_to limit w h) (map_there (view_to limit w) hs i h at))
+
+  owner_after : (i : ℕ) (h : Head) → get_elem? hs i ≡ some h → (shown_to limit S' h.key).owner ≡ h.owner
+  owner_after i h at =
+      ap (λ (s : Stored). s.owner) (ends i h at)
+        ∙ read_same {w = s3.world} {w' = done} 32 (h.place.start + 40)
+          (λ a low high. writing.head_unwritten all e.written (count w) fits once_only i h s3.world at a (omega only low) (omega only high))
+        ∙ same_owner {w = w} {w' = s3.world} h.place.start (kept3 i h at)
+        ∙ sym (ap (λ (h : Head). h.owner) (all i h at).is)
+
+  never_by_key : (i : ℕ) (h : Head) (k : Key)
+      → get_elem? hs i ≡ some h
+      → h.key ≡ k
+      → ((place : ℕ) (v : View) (xs : List ℕ) → get_elem? vs place ≡ some v → e.written place ≡ some xs → v.key ≡ k → ⊥)
+      → Never h
+  never_by_key i h k at is never j h' ys at' wrote close =
+      never j (view_to limit w h') ys (map_there (view_to limit w) hs j h' at') wrote (same_account j i h' h at' at close ∙ is)
+
+  wrote : (place : ℕ) (v : View) (xs : List ℕ)
+      → get_elem? vs place ≡ some v
+      → e.written place ≡ some xs
+      → shown_to limit S' v.key ≡ record (shown_to limit S v.key) { bytes = xs }
+  wrote i v xs at is =
+      let (h, there_at, same) = given i v at in
+      subst (λ v. shown_to limit S' v.key ≡ record (shown_to limit S v.key) { bytes = xs }) same (go h there_at)
+    where
+      go : (h : Head) → get_elem? hs i ≡ some h → shown_to limit S' h.key ≡ record (shown_to limit S h.key) { bytes = xs }
+      go h at =
+          let s = h.place.start in
+          let (mine, long) = fills i h xs at is in
+          let still = untouched i h at (λ token. other (sym mine ∙ token)) in
+          let before_data = writing.head_unwritten all e.written (count w) fits once_only i h s3.world at in
+          let lamports : number done (s + 72) ≡ number w (s + 72) =
+            ap (field 8 0) (read_same {w = w} {w' = done} 8 (s + 72)
+              (λ a low high. before_data a (omega only low) (omega only high) ∙ still a (omega only low) (omega only high))) in
+          let size : number done (s + 80) ≡ h.place.long =
+            ap (field 8 0) (read_same {w = w} {w' = done} 8 (s + 80)
+              (λ a low high. before_data a (omega only low) (omega only high) ∙ still a (omega only low) (omega only high)))
+              ∙ sym (long_of i h at) in
+          let bytes : (cut_to limit (held done s)).bytes ≡ xs =
+            shown_bytes {limit = limit} done (number done (s + 80)) (s + 88)
+              ∙ ap (λ n. read done n (s + 88)) (ap (size_to limit) size ∙ sym long)
+              ∙ writing.wrote all e.written (count w) fits once_only i h s3.world xs at (inside i h at) is in
+          let was = seen {limit = limit} {S = S} {w = w} all G i (view_to limit w h) (map_there (view_to limit w) hs i h at) in
+          let now_owner : (cut_to limit (held done s)).owner ≡ h.owner =
+            ap (λ (a : Stored). a.owner) (sym (ends i h at)) ∙ owner_after i h at in
+          let now_funded : (cut_to limit (held done s)).funded ≡ (stored (view_to limit w h)).funded =
+            ap (native.Bool.ltb 0) (lamports ∙ sym (ap (λ (h : Head). h.lamports) (all i h at).is)) in
+          ends i h at
+            ∙ (λ i. record { owner = now_owner i; funded = now_funded i; bytes = bytes i })
+            ∙ ap (λ (a : Stored). record a { bytes = xs }) (sym was)
+
+  ours : (k : Key)
+      → ((shown_to limit S k).owner ≡ id) ⊎ ((shown_to limit S' k).owner ≡ id)
+      → ((place : ℕ) (v : View) (xs : List ℕ) → get_elem? vs place ≡ some v → e.written place ≡ some xs → v.key ≡ k → ⊥)
+      → shown_to limit S' k ≡ shown_to limit S k
+  ours k mine never = elim (find hs k) [
+    | inr nowhere ↦ ap (cut_to limit) (Z.others k nowhere)
+    | inl (i, h, at, is) ↦
+      let owner : h.owner ≡ id = elim mine [
+        | inl before ↦ sym (owner_at i h at) ∙ ap (λ k. (shown_to limit S k).owner) is ∙ before
+        | inr after ↦ sym (owner_after i h at) ∙ ap (λ k. (shown_to limit S' k).owner) is ∙ after
+      ] in
+      subst (λ k. shown_to limit S' k ≡ shown_to limit S k) is
+        (stays i h at (never_by_key i h k at is never) (untouched i h at (λ token. other (sym owner ∙ token))))
+  ]
+
+  -- ---- Without a transfer
+
+  unpaid : (o : Option Move) (s : State) → o ≡ none → pays hs tokens o answers s ≡ s
+  unpaid o s is = ap (λ o. pays hs tokens o answers s) is
+
+  still : e.first ≡ none
+      → e.second ≡ none
+      → (k : Key)
+      → ((place : ℕ) (v : View) (xs : List ℕ) → get_elem? vs place ≡ some v → e.written place ≡ some xs → v.key ≡ k → ⊥)
+      → shown_to limit S' k ≡ shown_to limit S k
+  still none_first none_second k never = elim (find hs k) [
+    | inr nowhere ↦ ap (cut_to limit) (Z.others k nowhere)
+    | inl (i, h, at, is) ↦
+      let same : s3 ≡ s1 = unpaid e.second s2 none_second ∙ unpaid e.first s1 none_first in
+      subst (λ k. shown_to limit S' k ≡ shown_to limit S k) is
+        (stays i h at (never_by_key i h k at is never)
+          (λ a low _. ap (λ (s : State). s.world a) same ∙ quiet a (omega only (low, (all i h at).above))))
+  ]
+
+  -- ---- Token accounts
+
+  small : (m a : Key) (x : Stored) → Sealed TOKEN m a x → cut_to limit x ≡ x
+  small m a x closed = cut_small x (omega only (closed.size, big))
+
+  -- One that is shown as sealed is so.
+  whole : (m a : Key) (x : Stored) → Sealed TOKEN m a (cut_to limit x) → Sealed TOKEN m a x
+  whole m a x closed = go (leb (length x.bytes) limit) refl
+    where
+      go : (c : Bool) → leb (length x.bytes) limit ≡ c → Sealed TOKEN m a x
+      go true is = subst (Sealed TOKEN m a) (cut_small x (grind_qf is)) closed
+      go false is = absurd (grind_qf (sym closed.size ∙ ap (λ c. length (cond c x.bytes [])) is))
+
+  sealed1 : (i : ℕ) (h : Head) (m a : Key)
+      → get_elem? hs i ≡ some h
+      → Sealed TOKEN m a (shown_to limit S h.key)
+      → Sealed TOKEN m a (held s1.world h.place.start)
+  sealed1 i h m a at closed =
+      subst (Sealed TOKEN m a) (G.each i h at ∙ sym (held_quiet {w = w} {w' = s1.world} h.place.start (all i h at).above quiet))
+        (whole m a (S h.key) closed)
+
+  sealed2 : (i : ℕ) (h : Head) (m a : Key)
+      → get_elem? hs i ≡ some h
+      → Sealed TOKEN m a (shown_to limit S h.key)
+      → Sealed TOKEN m a (held s2.world h.place.start)
+  sealed2 i h m a at closed = one.0.sealed i h m a at (sealed1 i h m a at closed)
+
+  -- Nothing is written where the token program's accounts are.
+  not_written : (i : ℕ) (h : Head) → get_elem? hs i ≡ some h → h.owner ≡ TOKEN → Never h
+  not_written i h at token j h' ys at' wrote close =
+      let (mine, _) = fills j h' ys at' wrote in
+      let same : h'.owner ≡ h.owner =
+        ap (λ (h : Head). h.owner) (all j h' at').is ∙ ap (λ s. read w 32 (s + 40)) close ∙ sym (ap (λ (h : Head). h.owner) (all i h at).is) in
+      other (sym mine ∙ same ∙ token)
+
+  -- The account whose key a place has
+  at_place : (place : ℕ) (k : Key) → key-at vs place k ≡ true → (h : Head) × (get_elem? hs place ≡ some h) × (h.key ≡ k)
+  at_place place k is = go (get_elem? vs place) refl
+    where
+      go : (o : Option View) → get_elem? vs place ≡ o → (h : Head) × (get_elem? hs place ≡ some h) × (h.key ≡ k)
+      go none at = absurd (grind_qf (sym is ∙ ap (λ (o : Option View). elim o as (λ _. Bool) [ none ↦ false | some v ↦ same-bytes v.key k ]) at))
+      go (some v) at =
+          let (h, there_at, same) = given place v at in
+          (h, there_at, ap (λ (v : View). v.key) same ∙ at_key {vs = vs} {place = place} at is)
+
+  authorised : (o : Option Move) (before : World)
+      → SignedFor w before o
+      → ((t : Move) → o ≡ some t → (e.first ≡ some t) ⊎ (e.second ≡ some t))
+      → ((i : ℕ) (h : Head) (m a : Key)
+        → get_elem? hs i ≡ some h
+        → Sealed TOKEN m a (shown_to limit S h.key)
+        → Sealed TOKEN m a (held before h.place.start))
+      → Authorised derive TOKEN (shown_to limit S) vs o
+  authorised o before signed one_of sealed t k m a is from closed = go t.asset refl
+    where
+      go : (asset : Option (ℕ × ℕ)) → t.asset ≡ asset → Signs derive vs t.authority t.asset a
+      go (some asset) by = fair t (one_of t is) asset k m a by from closed
+      go none by =
+          let (h, at, key) = at_place t.from k from in
+          let (b, b_at, names, signs) =
+            signed t h m a is at by (sealed t.from h m a at (subst (λ k. Sealed TOKEN m a (shown_to limit S k)) (sym key) closed)) in
+          subst (λ o. Signs derive vs t.authority o a) (sym by)
+            (view_to limit w b, map_there (view_to limit w) hs t.authority b b_at, signs, names)
+
+  vaults : (k m a of : Key) (bump : ℕ)
+      → P of
+      → derive of bump ≡ some a
+      → Sealed TOKEN m a (shown_to limit S k)
+      → Sealed TOKEN m a (shown_to limit S' k)
+  vaults k m a of bump _ _ closed = elim (find hs k) [
+    | inr nowhere ↦ subst (Sealed TOKEN m a) (sym (ap (cut_to limit) (Z.others k nowhere))) closed
+    | inl (i, h, at, is) ↦
+      let its = subst (λ k. Sealed TOKEN m a (shown_to limit S k)) (sym is) closed in
+      let token : h.owner ≡ TOKEN = sym (owner_at i h at) ∙ its.owner in
+      let after : Sealed TOKEN m a (held s3.world h.place.start) = two.0.sealed i h m a at (sealed2 i h m a at its) in
+      let end : shown_to limit S' h.key ≡ held s3.world h.place.start =
+        ends i h at ∙ ap (cut_to limit) (left_alone i h at (not_written i h at token)) ∙ small m a (held s3.world h.place.start) after in
+      subst (λ k. Sealed TOKEN m a (shown_to limit S' k)) is (subst (Sealed TOKEN m a) (sym end) after)
+  ]
+
+  -- An account that isn't given is in no transfer.
+  nowhere_paid : (o : Option Move) (k : Key)
+      → ((i : ℕ) (h : Head) → get_elem? hs i ≡ some h → h.key ≡ k → ⊥)
+      → (brought vs o k ≡ 0) × (taken vs o k ≡ 0)
+  nowhere_paid none k nowhere = (refl, refl)
+  nowhere_paid (some t) k nowhere = (rw (no_place t.to) refl, rw (no_place t.from) refl)
+    where
+      no_place : (place : ℕ) → key-at vs place k ≡ false
+      no_place place = go (key-at vs place k) refl
+        where
+          go : (c : Bool) → key-at vs place k ≡ c → key-at vs place k ≡ false
+          go false is = is
+          go true is = let (h, at, key) = at_place place k is in absurd (nowhere place h at key)
+
+  moved : (k : Key)
+      → (shown_to limit S k).owner ≡ TOKEN
+      → balance (shown_to limit S k) + (brought vs e.first k + brought vs e.second k)
+        ≡ balance (shown_to limit S' k) + (taken vs e.first k + taken vs e.second k)
+  moved k token = elim (find hs k) [
+    | inr nowhere ↦
+      let a = nowhere_paid e.first k nowhere in
+      let b = nowhere_paid e.second k nowhere in
+      omega only (a.0, a.1, b.0, b.1, ap balance (ap (cut_to limit) (Z.others k nowhere)))
+    | inl (i, h, at, is) ↦
+      let its : h.owner ≡ TOKEN = sym (owner_at i h at) ∙ ap (λ k. (shown_to limit S k).owner) is ∙ token in
+      let first : balance (shown_to limit S h.key) ≡ balance (cut_to limit (held s1.world h.place.start)) =
+        ap (λ s. balance (cut_to limit s)) (G.each i h at ∙ sym (held_quiet {w = w} {w' = s1.world} h.place.start (all i h at).above quiet)) in
+      let end : balance (shown_to limit S' h.key) ≡ balance (cut_to limit (held s3.world h.place.start)) =
+        ap balance (ends i h at ∙ ap (cut_to limit) (left_alone i h at (not_written i h at its))) in
+      subst
+        (λ k.
+          balance (shown_to limit S k) + (brought vs e.first k + brought vs e.second k)
+          ≡ balance (shown_to limit S' k) + (taken vs e.first k + taken vs e.second k))
+        is
+        (omega only (first, end, one.0.balances i h at, two.0.balances i h at))
+  ]
+
+  pub executed : Executed id TOKEN derive P (shown_to limit S) (shown_to limit S') vs e
+  executed = record {
+    seen = seen {limit = limit} {S = S} {w = w} all G;
+    wrote = wrote;
+    ours = ours;
+    still = still;
+    first = authorised e.first s1.world one.1 (λ t is. inl is) sealed1;
+    second = authorised e.second s2.world two.1 (λ t is. inr is) sealed2;
+    vaults = vaults;
+    moved = moved;
+  }

@@ -1,0 +1,270 @@
+-- What a transfer does to the accounts of the input, one by one: what it leaves alone, and how each balance changes
+
+from Keeps.Accounts use Quiet, cut_to, held
+from Keeps.Transfers use Its, Transfers
+from Keeps.Memory use
+    AllStand, Apart, Once, Stands, Unmoved, apart, compare, field_read, held_same, number_same, read_length, read_same, there_is
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.onchain.specs.Paying use Settled, payment
+from Rattle.onchain.specs.Calls use Payment, Place
+from Rattle.onchain.specs.Input use Head, accounts, there, view_to, views_to
+from Rattle.onchain.specs.World use INPUT, World, number, read
+from solana.Bytes use field
+from solana.Bytes use same-bytes
+from solana.Transfer use Move, brought, bytes_same, key-at, same_bytes, taken
+from lendhouse.Lists use map_there
+from solana.Chain use Key, Sealed, Stored, TOKEN, View, balance
+from native.Bool use eqb, leb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub cut_small : {limit : ℕ} (a : Stored) → length a.bytes ≤ limit → cut_to limit a ≡ a
+cut_small {limit} a small = let yes : leb (length a.bytes) limit ≡ true = grind_qf small in rw yes refl
+
+pub token_balance : {limit : ℕ} (w : World) (s : ℕ) → 165 ≤ limit → number w (s + 80) ≡ 165 → balance (cut_to limit (held w s)) ≡ number w (s + 152)
+token_balance {limit} w s big is =
+    let long : length (held w s).bytes ≡ 165 = read_length w (number w (s + 80)) (s + 88) ∙ is in
+    ap balance (cut_small (held w s) (omega only (long, big)))
+      ∙ field_read w (number w (s + 80)) (s + 88) 64 8 (omega only is)
+      ∙ ap (λ a. field 8 0 (read w 8 a)) omega
+
+-- What stands before the data, but for the lamports
+abbrev pub SameHead : (w w' : World) (s : ℕ) → Type 0
+SameHead w w' s = (a : ℕ) → s ≤ a → (a < s + 72) ⊎ ((s + 80 ≤ a) × (a < s + 88)) → w' a ≡ w a
+
+pub same_owner : {w w' : World} (s : ℕ) → SameHead w w' s → read w' 32 (s + 40) ≡ read w 32 (s + 40)
+same_owner {w} {w'} s same = read_same {w = w} {w' = w'} 32 (s + 40) (λ a low high. same a (omega low) (inl (omega high)))
+
+pub same_long : {w w' : World} (s : ℕ) → SameHead w w' s → number w' (s + 80) ≡ number w (s + 80)
+same_long {w} {w'} s same = number_same {w = w} {w' = w'} (s + 80) (λ a low high. same a (omega low) (inr (low, omega high)))
+
+-- What a transfer, or none, does to each account. `w` is the memory at the start of the instruction.
+pub record Moved (limit : ℕ) (w : World) (o : Option Move) (before after : World) : Type 0 where
+  pub same_head : (i : ℕ) (h : Head) → get_elem? (accounts w) i ≡ some h → SameHead before after h.place.start
+  pub foreign : (i : ℕ) (h : Head)
+      → get_elem? (accounts w) i ≡ some h
+      → (h.owner ≡ TOKEN → ⊥)
+      → Unmoved before after h.place.start (number w (h.place.start + 80))
+  pub sealed : (i : ℕ) (h : Head) (m a : Key)
+      → get_elem? (accounts w) i ≡ some h
+      → Sealed TOKEN m a (held before h.place.start)
+      → Sealed TOKEN m a (held after h.place.start)
+  pub balances : (i : ℕ) (h : Head)
+      → get_elem? (accounts w) i ≡ some h
+      → balance (cut_to limit (held before h.place.start)) + brought (views_to limit w) o h.key
+        ≡ balance (cut_to limit (held after h.place.start)) + taken (views_to limit w) o h.key
+
+pub unmoved : {limit : ℕ} {w before after : World} → AllStand w → Quiet before after → Moved limit w none before after
+unmoved {limit} {w} {before} {after} all quiet = record {
+  same_head = λ i h at a low _. quiet a (omega only (low, (all i h at).above));
+  foreign = λ i h at _ a low _. quiet a (omega only (low, (all i h at).above));
+  sealed = λ i h m a at S. subst (Sealed TOKEN m a) (sym (whole i h at)) S;
+  balances = λ i h at. ap (λ s. balance (cut_to limit s) + 0) (sym (whole i h at));
+}
+  where
+    whole : (i : ℕ) (h : Head) → get_elem? (accounts w) i ≡ some h → held after h.place.start ≡ held before h.place.start
+    whole i h at =
+        held_same {w = before} {w' = after} h.place.start (λ a low _. quiet a (omega only (low, (all i h at).above)))
+
+mod _ {limit : ℕ} {w before after : World} {t : Move} {tokens : ℕ} (big : 165 ≤ limit) (all : AllStand w) (once : Once w)
+    (heads_kept : (i : ℕ) (h : Head) → get_elem? (accounts w) i ≡ some h → SameHead w before h.place.start)
+    (f g : Head) (f_at : get_elem? (accounts w) t.from ≡ some f) (g_at : get_elem? (accounts w) t.to ≡ some g)
+    (T : Transfers (payment (accounts w) tokens t) w before after)
+    (S : Settled before after (payment (accounts w) tokens t)) where
+  from_is : (payment (accounts w) tokens t).from ≡ f.place
+  from_is = ap (λ (h : Head). h.place) (there_is (accounts w) t.from f f_at)
+
+  to_is : (payment (accounts w) tokens t).to ≡ g.place
+  to_is = ap (λ (h : Head). h.place) (there_is (accounts w) t.to g g_at)
+
+  others : (a : ℕ) → INPUT ≤ a → (Its before f.place a → ⊥) → (Its before g.place a → ⊥) → after a ≡ before a
+  others a high not_f not_g =
+      T.others a high (λ its. not_f (subst (λ p. Its before p a) from_is its)) (λ its. not_g (subst (λ p. Its before p a) to_is its))
+
+  -- An address of the account `h` that belongs to a payer or payee `f` is of one with the same start, and it's of the
+  -- token program.
+  hits : (i j : ℕ) (h f : Head)
+      → get_elem? (accounts w) i ≡ some h
+      → get_elem? (accounts w) j ≡ some f
+      → (a : ℕ)
+      → h.place.start ≤ a
+      → a < h.place.start + 88 + number w (h.place.start + 80)
+      → Its before f.place a
+      → (h.place.start ≡ f.place.start)
+        × (h.owner ≡ TOKEN)
+        × (((h.place.start + 72 ≤ a) × (a < h.place.start + 80)) ⊎ (h.place.start + 88 ≤ a))
+  hits i j h f at at' a low high (token, where_is) =
+      let H = all i h at in
+      let F = all j f at' in
+      let long : f.place.long ≡ number w (f.place.start + 80) = ap (λ (h : Head). h.place.long) F.is in
+      let close : h.place.start ≡ f.place.start =
+        elim (apart H F) [
+          | inl same ↦ same
+          | inr (inl left) ↦ absurd (omega only (left, high, elim where_is as (λ _. f.place.start ≤ a) [ inl x ↦ omega only x | inr x ↦ omega only x ]))
+          | inr (inr right) ↦ absurd (omega only (right, low, long, elim where_is as (λ _. a < f.place.start + 88 + f.place.long) [ inl x ↦ omega only x | inr x ↦ omega only x ]))
+        ] in
+      (close,
+        ap (λ (h : Head). h.owner) H.is
+          ∙ ap (λ s. read w 32 (s + 40)) close
+          ∙ sym (same_owner {w = w} {w' = before} f.place.start (heads_kept j f at'))
+          ∙ token,
+        elim where_is [
+          | inl x ↦ inl (omega only (x, close), omega only (x, close))
+          | inr x ↦ inr (omega only (x, close))
+        ])
+
+  -- What isn't one of the two stays.
+  still : (i : ℕ) (h : Head)
+      → get_elem? (accounts w) i ≡ some h
+      → (h.place.start ≡ f.place.start → ⊥)
+      → (h.place.start ≡ g.place.start → ⊥)
+      → Unmoved before after h.place.start (number w (h.place.start + 80))
+  still i h at not_f not_g a low high =
+      others a (omega only (low, (all i h at).above))
+        (λ its. not_f (hits i t.from h f at f_at a low high its).0)
+        (λ its. not_g (hits i t.to h g at g_at a low high its).0)
+
+  whole : (i : ℕ) (h : Head)
+      → get_elem? (accounts w) i ≡ some h
+      → (h.place.start ≡ f.place.start → ⊥)
+      → (h.place.start ≡ g.place.start → ⊥)
+      → held after h.place.start ≡ held before h.place.start
+  whole i h at not_f not_g =
+      held_same {w = before} {w' = after} h.place.start
+        (subst (Unmoved before after h.place.start) (sym (same_long {w = w} {w' = before} h.place.start (heads_kept i h at)))
+          (still i h at not_f not_g))
+
+  -- Whether `h` is at the place `j`
+  same_key : (i j : ℕ) (h f : Head)
+      → get_elem? (accounts w) i ≡ some h
+      → get_elem? (accounts w) j ≡ some f
+      → h.place.start ≡ f.place.start
+      → key-at (views_to limit w) j h.key ≡ true
+  same_key i j h f at at' close =
+      let keys : f.key ≡ h.key =
+        ap (λ (h : Head). h.key) (all j f at').is ∙ ap (λ s. read w 32 (s + 8)) (sym close) ∙ sym (ap (λ (h : Head). h.key) (all i h at).is) in
+      rw (map_there (view_to limit w) (accounts w) j f at', keys) (bytes_same h.key)
+
+  other_key : (i j : ℕ) (h f : Head)
+      → get_elem? (accounts w) i ≡ some h
+      → get_elem? (accounts w) j ≡ some f
+      → (h.place.start ≡ f.place.start → ⊥)
+      → key-at (views_to limit w) j h.key ≡ false
+  other_key i j h f at at' far = go (key-at (views_to limit w) j h.key) refl
+    where
+      go : (c : Bool) → key-at (views_to limit w) j h.key ≡ c → key-at (views_to limit w) j h.key ≡ false
+      go false is = is
+      go true is =
+          let keys : f.key ≡ h.key =
+            same_bytes f.key h.key
+              (subst (λ (o : Option View). elim o [ none ↦ false | some v ↦ same-bytes v.key h.key ] ≡ true)
+                (map_there (view_to limit w) (accounts w) j f at') is) in
+          absurd (far (once i j h f at at' (sym keys)))
+
+  bal_f : (i : ℕ) (h : Head)
+      → get_elem? (accounts w) i ≡ some h
+      → h.place.start ≡ f.place.start
+      → let s = (payment (accounts w) tokens t).from.start in
+        (balance (cut_to limit (held before h.place.start)) ≡ number before (s + 152))
+        × (balance (cut_to limit (held after h.place.start)) ≡ number after (s + 152))
+  bal_f i h at close =
+      let same : h.place.start ≡ (payment (accounts w) tokens t).from.start = close ∙ sym (ap (λ (p : Place). p.start) from_is) in
+      let (before_is, _, after_is, _) = S.tokens in
+      (ap (λ s. balance (cut_to limit (held before s))) same ∙ token_balance before _ big before_is,
+        ap (λ s. balance (cut_to limit (held after s))) same ∙ token_balance after _ big after_is)
+
+  bal_g : (i : ℕ) (h : Head)
+      → get_elem? (accounts w) i ≡ some h
+      → h.place.start ≡ g.place.start
+      → let s = (payment (accounts w) tokens t).to.start in
+        (balance (cut_to limit (held before h.place.start)) ≡ number before (s + 152))
+        × (balance (cut_to limit (held after h.place.start)) ≡ number after (s + 152))
+  bal_g i h at close =
+      let same : h.place.start ≡ (payment (accounts w) tokens t).to.start = close ∙ sym (ap (λ (p : Place). p.start) to_is) in
+      let (_, before_is, _, after_is) = S.tokens in
+      (ap (λ s. balance (cut_to limit (held before s))) same ∙ token_balance before _ big before_is,
+        ap (λ s. balance (cut_to limit (held after s))) same ∙ token_balance after _ big after_is)
+
+  -- The four sums of the two balances
+  sums : (i : ℕ) (h : Head)
+      → get_elem? (accounts w) i ≡ some h
+      → (h.place.start ≡ f.place.start) ⊎ (h.place.start ≡ f.place.start → ⊥)
+      → (h.place.start ≡ g.place.start) ⊎ (h.place.start ≡ g.place.start → ⊥)
+      → balance (cut_to limit (held before h.place.start)) + brought (views_to limit w) (some t) h.key
+        ≡ balance (cut_to limit (held after h.place.start)) + taken (views_to limit w) (some t) h.key
+  sums i h at (inr not_f) (inr not_g) =
+      rw (other_key i t.from h f at f_at not_f, other_key i t.to h g at g_at not_g)
+        (ap (λ s. balance (cut_to limit s) + 0) (sym (whole i h at not_f not_g)))
+  sums i h at (inl is_f) (inr not_g) =
+      let b = bal_f i h at is_f in
+      rw (same_key i t.from h f at f_at is_f, other_key i t.to h g at g_at not_g) (omega only (S.took, b.0, b.1))
+  sums i h at (inr not_f) (inl is_g) =
+      let b = bal_g i h at is_g in
+      rw (other_key i t.from h f at f_at not_f, same_key i t.to h g at g_at is_g) (omega only (S.brought, b.0, b.1))
+  sums i h at (inl is_f) (inl is_g) =
+      let b = bal_f i h at is_f in
+      let c = bal_g i h at is_g in
+      rw (same_key i t.from h f at f_at is_f, same_key i t.to h g at g_at is_g)
+        (omega only (S.took, S.brought, b.0, b.1, c.0, c.1))
+
+  near? : (a b : ℕ) → (a ≡ b) ⊎ (a ≡ b → ⊥)
+  near? a b = elim (compare a b) [
+    | inl same ↦ inl same
+    | inr (inl less) ↦ inr (λ e. omega only (less, e))
+    | inr (inr more) ↦ inr (λ e. omega only (more, e))
+  ]
+
+  still_sealed : (i : ℕ) (h : Head) (m a : Key)
+      → get_elem? (accounts w) i ≡ some h
+      → Sealed TOKEN m a (held before h.place.start)
+      → Sealed TOKEN m a (held after h.place.start)
+  still_sealed i h m a at closed = elim (near? h.place.start f.place.start) [
+    | inl is ↦
+      let same : (payment (accounts w) tokens t).from.start ≡ h.place.start = ap (λ (p : Place). p.start) from_is ∙ sym is in
+      subst (λ s. Sealed TOKEN m a (held after s)) same
+        (T.keeps_from m a (subst (λ s. Sealed TOKEN m a (held before s)) (sym same) closed))
+    | inr not_f ↦ elim (near? h.place.start g.place.start) [
+      | inl is ↦
+        let same : (payment (accounts w) tokens t).to.start ≡ h.place.start = ap (λ (p : Place). p.start) to_is ∙ sym is in
+        subst (λ s. Sealed TOKEN m a (held after s)) same
+          (T.keeps_to m a (subst (λ s. Sealed TOKEN m a (held before s)) (sym same) closed))
+      | inr not_g ↦ subst (Sealed TOKEN m a) (sym (whole i h at not_f not_g)) closed
+    ]
+  ]
+
+  pub paid_moved : Moved limit w (some t) before after
+  paid_moved = record {
+    same_head = λ i h at a low inside.
+      let long = high i h at a low inside in
+      others a (omega only (low, (all i h at).above))
+        (λ its. outside_head a h.place.start inside (hits i t.from h f at f_at a low long its).2)
+        (λ its. outside_head a h.place.start inside (hits i t.to h g at g_at a low long its).2);
+    foreign = λ i h at not_token a low long.
+      others a (omega only (low, (all i h at).above))
+        (λ its. not_token (hits i t.from h f at f_at a low long its).1)
+        (λ its. not_token (hits i t.to h g at g_at a low long its).1);
+    sealed = still_sealed;
+    balances = λ i h at. sums i h at (near? h.place.start f.place.start) (near? h.place.start g.place.start);
+  }
+    where
+      high : (i : ℕ) (h : Head)
+          → get_elem? (accounts w) i ≡ some h
+          → (a : ℕ)
+          → h.place.start ≤ a
+          → (a < h.place.start + 72) ⊎ ((h.place.start + 80 ≤ a) × (a < h.place.start + 88))
+          → a < h.place.start + 88 + number w (h.place.start + 80)
+      high i h at a low (inl x) = omega only x
+      high i h at a low (inr x) = omega only x
+
+      outside_head : (a s : ℕ)
+          → (a < s + 72) ⊎ ((s + 80 ≤ a) × (a < s + 88))
+          → (((s + 72 ≤ a) × (a < s + 80)) ⊎ (s + 88 ≤ a))
+          → ⊥
+      outside_head a s (inl x) (inl y) = omega only (x, y)
+      outside_head a s (inl x) (inr y) = omega only (x, y)
+      outside_head a s (inr x) (inl y) = omega only (x, y)
+      outside_head a s (inr x) (inr y) = omega only (x, y)

@@ -1,0 +1,51 @@
+-- Parts of this are Rattle's, from its bootstrap/recheck/Result.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- The Solana program that this backend made of these crates meets any claim that is proved of them.
+--
+-- ../prove.sh writes the modules that this names: the program's MIR, and its pieces.
+
+from Build.Crates use value as crates
+from Build.Indices use value as indices
+from Build.Layout use ids, layout
+from Build.Pieces use Each, Starts, is_given, pieces
+from Build.Whole use limits, main, value as source
+from RattleDenotation.Platform use Event
+from RattleGuarantees.Guarantee use Claim
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use link
+from RattleGuarantees.Verified use IsVerified, loaded
+from RattleLanguage.Target use x86_64
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxInputs.Inputs use Inputs, linux_loader
+from RattleMini.Index use find
+from RattleMini.Source use Source
+from RattleMiniProof.Index use AreIndices, Meets, meets_claim
+from RattleMiniProof.Whole.Careful use is_careful
+from Solana.Loaded use as_loaded, no_inputs
+from std.Bool use true
+from std.List use List
+from std.Path use refl, subst, ◌≡◌
+
+are_indices : AreIndices limits crates indices main ids
+unfolding find ids
+are_indices =
+    record { types = refl; impls = refl; functions = refl; thread_locals = refl; statics = refl }
+
+-- The program that Rattle's theorem is about
+abbrev pub program : Program
+program = loaded linux_loader (link x86_64 limits linux_calls crates) main no_inputs
+
+abbrev pub Wanted : (Inputs → Claim {0, 0}) → Type 0
+Wanted claim = Meets limits crates indices main ids pieces claim
+
+pub result : Starts
+    → Each
+    → (proved claim : Inputs → Claim {0, 0})
+    → proved ≡ claim
+    → IsVerified x86_64 limits linux_calls linux_loader crates main proved
+    → ((trace : List Event) → (claim no_inputs).always trace → is_careful trace ≡ true)
+    → Wanted claim
+result starts each _ claim same verified careful =
+    meets_claim limits crates indices main ids are_indices layout pieces
+      (is_given starts each) claim
+      (subst (IsVerified x86_64 limits linux_calls linux_loader crates main) same verified) careful

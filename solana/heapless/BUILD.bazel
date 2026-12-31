@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The allocator of every program for Solana here
+rattle_library(
+    name = "heapless",
+    visibility = ["//visibility:public"],
+)

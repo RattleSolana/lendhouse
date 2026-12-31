@@ -1,0 +1,408 @@
+-- Property 19 of docs/kernel.md §12, the limit on what leaves a pool: over a window, its cash falls by no more than the
+-- pool's `outflow` below what it was, whatever operations there are. Coming and going cancel out, so nobody can use up the
+-- room of others with atoms that they bring back in the same transaction. Whoever takes that many atoms out, and
+-- leaves them out, does use it up until the window ends.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌/◌, ◌≤◌, ◌<◌
+from lendhouse.Bounds use Live, live_inv, live_valid, next
+from lendhouse.Inv use Inv, accrue_pres
+from lendhouse.Isolation use step_settings
+from lendhouse.Lists use some_injective
+from lendhouse.Ops use at_update, bind_spec, cleared_le, entry_le, guard_spec, liquidate_is, traded
+from lendhouse.Spec use
+    Entry, Op, Payment, Pool, Portfolio, U64MAX, World, accrue, accruePool, addDebt, borrow, borrows, deposit,
+    deposits, donate-listing, donate-pool, dropDebt, isEmpty, liquidates, mark, marks, only, open-portfolio,
+    open-stake, owed-by, owing, pay, put, quote-listing, quote-pool, redeem, redeems, reflag, repay, repays,
+    roomAt, roomier, settle, step, supplies, supply, tick, update, wantsFlag, withdraw, withdraws, writeDown,
+    writeOff
+from native.Bool use eqb, leb
+from native.List use get_elem?
+from native.Nat use div-lt_iff_lt-mul, div-mul-le_self, le_refl
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What may still go from the pool `k`
+abbrev pub left-over : World → ℕ → ℕ
+left-over w k = roomAt (w.pools k) w.now
+
+-- What one step does to the cash of a pool, and to what may still go
+pub data Flows (cash room cash' room' : ℕ) : Type 0 where
+  stays : cash' ≡ cash → room' ≡ room → Flows cash room cash' room'
+  leaves : (n : ℕ) → n ≤ cash → n ≤ room → cash' ≡ cash - n → room' ≡ room - n → Flows cash room cash' room'
+  comes : (n : ℕ) → cash' ≡ cash + n → room' ≡ roomier room n → Flows cash room cash' room'
+
+abbrev Goes : ℕ → Pool → Pool → Type 0
+Goes now b b' = Flows b.cash (roomAt b now) b'.cash (roomAt b' now)
+
+same_window : (b : Pool) (now : ℕ) → b.lastTime ≡ now → roomAt b now ≡ b.room
+unfolding roomAt
+same_window b now is =
+    let picked : eqb (now / b.window) (b.lastTime / b.window) ≡ true = rw is (itself (now / b.window)) in rw picked refl
+  where
+    itself : (n : ℕ) → eqb n n ≡ true
+    itself n = grind_qf
+
+accrued_room : (c : Bool) (now : ℕ) (b : Pool) → roomAt (cond c (accruePool now b) b) now ≡ roomAt b now
+accrued_room true now b = same_window (accruePool now b) now refl
+accrued_room false now b = refl
+
+accrued_cash : (c : Bool) (now : ℕ) (b : Pool) → (cond c (accruePool now b) b).cash ≡ b.cash
+accrued_cash true now b = refl
+accrued_cash false now b = refl
+
+still : (c : Bool) (now : ℕ) (b : Pool) → Goes now b (cond c (accruePool now b) b)
+still c now b = stays (accrued_cash c now b) (accrued_room c now b)
+
+-- An operation on a pool that has accrued
+changes : (which : ℕ → Bool) (w : World) (n : ℕ) (b' : Pool) (k : ℕ)
+    → which n ≡ true
+    → (Flows (w.pools n).cash (roomAt (w.pools n) w.now) (w.pools n).cash (roomAt (w.pools n) w.now)
+      → Goes w.now (w.pools n) b')
+    → Goes w.now (w.pools k) (update (accrue which w).pools n b' k)
+changes which w n b' k picked to =
+    at_update {A = Pool} (λ j b. Goes w.now (w.pools j) b) (accrue which w).pools n b' k (to (stays refl refl))
+      λ _. still (which k) w.now (w.pools k)
+
+accrues : (which : ℕ → Bool) (w : World) (n : ℕ) → which n ≡ true → (accrue which w).pools n ≡ accruePool w.now (w.pools n)
+accrues which w n picked = rw picked refl
+
+itself : (n : ℕ) → only n n ≡ true
+itself n = grind_qf
+
+-- The three things that an operation can do to a pool that has just accrued
+went : (now out : ℕ) (b b1 b' : Pool)
+    → b1 ≡ accruePool now b
+    → out ≤ b1.cash
+    → out ≤ b1.room
+    → b'.cash ≡ b1.cash - out
+    → b'.room ≡ b1.room - out
+    → b'.lastTime ≡ b1.lastTime
+    → Goes now b b'
+went now out b b1 b' is cash room cash' room' time =
+    let timely : b'.lastTime ≡ now = time ∙ ap (λ (b : Pool). b.lastTime) is in
+    let was : b1.cash ≡ b.cash = ap (λ (b : Pool). b.cash) is in
+    let had : b1.room ≡ roomAt b now = ap (λ (b : Pool). b.room) is in
+    leaves out (omega (cash, was)) (omega (room, had)) (omega (cash', was)) (omega (same_window b' now timely, room', had))
+
+came : (now n : ℕ) (b b1 b' : Pool)
+    → b1 ≡ accruePool now b
+    → b'.cash ≡ b1.cash + n
+    → b'.room ≡ roomier b1.room n
+    → b'.lastTime ≡ b1.lastTime
+    → Goes now b b'
+came now n b b1 b' is cash' room' time =
+    let timely : b'.lastTime ≡ now = time ∙ ap (λ (b : Pool). b.lastTime) is in
+    let was : b1.cash ≡ b.cash = ap (λ (b : Pool). b.cash) is in
+    let had : b1.room ≡ roomAt b now = ap (λ (b : Pool). b.room) is in
+    comes n (omega (cash', was)) (same_window b' now timely ∙ room' ∙ ap (λ r. roomier r n) had)
+
+-- Changes that leave the cash, the room and the time alone, whatever they do to the debts
+record Alike (b b' : Pool) : Type 0 where
+  cash : b'.cash ≡ b.cash
+  room : b'.room ≡ b.room
+  time : b'.lastTime ≡ b.lastTime
+  window : b'.window ≡ b.window
+  outflow : b'.outflow ≡ b.outflow
+
+alike_room : {b b' : Pool} (now : ℕ) → Alike b b' → roomAt b' now ≡ roomAt b now
+unfolding roomAt
+alike_room now A = rw (A.room, A.time, A.window, A.outflow) refl
+
+then_alike : {b b1 b' : Pool} (now : ℕ) → Goes now b b1 → Alike b1 b' → Goes now b b'
+then_alike now (stays c r) A = stays (A.cash ∙ c) (alike_room now A ∙ r)
+then_alike now (leaves n h1 h2 c r) A = leaves n h1 h2 (A.cash ∙ c) (alike_room now A ∙ r)
+then_alike now (comes n c r) A = comes n (A.cash ∙ c) (alike_room now A ∙ r)
+
+alike_flagged : (was fl : Bool) (n : ℕ) (b : Pool) → Alike b (addDebt fl n (dropDebt was n b))
+alike_flagged true true n b = record { cash = refl; room = refl; time = refl; window = refl; outflow = refl }
+alike_flagged true false n b = record { cash = refl; room = refl; time = refl; window = refl; outflow = refl }
+alike_flagged false true n b = record { cash = refl; room = refl; time = refl; window = refl; outflow = refl }
+alike_flagged false false n b = record { cash = refl; room = refl; time = refl; window = refl; outflow = refl }
+
+alike_down : (c fl : Bool) (n : ℕ) (b : Pool) → Alike b (cond c (writeDown fl n b) b)
+alike_down true true n b = record { cash = refl; room = refl; time = refl; window = refl; outflow = refl }
+alike_down true false n b = record { cash = refl; room = refl; time = refl; window = refl; outflow = refl }
+alike_down false fl n b = record { cash = refl; room = refl; time = refl; window = refl; outflow = refl }
+
+alike_settled : (w : World) (i : ℕ) (p : Portfolio) (k : ℕ) → Alike (w.pools k) ((settle w i p).pools k)
+unfolding settle writeOff reflag
+alike_settled w i p k = go (isEmpty p.held)
+  where
+    go : (c : Bool)
+        → Alike (w.pools k) ((cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).pools k)
+    go true = alike_down (owed-by p k) p.flag (owing k p) (w.pools k)
+    go false = alike_flagged p.flag (wantsFlag w p) (owing k p) (w.pools k)
+
+-- A payment
+paid : (now c n : ℕ) (fl : Bool) (b b1 : Pool)
+    → b1 ≡ accruePool now b
+    → let d : Pool = dropDebt fl n b1 in
+      Goes now b (record d { cash = d.cash + c; room = roomier d.room c; vault = d.vault + c })
+paid now c n true b b1 is = came now c b b1 _ is refl refl refl
+paid now c n false b b1 is = came now c b b1 _ is refl refl refl
+
+unchanged : (now : ℕ) (b : Pool) → Goes now b b
+unchanged now b = stays refl refl
+
+owes_it : (p : Portfolio) (slot : ℕ) (d : Entry) → get_elem? p.debts slot ≡ some d → 0 < d.amount → owed-by p d.asset ≡ true
+owes_it p slot d at more = grind_qf (entry_le p.debts slot d at, more)
+
+-- Every operation but the passing of time
+pub step_flows : (op : Op) {w w' : World} (k : ℕ)
+    → Inv w
+    → step op w ≡ some w'
+    → w'.now ≡ w.now
+    → Flows (w.pools k).cash (left-over w k) (w'.pools k).cash (left-over w' k)
+unfolding step supply redeem deposit withdraw borrow repay mark reflag
+step_flows open-portfolio {w} k I h same = rw (sym (some_injective h)) (unchanged w.now (w.pools k))
+step_flows (open-stake n) {w} k I h same = rw (sym (some_injective h)) (unchanged w.now (w.pools k))
+step_flows (supplies i a least) {w} k I h same =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    let picked = itself s.0.pool in
+    rw (sym (some_injective (guard_spec _ s.2).1))
+      (changes (only s.0.pool) w s.0.pool _ k picked
+        λ _. came w.now a (w.pools s.0.pool) _ _ (accrues (only s.0.pool) w s.0.pool picked) refl refl refl)
+step_flows (redeems i n least) {w} k I h same =
+    let s = bind_spec (get_elem? w.stakes i) _ h in
+    let g = guard_spec _ s.2 in
+    let picked = itself s.0.pool in
+    rw (sym (some_injective g.1))
+      (changes (only s.0.pool) w s.0.pool _ k picked
+        λ _. went w.now _ (w.pools s.0.pool) _ _ (accrues (only s.0.pool) w s.0.pool picked) grind_qf grind_qf refl refl refl)
+step_flows (deposits i slot n a) {w} k I h same =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot n a) _ p.2 in
+    rw (sym (some_injective (guard_spec _ held.2).1)) (unchanged w.now (w.pools k))
+step_flows (borrows i slot n a) {w} k I h same =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let debts = bind_spec (put p.0.debts slot n _) _ p.2 in
+    let g = guard_spec _ debts.2 in
+    let which : ℕ → Bool = λ j. owed-by p.0 j || only n j in
+    let picked : which n ≡ true = grind_qf (itself n) in
+    rw (sym (some_injective g.1))
+      (changes which w n _ k picked
+        λ _. went w.now a (w.pools n) _ _ (accrues which w n picked) grind_qf grind_qf refl refl refl)
+step_flows (withdraws i slot a) {w} k I h same =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1)) (still (owed-by p.0 k) w.now (w.pools k))
+step_flows (repays i slot limit) {w} k I h same =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    let r : Payment = pay ((accrue (only e.0.asset) w).pools e.0.asset).index e.0.amount limit in
+    let picked = itself e.0.asset in
+    rw (sym (some_injective (guard_spec _ e.2).1))
+      (changes (only e.0.asset) w e.0.asset _ k picked
+        λ _. paid w.now r.cost r.cleared p.0.flag (w.pools e.0.asset) _ (accrues (only e.0.asset) w e.0.asset picked))
+step_flows (liquidates i dslot cslot limit least) {w = w0} k I h same =
+    let L = liquidate_is i dslot cslot limit least h in
+    let which : ℕ → Bool = owed-by L.p in
+    let w : World = accrue which w0 in
+    let r : Payment = pay (w.pools L.d.asset).index L.d.amount L.t.most in
+    let cleared-some : 0 < r.cleared = L.pays in
+    let some-owed : 0 < L.d.amount = omega (cleared-some, cleared_le (w.pools L.d.asset).index L.d.amount L.t.most ((accrue_pres which w0 I).from-one L.d.asset)) in
+    let picked : which L.d.asset ≡ true = owes_it L.p dslot L.d L.at-d some-owed in
+    let first : Goes w0.now (w0.pools k) ((traded w L.p dslot L.d L.c L.t).pools k) =
+      changes which w0 L.d.asset _ k picked
+        λ _. paid w0.now r.cost r.cleared L.p.flag (w0.pools L.d.asset) _ (accrues which w0 L.d.asset picked) in
+    rw (same, L.result) (then_alike w0.now first (alike_settled _ i _ k))
+step_flows (marks i fl) {w} k I h same =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    rw (sym (some_injective (guard_spec _ p.2).1))
+      (then_alike w.now (still (owed-by p.0 k) w.now (w.pools k)) (alike_flagged p.0.flag fl (owing k p.0) _))
+step_flows (quote-listing n q) {w} k I h same = rw (sym (some_injective h)) (unchanged w.now (w.pools k))
+step_flows (quote-pool n q) {w} k I h same =
+    rw (sym (some_injective h))
+      (at_update {A = Pool} (λ j b. Goes w.now (w.pools j) b) w.pools n _ k
+        (then_alike w.now (unchanged w.now (w.pools n))
+          (record { cash = refl; room = refl; time = refl; window = refl; outflow = refl }))
+        λ _. unchanged w.now (w.pools k))
+step_flows (donate-listing n a) {w} k I h same = rw (sym (some_injective h)) (unchanged w.now (w.pools k))
+step_flows (donate-pool n a) {w} k I h same =
+    rw (sym (some_injective h))
+      (at_update {A = Pool} (λ j b. Goes w.now (w.pools j) b) w.pools n _ k
+        (then_alike w.now (unchanged w.now (w.pools n))
+          (record { cash = refl; room = refl; time = refl; window = refl; outflow = refl }))
+        λ _. unchanged w.now (w.pools k))
+step_flows (tick t) {w} k I h same =
+    let g = guard_spec _ h in
+    let is : t ≡ w.now = ap (λ (w : World). w.now) (some_injective g.1) ∙ same in
+    rw (sym (some_injective g.1), is) (unchanged w.now (w.pools k))
+
+-- A history within one window of the pool `k`: operations, until a world that is still in it
+pub data Within (k : ℕ) (w0 : World) : World → Type 0 where
+  begins : Within k w0 w0
+  goes : {w w' : World} (op : Op)
+      → Within k w0 w
+      → step op w ≡ some w'
+      → w'.now / (w'.pools k).window ≡ w.now / (w.pools k).window
+      → Within k w0 w'
+
+pub within_live : {k : ℕ} {w0 w : World} → Live w0 → Within k w0 w → Live w
+within_live L begins = L
+within_live L (goes op H h _) = next op (within_live L H) h
+
+no_worse : {cash room cash' room' : ℕ} → Flows cash room cash' room' → cash + room' ≤ cash' + room
+unfolding roomier
+no_worse (stays c r) = omega (c, r)
+no_worse (leaves n h1 h2 c r) = omega (h1, h2, c, r)
+no_worse (comes n c r) = omega (c, r)
+
+-- Time that passes within a window
+ticks : (w : World) (t k : ℕ)
+    → t / (w.pools k).window ≡ w.now / (w.pools k).window
+    → roomAt (w.pools k) t ≡ roomAt (w.pools k) w.now
+unfolding roomAt
+ticks w t k same = rw same refl
+
+-- Later is in no earlier window.
+in-order : {a b : ℕ} (c : ℕ) → 0 < c → a ≤ b → a / c ≤ b / c
+in-order {a} {b} c pos le = go (leb (a / c) (b / c)) refl
+  where
+    go : (o : Bool) → leb (a / c) (b / c) ≡ o → a / c ≤ b / c
+    go true e = grind_qf e
+    go false e =
+        let less : b / c < a / c = grind_qf e in
+        absurd (omega ((div-lt_iff_lt-mul pos).0 less, div-mul-le_self a c, le))
+
+abbrev is-tick : Op → Bool
+is-tick (tick _) = true
+is-tick _ = false
+
+settled_now : (w : World) (i : ℕ) (p : Portfolio) → (settle w i p).now ≡ w.now
+unfolding settle writeOff reflag
+settled_now w i p = go (isEmpty p.held)
+  where
+    go : (c : Bool) → (cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).now ≡ w.now
+    go true = refl
+    go false = refl
+
+step_now : (op : Op) {w w' : World} → is-tick op ≡ false → step op w ≡ some w' → w'.now ≡ w.now
+unfolding step supply redeem deposit withdraw borrow repay mark reflag
+step_now open-portfolio quiet h = rw (sym (some_injective h)) refl
+step_now (open-stake n) quiet h = rw (sym (some_injective h)) refl
+step_now (supplies i a least) {w} quiet h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in rw (sym (some_injective (guard_spec _ s.2).1)) refl
+step_now (redeems i n least) {w} quiet h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in rw (sym (some_injective (guard_spec _ s.2).1)) refl
+step_now (deposits i slot n a) {w} quiet h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot n a) _ p.2 in
+    rw (sym (some_injective (guard_spec _ held.2).1)) refl
+step_now (borrows i slot n a) {w} quiet h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let debts = bind_spec (put p.0.debts slot n _) _ p.2 in
+    rw (sym (some_injective (guard_spec _ debts.2).1)) refl
+step_now (withdraws i slot a) {w} quiet h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1)) refl
+step_now (repays i slot limit) {w} quiet h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    rw (sym (some_injective (guard_spec _ e.2).1)) refl
+step_now (liquidates i dslot cslot limit least) quiet h =
+    let L = liquidate_is i dslot cslot limit least h in rw L.result (settled_now _ i _)
+step_now (marks i fl) {w} quiet h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in rw (sym (some_injective (guard_spec _ p.2).1)) refl
+step_now (quote-listing n q) quiet h = rw (sym (some_injective h)) refl
+step_now (quote-pool n q) quiet h = rw (sym (some_injective h)) refl
+step_now (donate-listing n a) quiet h = rw (sym (some_injective h)) refl
+step_now (donate-pool n a) quiet h = rw (sym (some_injective h)) refl
+step_now (tick t) quiet h = absurd grind
+
+-- Atoms move, or time passes and the pool stays as it is.
+either : (op : Op) {w w' : World} (k : ℕ)
+    → Inv w
+    → step op w ≡ some w'
+    → Flows (w.pools k).cash (left-over w k) (w'.pools k).cash (left-over w' k) ⊎ ((w'.pools k ≡ w.pools k) × (w.now ≤ w'.now))
+unfolding step
+either (tick t) {w} k I h =
+    let g = guard_spec (leb w.now t) h in
+    let on : w.now ≤ t = grind_qf g.0 in
+    let is = sym (some_injective g.1) in
+    inr (ap (λ (v : World). v.pools k) is, rw is on)
+either open-portfolio k I h = inl (step_flows open-portfolio k I h (step_now open-portfolio refl h))
+either (open-stake n) k I h = inl (step_flows (open-stake n) k I h (step_now (open-stake n) refl h))
+either (supplies i a least) k I h = inl (step_flows (supplies i a least) k I h (step_now (supplies i a least) refl h))
+either (redeems i n least) k I h = inl (step_flows (redeems i n least) k I h (step_now (redeems i n least) refl h))
+either (deposits i slot n a) k I h = inl (step_flows (deposits i slot n a) k I h (step_now (deposits i slot n a) refl h))
+either (borrows i slot n a) k I h = inl (step_flows (borrows i slot n a) k I h (step_now (borrows i slot n a) refl h))
+either (withdraws i slot a) k I h = inl (step_flows (withdraws i slot a) k I h (step_now (withdraws i slot a) refl h))
+either (repays i slot limit) k I h = inl (step_flows (repays i slot limit) k I h (step_now (repays i slot limit) refl h))
+either (liquidates i dslot cslot limit least) k I h = inl (step_flows (liquidates i dslot cslot limit least) k I h (step_now (liquidates i dslot cslot limit least) refl h))
+either (marks i fl) k I h = inl (step_flows (marks i fl) k I h (step_now (marks i fl) refl h))
+either (quote-listing n q) k I h = inl (step_flows (quote-listing n q) k I h (step_now (quote-listing n q) refl h))
+either (quote-pool n q) k I h = inl (step_flows (quote-pool n q) k I h (step_now (quote-pool n q) refl h))
+either (donate-listing n a) k I h = inl (step_flows (donate-listing n a) k I h (step_now (donate-listing n a) refl h))
+either (donate-pool n a) k I h = inl (step_flows (donate-pool n a) k I h (step_now (donate-pool n a) refl h))
+
+one_step : (op : Op) {w w' : World} (k : ℕ)
+    → Inv w
+    → step op w ≡ some w'
+    → w'.now / (w'.pools k).window ≡ w.now / (w.pools k).window
+    → (w.pools k).cash + left-over w' k ≤ (w'.pools k).cash + left-over w k
+one_step op {w} {w'} k I h same = elim (either op k I h) [
+  | inl F ↦ no_worse F
+  | inr (is, on) ↦
+    let time : w'.now / (w.pools k).window ≡ w.now / (w.pools k).window =
+      subst (λ (b : Pool). w'.now / b.window ≡ w.now / (w.pools k).window) is same in
+    rw is (omega (ticks w w'.now k time))
+]
+
+-- Within a window the cash of a pool falls by no more than what could still go at the start of the history.
+pub outflow_within : {w0 : World} (k : ℕ) {w : World}
+    → Live w0
+    → Within k w0 w
+    → (w0.pools k).cash + left-over w k ≤ (w.pools k).cash + left-over w0 k
+outflow_within k L begins = le_refl _
+outflow_within k L (goes op H h same) =
+    omega (outflow_within k L H, one_step op k (live_inv (within_live L H)) h same)
+
+-- That is the limit, if nobody has used the pool in this window before.
+pub outflow_limited : {w0 : World} (k : ℕ) {w : World}
+    → Live w0
+    → Within k w0 w
+    → ((w0.pools k).lastTime / (w0.pools k).window ≡ w0.now / (w0.pools k).window → ⊥)
+    → (w0.pools k).cash ≤ (w.pools k).cash + (w0.pools k).outflow
+unfolding roomAt
+outflow_limited {w0} k L H new =
+    let other : eqb (w0.now / (w0.pools k).window) ((w0.pools k).lastTime / (w0.pools k).window) ≡ false = grind_qf new in
+    let full : left-over w0 k ≡ (w0.pools k).outflow = rw other refl in
+    omega (outflow_within k L H, full)
+
+-- With a limit of 2^64 - 1, no operation is ever refused for it: what may still go is never less than all of the cash.
+-- A vault has no more atoms than that.
+pub limitless_step : (op : Op) {w w' : World} (k : ℕ)
+    → Live w
+    → step op w ≡ some w'
+    → (w.pools k).outflow ≡ U64MAX
+    → (w'.pools k).cash ≤ U64MAX
+    → (w.pools k).cash ≤ left-over w k
+    → ((w'.pools k).cash ≤ left-over w' k) × ((w'.pools k).outflow ≡ U64MAX)
+unfolding roomAt roomier
+limitless_step op {w} {w'} k L h most fits covers =
+    let settings = (step_settings op h).pool k in
+    (elim (either op k (live_inv L) h) [
+        | inl F ↦ covered F
+        | inr (is, on) ↦ rw is (whichever on (subst (λ (b : Pool). b.cash ≤ U64MAX) is fits) (eqb (w'.now / (w.pools k).window) ((w.pools k).lastTime / (w.pools k).window)) refl)
+      ], settings.outflow ∙ most)
+  where
+    covered : Flows (w.pools k).cash (left-over w k) (w'.pools k).cash (left-over w' k) → (w'.pools k).cash ≤ left-over w' k
+    covered (stays c r) = omega (c, r, covers)
+    covered (leaves n h1 h2 c r) = omega (c, r, covers)
+    covered (comes n c r) = omega (c, r, covers, fits)
+
+    whichever : w.now ≤ w'.now
+        → (w.pools k).cash ≤ U64MAX
+        → (c : Bool)
+        → eqb (w'.now / (w.pools k).window) ((w.pools k).lastTime / (w.pools k).window) ≡ c
+        → (w.pools k).cash ≤ roomAt (w.pools k) w'.now
+    whichever on held false e = rw e (omega (most, held))
+    whichever on held true e =
+        let last : (w.pools k).lastTime ≤ w.now = (live_inv L).clock k in
+        let a : _ = in-order (w.pools k).window ((live_valid L).pool k).flow.1 last in
+        let b : _ = in-order (w.pools k).window ((live_valid L).pool k).flow.1 on in
+        let here : eqb (w.now / (w.pools k).window) ((w.pools k).lastTime / (w.pools k).window) ≡ true = grind_qf (a, b, e) in
+        rw e (subst (λ c. (w.pools k).cash ≤ cond c (w.pools k).room (w.pools k).outflow) here covers)

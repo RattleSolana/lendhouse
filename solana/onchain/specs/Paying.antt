@@ -1,0 +1,57 @@
+-- What a program does once it has decided: it has the token program move tokens, looks at both balances after each
+-- transfer, and writes the new contents of accounts. `hs` are the accounts that it was given.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.onchain.specs.Calls use INVOKE, Payment, Place, invoke_words
+from Rattle.onchain.specs.Input use Head, there
+from Rattle.onchain.specs.Steps use Answers, asking
+from Rattle.onchain.specs.World use INPUT, State, World, number, put
+from native.List use length
+from solana.Transfer use Move
+from std.Bool use false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- What the token program is asked for
+
+abbrev pub payment : List Head → (tokens : ℕ) → Move → Payment
+payment hs tokens m = record {
+  tokens = (there hs tokens).place;
+  from = (there hs m.from).place;
+  to = (there hs m.to).place;
+  authority = (there hs m.authority).place;
+  amount = m.amount;
+  signs = elim m.asset [ none ↦ false | some _ ↦ true ];
+  asset = elim m.asset [ none ↦ INPUT | some (asset, _) ↦ (there hs asset).place.start + 8 ];
+  bump = elim m.asset [ none ↦ 0 | some (_, bump) ↦ bump ];
+}
+
+abbrev pub pays : List Head → (tokens : ℕ) → Option Move → Answers → State → State
+pays hs tokens none answers s = s
+pays hs tokens (some m) answers s = asking INVOKE (invoke_words (payment hs tokens m)) answers s
+
+-- The size of a token account, and its balance
+abbrev pub is_token : World → Place → Type 0
+is_token w p = number w (p.start + 80) ≡ 165
+
+abbrev pub balance : World → Place → ℕ
+balance w p = number w (p.start + 152)
+
+-- The balances have changed by just the amount.
+pub record Settled (before after : World) (p : Payment) : Type 0 where
+  pub tokens : is_token before p.from × is_token before p.to × is_token after p.from × is_token after p.to
+  pub took : balance after p.from + p.amount ≡ balance before p.from
+  pub brought : balance after p.to ≡ balance before p.to + p.amount
+
+abbrev pub Settles : List Head → (tokens : ℕ) → Option Move → (before after : World) → Type 0
+Settles hs tokens none before after = Unit {0}
+Settles hs tokens (some m) before after =
+    (m.from < length hs) × (m.to < length hs) × (m.authority < length hs) × Settled before after (payment hs tokens m)
+
+-- ---- What is written
+
+abbrev pub writes : List Head → (written : ℕ → Option (List ℕ)) → (n : ℕ) → World → World
+writes hs written zero w = w
+writes hs written (suc n) w =
+    let before = writes hs written n w in
+    elim (written n) [ none ↦ before | some bytes ↦ put ((there hs n).place.start + 88) bytes before ]

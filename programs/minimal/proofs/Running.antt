@@ -1,0 +1,191 @@
+-- The accounts around a turn: how a circle starts, which transfer a turn asks for, and the program as a whole
+from RattleGenerated.Prelude use ThisTarget
+mod Running ⦃this_target : ThisTarget⦄ where
+
+use Rattle.minimal.specs as specs
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.accounts.types use transfer-Transfer, view-View
+from Rattle.kernel.specs.Facts use ok_same
+from Rattle.minimal.crate.needs use
+    program-create-returns-goal, program-run-create-requires-clause-circle-goal, program-run-returns-goal,
+    program-transfer-returns-goal
+from Rattle.minimal.crate.proofs.Program use plain, plain_listing
+from Rattle.minimal.types use program-Flow
+from RattleGenerated.Prelude use None, Option, Some
+from lendhouse.Health use ValidListing, ValidPool
+from lendhouse.Spec use Pool
+from lendhouse.Lists use map_there, some_injective
+from minimal.Accounts use Creates, Moves, Vault, Works, creates, works
+from minimal.Book use Count, Head, head-in, no-quote, nothing-yet, pool-at, seat-in
+from minimal.Turns use asked-listing, asked-pool
+from minimal.Writing use Rewrites, then_write, with-quotes, with-settings
+from native.Bool use eqb
+from native.List use get_elem?, length
+from solana.Bytes use field
+from solana.Chain use Key, View
+from solana.Loops use byte_in, overlay_whole
+from solana.Transfer use Genuine, Move
+from std.Bool use Bool, cond, false, true
+from std.List use List, map
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+seen : (vs : List view-View) (i : ℕ) {v : view-View} → get_elem? vs i ≡ some v → get_elem? (specs.views vs) i ≡ some (specs.view v)
+seen vs i {v} at = map_there specs.view vs i v at
+
+never : (place : ℕ) → eqb (suc place) 0 ≡ false
+never place = grind_qf
+
+only_first : (new : Option (List ℕ)) (place : ℕ) → cond (eqb (suc place) 0) new None ≡ None
+only_first new place = ap (λ c. cond c new None) (never place)
+
+pub program-transfer-returns {𝓁} : program-transfer-returns-goal {𝓁}
+unfolding head-in
+program-transfer-returns known t new is =
+    let book = known.args.book.now in
+    let vs = specs.views known.args.accounts.now in
+    let vault : Vault vs (cond known.match-flow.value-field-0 (head-in book).cash-vault (head-in book).collateral-vault) =
+      (specs.view known.element-accounts.value, seen known.args.accounts.now 3 known.element-accounts.is,
+        sym (known.holds_key.ensures.value.0 (known.check-2.ensures.ok known.in_ok-check-2.is)) ∙ elim known.if-cash.branch [
+          | inl way ↦ rw (way.value-is, way.if-cash.is) refl
+          | inr way ↦ rw (way.value-is, way.if-cash.is) refl
+        ]) in
+    let token : known.element-accounts-2.value.key.now ≡ specs.TOKEN = known.same_key.ensures.value.0 (known.check-3.ensures.ok known.in_ok-check-3.is) in
+    let one : Some known.match-flow.value-field-1 ≡ t = ok_same is in
+    (subst (λ t. Moves vs (head-in book).bump (specs.effects t new) (specs.money (head-in book) known.args.flow)) one
+        (elim known.match-flow.branch [
+          | inl way ↦
+            rw (way.in-In.is, way.value-field-1-is)
+              (subst (λ c. Vault vs (cond c (head-in book).cash-vault (head-in book).collateral-vault)) way.value-field-0-is vault, refl)
+          | inr way ↦
+            rw (way.in-Out.is, way.value-field-1-is, byte_in 104 way.element-book.value book way.element-book.is)
+              (subst (λ c. Vault vs (cond c (head-in book).cash-vault (head-in book).collateral-vault)) way.value-field-0-is vault, refl)
+        ]),
+      λ m _. (specs.view known.element-accounts-2.value, seen known.args.accounts.now 5 known.element-accounts-2.is, token))
+
+pub program-create-returns {𝓁} : program-create-returns-goal {𝓁}
+program-create-returns known derive answers is =
+    let ix = known.args.data.now in
+    let now = known.args.now in
+    let circle = known.element-accounts.value in
+    let collateral = known.element-accounts-2.value in
+    let cash = known.element-accounts-3.value in
+    let admin = known.element-accounts-4.value in
+    let (owned, size, old) = known.requires.circle _ known.element-accounts.is in
+    let long : length ix ≡ 106 = grind_qf (known.check-2.ensures.ok known.in_ok-check-2.is) in
+    let pool = known.read_new_pool.result in
+    let blank : (0 < circle.lamports) × (field 8 0 circle.«data».now ≡ 0) =
+      elim known.after-if-lamports.branch [
+        | inl way ↦ (way.if-lamports.is, subst (λ xs. field 8 0 xs ≡ 0) old (sym way.read_u64.ensures.value ∙ way.if-read_u64-eq0.is))
+        | inr way ↦ absurd (grind_qf (known.check-4.ensures.ok known.in_ok-check-4.is, way.value-is))
+      ] in
+    let fine : ValidListing (asked-listing ix) × ValidPool (asked-pool now ix) =
+      elim known.after-if-valid.branch [
+        | inl way ↦
+          (subst ValidListing (plain_listing no-quote known.read_listing.result ∙ known.read_listing.ensures.value no-quote) (known.valid.ensures.value (specs.outside no-quote) way.if-valid.is),
+            subst ValidPool (plain no-quote pool ∙ known.read_new_pool.ensures.value no-quote) (way.valid-then-sound.ensures.value (specs.outside no-quote) way.if-valid-then-sound.is))
+        | inr way ↦ absurd (grind_qf (known.check-6.ensures.ok known.in_ok-check-6.is, way.value-is))
+      ] in
+    let start : specs.count pool ≡ nothing-yet now =
+      ap (λ (b : Pool). record {
+          cash = b.cash; performing = b.performing; flagged = b.flagged; lost = b.lost; index = b.index; shares = b.shares;
+          time = b.lastTime; reserve = b.reserve; room = b.room;
+        }) (known.read_new_pool.ensures.value no-quote) in
+    let bump : known.element-data.value ≡ field 1 105 ix = sym (byte_in 105 known.element-data.value ix known.element-data.is) in
+    let h : Head = record {
+      owner = admin.key.now; collateral-vault = collateral.key.now; cash-vault = cash.key.now; bump = field 1 105 ix; count = 0;
+      listing = asked-listing ix; pool = asked-pool now ix;
+    } in
+    let one = then_write (with-settings ix) known.write_first.ensures.value known.write_settings.ensures.value refl in
+    let two = then_write (specs.saved 0 pool) one known.write_counts.ensures.value refl in
+    let R : Rewrites known.args.raw.new h (seat-in known.borrow-write_first.new) =
+      rw known.end-raw
+        (then_write (with-quotes no-quote no-quote) two known.write_quotes.ensures.value
+          (λ i. record h { bump = bump i; pool = pool-at 1 ix no-quote (start i) })) in
+    record {
+      code = known.requires.unnamed-1.2;
+      book = specs.view circle;
+      there = seen known.args.accounts.now 0 known.element-accounts.is;
+      owned = owned;
+      size = size;
+      blank = blank.1;
+      signs = known.check-3.ensures.ok known.in_ok-check-3.is;
+      funded = blank.0;
+      admin = specs.view admin;
+      admin-there = seen known.args.accounts.now 1 known.element-accounts-4.is;
+      admin-signs = known.requires.signed _ known.element-accounts-4.is;
+      authority = known.in-Some.field-0;
+      derives = answers _ _ (seen known.args.accounts.now 0 known.element-accounts.is) known.in-Some.is;
+      collateral = specs.view collateral;
+      collateral-there = seen known.args.accounts.now 2 known.element-accounts-2.is;
+      collateral-mint = _;
+      collateral-sealed = known.check_vault.ensures.value known.in_ok-check_vault.is;
+      cash = specs.view cash;
+      cash-there = seen known.args.accounts.now 3 known.element-accounts-3.is;
+      cash-mint = _;
+      cash-sealed = known.check_vault-2.ensures.value known.in_ok-check_vault-2.is;
+      apart = λ same. absurd (grind_qf (known.same_key.ensures.value.1 same, known.check-5.ensures.ok known.in_ok-check-5.is));
+      listing = fine.0;
+      pool = fine.1;
+      new = known.args.raw.new;
+      writes = record { there = refl; alone = only_first _; long = R.long; tag = R.tag };
+      head = R.head;
+      first = refl;
+      second = refl;
+    }
+
+pub program-run-create-requires-clause-circle {𝓁} : program-run-create-requires-clause-circle-goal {𝓁}
+program-run-create-requires-clause-circle known v at =
+    let same : known.element-accounts.value ≡ v = some_injective (sym known.element-accounts.is ∙ at) in
+    let (owner, size) : (known.element-accounts.value.owner.now ≡ known.args.program.now) × (length known.element-accounts.value.«data».now ≡ 1384) =
+      elim known.after-if-same_key.branch [
+        | inl way ↦ (known.same_key.ensures.value.0 way.if-same_key.is, sym way.len-then-same_key.ensures.value ∙ way.if-len-eq1384.is)
+        | inr way ↦ absurd (grind_qf (known.check-3.ensures.ok known.in_ok-check-3.is, way.value-is))
+      ] in
+    subst (λ (v : view-View). (v.owner.now ≡ known.args.program.now) × (length v.«data».now ≡ 1384) × (known.borrow-write.new ≡ v.«data».now)) same
+      (owner, size, known.write.ensures.value ∙ overlay_whole _ _ (size ∙ sym known.requires))
+
+pub program-run-returns {𝓁} : program-run-returns-goal {𝓁}
+program-run-returns known derive t answers is =
+    let ix = known.args.data.now in
+    let circle = known.element-accounts.value in
+    let book = circle.«data».now in
+    let who = known.element-accounts-2.value in
+    let new = known.args.new.new in
+    let (owner, size) : (circle.owner.now ≡ known.args.program.now) × (length book ≡ 1384) =
+      elim known.after-if-same_key.branch [
+        | inl way ↦ (known.same_key.ensures.value.0 way.if-same_key.is, sym way.len-then-same_key.ensures.value ∙ way.if-len-eq1384.is)
+        | inr way ↦ absurd (grind_qf (known.check-3.ensures.ok known.in_ok-check-3.is, way.value-is))
+      ] in
+    let copy : known.borrow-write.new ≡ book = known.write.ensures.value ∙ overlay_whole _ _ (size ∙ sym known.requires) in
+    let flow = known.in_ok-flow.field-0 in
+    let D : specs.Did known.args.now ix who.key.now book new flow =
+      subst (λ xs. specs.Did known.args.now ix who.key.now xs new flow) copy (rw known.end-new (known.turn-flow.ensures.value flow known.in_ok-flow.is)) in
+    let (moves, genuine) = known.transfer.ensures.value t new is in
+    record {
+      genuine = genuine;
+      does = works (record {
+        book = specs.view circle;
+        there = seen known.args.accounts.now 0 known.element-accounts.is;
+        own = record {
+          owned = owner;
+          size = size;
+          tag = subst (λ xs. field 8 0 xs ≡ 111516199315811) copy (grind_qf (known.read_u64.ensures.value, known.check-5.ensures.ok known.in_ok-check-5.is));
+        };
+        sound = D.sound;
+        who = specs.view who;
+        who-there = seen known.args.accounts.now 1 known.element-accounts-2.is;
+        signs = known.check-4.ensures.ok known.in_ok-check-4.is;
+        after = D.after;
+        seats = D.seats;
+        money = specs.money (head-in book) flow;
+        turn = D.turn;
+        new = new;
+        writes = record { there = refl; alone = only_first _; long = D.wrote.long; tag = D.wrote.tag };
+        head = D.wrote.head;
+        seated = D.wrote.seated;
+        moves = moves;
+        second = refl;
+      });
+    }

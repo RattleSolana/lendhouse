@@ -1,0 +1,190 @@
+-- What a circle counts of each kind of token changes by just what its transfer moves.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Lists use some_injective
+from lendhouse.Local use Collateral, Loan
+from lendhouse.Ops use guard_spec
+from lendhouse.Spec use Listing, Payment, Pool, accruePool
+from lendhouse.Standing use
+    Standing, Trade, collect, local-borrow, local-deposit, local-liquidate, local-mark, local-redeem, local-reflag, local-repay,
+    local-settle, local-supply, local-wants, local-write-off
+from solana.Chain use Key
+
+from minimal.Book use
+    Head, Seat, accrued-if, first-pool, no-loan, none-held, none-owed, one-of-each, owes, portfolio-of, shown
+from minimal.Shapes use given, puts
+from minimal.Turns use
+    Money, Turn, amount, asker, borrows, brings, deposits, gives, joins, liquidates, marks, prices, redeems, repays, resets,
+    stays, supplies, withdraws
+
+supplied : (b : Pool) (a least : ℕ) {b' : Pool} {minted : ℕ}
+    → local-supply b a least ≡ some (b', minted)
+    → b'.cash ≡ b.cash + a
+unfolding local-supply
+supplied b a least h = ap (λ (x : Pool × ℕ). x.0.cash) (sym (some_injective (guard_spec _ h).1))
+
+redeemed : (b : Pool) (staked n least : ℕ) {b' : Pool} {out : ℕ}
+    → local-redeem b staked n least ≡ some (b', out)
+    → b'.cash ≡ b.cash - out
+unfolding local-redeem
+redeemed b staked n least {b'} {out} h =
+    let is = some_injective (guard_spec _ h).1 in
+    ap (λ (x : Pool × ℕ). x.0.cash) (sym is) ∙ ap (λ (x : Pool × ℕ). b.cash - x.1) is
+
+deposited : (s : Seat) (l : Listing) (a : ℕ) {p : lendhouse.Spec.Portfolio} {l' : Listing}
+    → local-deposit (portfolio-of s) l 0 0 a ≡ some (p, l')
+    → l'.total ≡ l.total + a
+unfolding local-deposit
+deposited s l a h =
+    ap (λ (x : lendhouse.Spec.Portfolio × Listing). x.1.total)
+      (sym (some_injective (guard_spec _ (given (puts s.held a none-held refl) h)).1))
+
+collected : (flag : Bool) (r : Payment) (b : Pool) → (collect flag r b).cash ≡ b.cash + r.cost
+collected true r b = refl
+collected false r b = refl
+
+repaid : (s : Seat) (b : Pool) (limit : ℕ) {p : lendhouse.Spec.Portfolio} {b' : Pool} {cost : ℕ}
+    → local-repay (portfolio-of s) b 0 limit ≡ some ((p, b'), cost)
+    → b'.cash ≡ b.cash + cost
+unfolding local-repay
+repaid s b limit h =
+    let is = some_injective (guard_spec _ h).1 in
+    ap (λ (x : (lendhouse.Spec.Portfolio × Pool) × ℕ). x.0.1.cash) (sym is) ∙ collected s.flag _ b
+      ∙ ap (λ (x : (lendhouse.Spec.Portfolio × Pool) × ℕ). b.cash + x.1) is
+
+borrowed : (now : ℕ) (l : Listing) (b : Pool) (s : Seat) (amount : ℕ) {a : Standing} (old : Pool)
+    → local-borrow (shown now l b s) 0 0 amount ≡ some a
+    → (first-pool a old).cash ≡ b.cash - amount
+unfolding shown local-borrow
+borrowed now l b s amount old h =
+    ap (λ a. (first-pool a old).cash)
+      (sym (some_injective (guard_spec _ (given (puts s.debt _ none-owed refl) h)).1))
+
+-- That the pool of the only debt has so much cash
+record Has (old : Pool) (n : ℕ) (a : Standing) : Type 0 where
+  has : (first-pool a old).cash ≡ n
+
+reflagged : (held debt : ℕ) (from to : Bool) (cs : List Collateral) (l : Loan) (old : Pool)
+    → (first-pool (local-reflag (record { portfolio = one-of-each held debt from; collateral = cs; loans = [ l, no-loan, no-loan, no-loan ] }) to) old).cash
+      ≡ l.pool.cash
+unfolding local-reflag
+reflagged held debt true true cs l old = refl
+reflagged held debt false false cs l old = refl
+reflagged held debt true false cs l old = moved (eqb debt 0)
+  where
+    moved : (c : Bool) → (cond c l (lendhouse.Standing.with-pool (lendhouse.Standing.move true false debt) l)).pool.cash ≡ l.pool.cash
+    moved true = refl
+    moved false = refl
+reflagged held debt false true cs l old = moved (eqb debt 0)
+  where
+    moved : (c : Bool) → (cond c l (lendhouse.Standing.with-pool (lendhouse.Standing.move false true debt) l)).pool.cash ≡ l.pool.cash
+    moved true = refl
+    moved false = refl
+
+settled : (held debt : ℕ) (flag : Bool) (cs : List Collateral) (l : Loan) (old : Pool)
+    → Has old l.pool.cash
+      (local-settle (record { portfolio = one-of-each held debt flag; collateral = cs; loans = [ l, no-loan, no-loan, no-loan ] }))
+unfolding local-reflag
+settled held debt flag cs l old = record { has = go (eqb held 0 && true) }
+  where
+    a : Standing
+    a = record { portfolio = one-of-each held debt flag; collateral = cs; loans = [ l, no-loan, no-loan, no-loan ] }
+
+    down : (c : Bool) → (first-pool (local-write-off a) old).cash ≡ l.pool.cash
+    down _ = written (eqb debt 0) flag
+      where
+        written : (c flag : Bool)
+            → (cond c l (lendhouse.Standing.with-pool (lendhouse.Spec.writeDown flag debt) l)).pool.cash ≡ l.pool.cash
+        written true _ = refl
+        written false true = refl
+        written false false = refl
+
+    go : (c : Bool) → (first-pool (cond c (local-write-off a) (local-reflag a (local-wants a))) old).cash ≡ l.pool.cash
+    go true = down true
+    go false = reflagged held debt flag (local-wants a) cs l old
+
+liquidated : (now : ℕ) (l : Listing) (b : Pool) (s : Seat) (limit least : ℕ) {a : Standing} {t : Trade} (old : Pool)
+    → local-liquidate (shown now l b s) 0 0 limit least ≡ some (a, t)
+    → (first-pool a old).cash ≡ b.cash + t.cost
+unfolding shown local-liquidate
+liquidated now l b s limit least {a = a} old h =
+    let is = some_injective (guard_spec _ (guard_spec _ h).1).1 in
+    let H : Has old _ a = subst (Has old _) (ap (λ (x : Standing × Trade). x.0) is) (settled _ _ s.flag _ _ old) in
+    H.has ∙ collected s.flag _ b ∙ ap (λ (x : Standing × Trade). b.cash + x.1.cost) is
+
+marked : (now : ℕ) (l : Listing) (b : Pool) (s : Seat) (to : Bool) {a : Standing} (old : Pool)
+    → local-mark (shown now l b s) to ≡ some a
+    → (first-pool a old).cash ≡ b.cash
+unfolding shown local-mark
+marked now l b s to old h =
+    ap (λ a. (first-pool a old).cash) (sym (some_injective (guard_spec _ h).1)) ∙ reflagged s.held s.debt s.flag to _ _ old
+
+accrued_cash : (c : Bool) (now : ℕ) (b : Pool) → (accrued-if c now b).cash ≡ b.cash
+accrued_cash true now b = refl
+accrued_cash false now b = refl
+
+-- How the two amounts go from one head to the next, by what moves
+abbrev pub Counted : (h h' : Head) → Money → Type 0
+Counted h h' stays = (h'.listing.total ≡ h.listing.total) × (h'.pool.cash ≡ h.pool.cash)
+Counted h h' (brings key n) =
+    ((key ≡ h.collateral-vault) × (h'.listing.total ≡ h.listing.total + n) × (h'.pool.cash ≡ h.pool.cash))
+    ⊎ ((key ≡ h.cash-vault) × (h'.listing.total ≡ h.listing.total) × (h'.pool.cash ≡ h.pool.cash + n))
+Counted h h' (gives key n) =
+    ((key ≡ h.collateral-vault) × (h'.listing.total ≡ h.listing.total - n) × (h'.pool.cash ≡ h.pool.cash))
+    ⊎ ((key ≡ h.cash-vault) × (h'.listing.total ≡ h.listing.total) × (h'.pool.cash ≡ h.pool.cash - n))
+
+-- And the rest of the head, but for the settings, never changes.
+pub record Stable (h h' : Head) : Type 0 where
+  pub owner : h'.owner ≡ h.owner
+  pub collateral-vault : h'.collateral-vault ≡ h.collateral-vault
+  pub cash-vault : h'.cash-vault ≡ h.cash-vault
+  pub bump : h'.bump ≡ h.bump
+  pub count : h.count ≤ h'.count
+  pub few : h.count ≤ 16 → h'.count ≤ 16
+
+steady : {h h' : Head}
+    → h'.owner ≡ h.owner
+    → h'.collateral-vault ≡ h.collateral-vault
+    → h'.cash-vault ≡ h.cash-vault
+    → h'.bump ≡ h.bump
+    → h'.count ≡ h.count
+    → Stable h h'
+steady o c u b n = record {
+  owner = o; collateral-vault = c; cash-vault = u; bump = b; count = omega n; few = λ le. omega (n, le);
+}
+
+pub turn_counted : {now : ℕ} {ix : List ℕ} {h : Head} {seats : ℕ → Seat} {who : Key} {h' : Head} {seats' : ℕ → Seat}
+    {m : Money}
+    → Turn now ix h seats who h' seats' m
+    → Counted h h' m × Stable h h'
+turn_counted (resets _ _ _ _ _) = ((refl, refl), steady refl refl refl refl refl)
+turn_counted (prices _ _ _) = ((refl, refl), steady refl refl refl refl refl)
+turn_counted {h = h} (joins _ room) =
+    ((refl, refl), record { owner = refl; collateral-vault = refl; cash-vault = refl; bump = refl; count = omega; few = λ _. omega room })
+turn_counted {now} {ix} {h} (supplies minted b _ _ run) =
+    (inr (refl, refl, supplied (accruePool now h.pool) _ _ run), steady refl refl refl refl refl)
+turn_counted {now} {ix} {h} (redeems atoms b _ _ run) =
+    (inr (refl, refl, redeemed (accruePool now h.pool) _ _ _ run), steady refl refl refl refl refl)
+turn_counted {ix = ix} {h} {seats} (deposits l s' _ _ run _) =
+    (inl (refl, deposited (asker ix seats) h.listing _ run, refl), steady refl refl refl refl refl)
+turn_counted {now} {ix} {h} {seats} (withdraws a s' _ _ run _ _) =
+    (inl (refl, refl, accrued_cash (owes (asker ix seats)) now h.pool), steady refl refl refl refl refl)
+turn_counted {now} {ix} {h} {seats} (borrows a b s' _ _ run _ is _) =
+    (inr (refl, refl, ap (λ (b : Pool). b.cash) is ∙ borrowed now h.listing (accruePool now h.pool) (asker ix seats) _ h.pool run),
+      steady refl refl refl refl refl)
+turn_counted {now} {ix} {h} {seats} (repays cost b s' _ _ run _) =
+    (inr (refl, refl, repaid (asker ix seats) (accruePool now h.pool) _ run), steady refl refl refl refl refl)
+turn_counted {now} {ix} {h} {seats} (liquidates a t b l left got _ _ _ _ run fits _ is _ back _) =
+    let total = deposited (asker ix seats) (record h.listing { total = h.listing.total - t.seized; vault = h.listing.vault - t.seized }) t.seized back in
+    (inr (refl, omega (total, fits),
+        ap (λ (b : Pool). b.cash) is ∙ liquidated now h.listing (accruePool now h.pool) (seats (minimal.Turns.other ix)) _ _ h.pool run),
+      steady refl refl refl refl refl)
+turn_counted {now} {ix} {h} {seats} (marks to a b s' _ _ run _ is _) =
+    let same = marked now h.listing (accrued-if (owes (asker ix seats)) now h.pool) (asker ix seats) to h.pool run in
+    ((refl, ap (λ (b : Pool). b.cash) is ∙ same ∙ accrued_cash (owes (asker ix seats)) now h.pool), steady refl refl refl refl refl)

@@ -1,0 +1,231 @@
+-- The main routine: each part gets what it relies on, and together they do what the model says.
+from RattleGenerated.Prelude use ThisTarget
+mod Main ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.minimal.specs as circle
+use Rattle.minimal_solana.crate.needs
+from Rattle.minimal_solana.crate.proofs.Whole use Told, did, finishes
+from Rattle.minimal_solana.specs use Did, answered, asks_address, creates, finish
+from Rattle.onchain.specs.Calls use AllFine, CREATE, create_words
+from Rattle.onchain.specs.Facts use first_field, ok_same
+from Rattle.onchain.specs.Input use Head, count, entry, heads, there
+from Rattle.onchain.specs.Shown use based_take, shown, shown_there
+from Rattle.onchain.specs.Steps use Leads, asking, puts
+from Rattle.onchain.specs.Stories use as_told, at_rest, so, then
+from Rattle.onchain.specs.World use HEAP, number, read
+from Rattle.onchain.types use input-Head
+from Rattle.std.specs.Lemmas.Claims use only_own
+from RattleGenerated.Prelude use None, Option, Some, inl, inr
+from native.Bool use eqb
+from native.List use get_elem?, length, length-take_of_le, take
+from solana.Bytes use field
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The address
+
+pub authority-vault_authority-requires {𝓁} : needs.authority-vault_authority-requires-goal {𝓁}
+authority-vault_authority-requires known =
+    let (based, _, program) = known.requires.plain in
+    let (above, below, _) = based 0 known.element-heads.value known.element-heads.is in
+    record { plain = ((omega only above, omega only below), program); io = known.requires.io }
+
+pub authority-overflow_add-result {𝓁} : needs.authority-overflow_add-result-goal {𝓁}
+authority-overflow_add-result known =
+    let (based, _, _) = known.requires.plain in
+    let (_, below, _) = based 0 known.element-heads.value known.element-heads.is in
+    omega (below, known.wide_words.address_space)
+
+pub authority-returns {𝓁} : needs.authority-returns-goal {𝓁}
+authority-returns known =
+    let hs = known.args.heads.now in
+    let ix = known.args.data.now in
+    let after = known.after-if-len-eq106 in
+    let is : Option (List ℕ) → Type 0 = λ k.
+      Leads known.io.old after.io (asks_address (map shown hs) ix known.args.program)
+        (λ answers s. circle.maybe (λ (k : List ℕ). k) k ≡ answered ix answers s) in
+    elim after.branch [
+      | inl way ↦
+        let h = way.element-heads.value in
+        let b = way.element-data-2.value in
+        let creating : creates ix ≡ true =
+          rw (sym known.len.ensures.value ∙ way.if-len-eq106.is, first_field ix 0 _ way.element-data.is ∙ way.if-data-eq0.is) refl in
+        let bumped : field 1 105 ix ≡ b = first_field ix 105 b way.element-data-2.is in
+        let first = shown_there hs 0 h way.element-heads.is in
+        rw way.io-is record {
+          plain = tt;
+          io = (way.vault_authority.ensures.io.0, λ k result.
+            let got : Some way.in_ok-vault_authority.field-0 ≡ k = ok_same (sym way.value-is ∙ result) in
+            subst
+              (λ (k : Option (List ℕ)).
+                Leads known.io.old way.vault_authority.io (asks_address (map shown hs) ix known.args.program)
+                  (λ answers s. circle.maybe (λ (k : List ℕ). k) k ≡ answered ix answers s))
+              got
+              (subst
+                (λ next. Leads known.io.old way.vault_authority.io next
+                  (λ answers s. some way.in_ok-vault_authority.field-0 ≡ answered ix answers s))
+                (λ i answers s.
+                  cond (sym creating i)
+                    (asking CREATE (create_words ((sym first i).place.start + 8) known.args.program (sym bumped i)) answers s) s)
+                (so (way.vault_authority.ensures.io.1 _ way.in_ok-vault_authority.is) λ answers s told.
+                  ap some told ∙ λ i. cond (sym creating i) (some (read (answers (length s.asked)) 32 (HEAP + 96))) none)));
+        }
+      | inr way ↦
+        let creating : creates ix ≡ false =
+          elim way.not-then-len-eq106.branch [
+            | inl other ↦ grind_qf (known.len.ensures.value, other.if-len-eq106.is)
+            | inr other ↦ grind_qf (first_field ix 0 _ other.element-data.is, other.if-data-eq0.is)
+          ] in
+        rw way.io-is record {
+          plain = tt;
+          io = (known.requires.io, λ k result.
+            let got : None ≡ k = ok_same (sym way.value-is ∙ result) in
+            subst
+              (λ (k : Option (List ℕ)).
+                Leads known.io.old known.io.old (asks_address (map shown hs) ix known.args.program)
+                  (λ answers s. circle.maybe (λ (k : List ℕ). k) k ≡ answered ix answers s))
+              got
+              (subst
+                (λ next. Leads known.io.old known.io.old next (λ answers s. none ≡ answered ix answers s))
+                (λ i answers s.
+                  cond (sym creating i)
+                    (asking CREATE (create_words ((there (map shown hs) 0).place.start + 8) known.args.program (field 1 105 ix)) answers s) s)
+                (so at_rest λ answers s _. λ i. cond (sym creating i) (some (read (answers (length s.asked)) 32 (HEAP + 96))) none)));
+        }
+    ]
+
+-- ---- The whole
+
+pub process-contents-requires {𝓁} : needs.process-contents-requires-goal {𝓁}
+unfolding native.List.replicate
+process-contents-requires known =
+    let (few, _, _, placed, _) = known.heads-count.ensures.io.1 _ known.in_ok-count.is in
+    let based = based_take known.index-heads.result.now known.borrow-heads.new _ known.index-heads.ensures.value placed in
+    record {
+      plain = record {
+        unnamed-1 =
+          let long = ap length known.index-heads.ensures.value ∙ length-take_of_le _ known.borrow-heads.new few in
+          omega (long, few, known.heads-count.ensures.plain.value);
+        placed = λ i h at. (based i h at).0;
+        low = λ i h at. omega only ((based i h at).1);
+      };
+      io = known.heads-count.ensures.io.0;
+    }
+
+pub process-authority-authority-requires {𝓁} : needs.process-authority-authority-requires-goal {𝓁}
+unfolding native.List.replicate
+process-authority-authority-requires known =
+    let (few, above, below, placed, _) = known.heads-count.ensures.io.1 _ known.in_ok-count.is in
+    let short = known.instruction-long.ensures.plain.unnamed-2 _ known.in_ok-long.is in
+    let long = ap length known.index-heads.ensures.value ∙ length-take_of_le _ known.borrow-heads.new few in
+    record {
+      plain =
+        (based_take known.index-heads.result.now known.borrow-heads.new _ known.index-heads.ensures.value placed,
+          omega (long, known.if-count-eq0.is),
+          (omega only above, omega (below, short)));
+      io = known.clock-now.ensures.io.0;
+    }
+
+pub process-transfer-requires {𝓁} : needs.process-transfer-requires-goal {𝓁}
+process-transfer-requires known =
+    let (_, _, _, placed, _) = known.heads-count.ensures.io.1 _ known.in_ok-count.is in
+    record {
+      plain = based_take known.index-heads.result.now known.borrow-heads.new _ known.index-heads.ensures.value placed;
+      io = known.authority-authority.ensures.io.0;
+    }
+
+pub process-overflow_add-result {𝓁} : needs.process-overflow_add-result-goal {𝓁}
+process-overflow_add-result known =
+    let (_, _, _, placed, _) = known.heads-count.ensures.io.1 _ known.in_ok-count.is in
+    let (_, below, _) =
+      based_take known.index-heads.result.now known.borrow-heads.new _ known.index-heads.ensures.value placed 0
+        known.element-heads.value known.element-heads.is in
+    omega (below, known.wide_words.address_space)
+
+pub process-write-requires {𝓁} : needs.process-write-requires-goal {𝓁}
+process-write-requires known =
+    let (_, _, _, placed, _) = known.heads-count.ensures.io.1 _ known.in_ok-count.is in
+    let (above, _, _) =
+      based_take known.index-heads.result.now known.borrow-heads.new _ known.index-heads.ensures.value placed 0
+        known.element-heads.value known.element-heads.is in
+    record { plain = omega only above; io = known.transfer.ensures.io.0 }
+
+pub process-returns {𝓁} : needs.process-returns-goal {𝓁}
+unfolding native.List.replicate
+process-returns known =
+    let (few, above, below, placed, read_heads) = known.heads-count.ensures.io.1 _ known.in_ok-count.is in
+    let hs = known.index-heads.result.now in
+    let long : length hs ≡ known.in_ok-count.field-0.0 =
+      ap length known.index-heads.ensures.value ∙ length-take_of_le _ known.borrow-heads.new few in
+    let short = known.instruction-long.ensures.plain.unnamed-2 _ known.in_ok-long.is in
+    let new = known.borrow-run.new in
+    let accts = known.index.result.now in
+    let moved = known.in_ok-moved.field-0 in
+    let at = known.in_ok-count.field-0.1 + 8 + known.in_ok-long.field-0 in
+    let e = circle.effects moved new in
+    let first = shown_there hs 0 known.element-heads.value known.element-heads.is in
+    record {
+      plain = tt;
+      io = (known.write.ensures.io.0, λ _.
+        let went =
+          then
+            (then
+              (then
+                (then
+                  (then (then read_heads (known.contents.ensures.io.1 known.in_ok-contents.is))
+                    (known.instruction-long.ensures.io.1 _ known.in_ok-long.is))
+                  (known.clock-now.ensures.io.1 _ known.in_ok-now.is))
+                (known.authority-authority.ensures.io.1 _ known.in_ok-authority.is))
+              (known.transfer.ensures.io.1 known.in_ok-transfer.is))
+            (subst
+              (λ (h : Head). Leads known.transfer.io known.write.io (puts (h.place.start + 88) new) Rattle.onchain.specs.Steps.Always)
+              (sym first) known.write.ensures.io.1) in
+        let told =
+          so {U = Told hs known.index-data.result.now known.borrow-instruction-2.new at known.in_ok-now.field-0.1
+            known.in_ok-authority.field-0 accts moved}
+            went λ answers s said.
+              let ((((((of_heads, of_contents), of_instruction), of_clock), of_address), of_transfer), _) = said in
+              let w = s.world in
+              let (counted, at, are_heads) = of_heads in
+              let (is_long, is_ix, is_key) = of_instruction in
+              let (_, time, _) = of_clock in
+              let is_entry : known.in_ok-count.field-0.1 ≡ entry w (count w) = at ∙ ap (entry w) counted in
+              let long_there : known.in_ok-long.field-0 ≡ number w (entry w (count w)) = is_long ∙ ap (number w) is_entry in
+              record {
+                counted = long ∙ counted;
+                heads = ap (map shown) known.index-heads.ensures.value ∙ are_heads ∙ ap (heads w) (sym long);
+                is_ix = known.index-data.ensures.value ∙ is_ix ∙ λ i. read w (long_there i) (is_entry i + 8);
+                is_at = λ i. is_entry i + 8 + long_there i;
+                is_key = is_key;
+                views =
+                  ap circle.views (known.index.ensures.value ∙ ap (λ n. take n known.views-accounts.result) (sym long))
+                    ∙ known.views-accounts.ensures.value w of_contents;
+                time = time;
+                answer = of_address;
+                based = based_take hs known.borrow-heads.new _ known.index-heads.ensures.value placed;
+                reached = (omega only above, omega (below, short));
+                first = of_transfer;
+              } in
+        (e,
+          subst (λ old. Leads old known.write.io (finish e) (Did e)) (sym known.requires.io)
+            (so (as_told told λ answers s it. finishes it new (omega (long, known.if-count-eq0.is))) λ answers s it.
+              did it new λ derive hears. known.run-moved.ensures.value derive moved hears known.in_ok-moved.is)));
+    }
+
+pub main-returns {𝓁} : needs.main-returns-goal {𝓁}
+main-returns known _ ends =
+    record {
+      plain = tt;
+      io = λ good. elim known.match-process.branch [
+        | inl way ↦
+          let (e, leads) = known.process.ensures.io.1 way.in-Ok.is in
+          (e, subst (λ calls. Leads [] calls (finish e) (Did e)) (sym (only_own ends)) leads)
+        | inr way ↦ elim way.after-if-code.branch [
+          | inl code ↦ absurd (omega (good, way.value-is, code.value-is, code.if-code.is))
+          | inr other ↦ absurd (omega (good, way.value-is, other.value-is))
+        ]
+      ];
+    }

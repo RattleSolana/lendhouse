@@ -1,0 +1,168 @@
+-- One run of the program as one step of the model: what it did is accepted, and is what became of the chain.
+
+from Keeps.Accounts use Given, Left, Quiet
+from Keeps.Acting use seen
+use Keeps.Acting as acting
+from Keeps.Chain use shown_of
+from Keeps.Memory use AllStand, quietly, read_length, read_same, sending, stands, there_is
+from Keeps.Paying use Behaving, before_that, last_call
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.minimal_solana.specs use
+    Agrees, Did, TOKENS, asked_first, asks_address, asks_first, creates, finish, paid_first
+from Rattle.onchain.specs.Calls use CLOCK, CREATE, IsAddress, clock_words, create_words, joined
+from Rattle.onchain.specs.Input use
+    Head, accounts, instruction, program, program_at, size_to, there, view_to, views_to
+from Rattle.onchain.specs.Steps use Answers, asking
+from Rattle.onchain.specs.World use HEAP, INPUT, State, World, begin, number, put, read
+from SolanaMachine.Machine use outside
+from lendhouse.Lists use map_there
+from minimal.Accounts use Accepted, Circle, History
+from minimal.Book use SIZE, head-in
+from minimal.Signing use circle_stands, fair, fills, once
+from minimal.Stands use Stands
+from native.List use get_elem?, length
+from solana.Bytes use field
+from solana.Chain use Chain, Derivation, Key, TOKEN, View
+from solana.Transfer use Effects, Executed
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What the program is told before it decides: the time, and for a new circle the address of its vaults' authority
+
+pub record Asked_first (id : Key) (derive : Derivation) (now : ℕ) (hs : List Head) (ix : List ℕ) (at : ℕ) (w : World)
+    (answers : Answers) : Type 0 where
+  pub quiet : Quiet w (asks_first hs ix at answers (begin w)).world
+  pub time : number (answers 0) (HEAP + 72) ≡ now
+  pub derived : (of : Key)
+      → creates ix ≡ true
+      → read w 32 ((there hs 0).place.start + 8) ≡ of
+      → derive of (field 1 105 ix) ≡ some (read (answers 1) 32 (HEAP + 96))
+
+first_calls : {id : Key} {derive : Derivation} {now : ℕ} (hs : List Head) (ix : List ℕ) (at : ℕ) (w : World)
+    (answers : Answers)
+    → IsAddress at
+    → read w 32 at ≡ id
+    → IsAddress ((there hs 0).place.start + 8)
+    → Behaving id derive now w answers (asks_first hs ix at answers (begin w)).asked
+    → Asked_first id derive now hs ix at w answers
+first_calls {id} {derive} {now} hs ix at w answers at_in is_id book_in all =
+    let (quiet, time, derived) = go (creates ix) all in
+    record { quiet = quiet; time = time; derived = derived }
+  where
+    s0 : State
+    s0 = begin w
+
+    s1 : State
+    s1 = asking CLOCK clock_words answers s0
+
+    words : List (List ℕ)
+    words = create_words ((there hs 0).place.start + 8) at (field 1 105 ix)
+
+    one : Behaving id derive now w answers s1.asked → Quiet w s1.world × (number (answers 0) (HEAP + 72) ≡ now)
+    one all =
+        let (clock, _) = last_call CLOCK clock_words s0 all in
+        let (time, quiet) = clock.clock refl refl in
+        (quietly (sending (joined clock_words) w omega) quiet, time)
+
+    go : (c : Bool)
+        → Behaving id derive now w answers (cond c (asking CREATE words answers s1) s1).asked
+        → Quiet w (cond c (asking CREATE words answers s1) s1).world
+          × (number (answers 0) (HEAP + 72) ≡ now)
+          × ((of : Key)
+            → c ≡ true
+            → read w 32 ((there hs 0).place.start + 8) ≡ of
+            → derive of (field 1 105 ix) ≡ some (read (answers 1) 32 (HEAP + 96)))
+    go false all = let (quiet, time) = one all in (quiet, time, λ of no. absurd (grind_qf no))
+    go true all =
+        let (made, rest) = last_call CREATE words s1 all in
+        let (quiet, time) = one rest in
+        let sent = quietly quiet (sending (joined words) s1.world omega) in
+        let same : (n a : ℕ) → INPUT ≤ a → read (put HEAP (joined words) s1.world) n a ≡ read w n a =
+          λ n a above. read_same {w = w} {w' = put HEAP (joined words) s1.world} n a (λ b low _. sent b (omega only (low, above))) in
+        let (derived, after) =
+          made.derives ((there hs 0).place.start + 8) at (field 1 105 ix) refl book_in at_in refl (same 32 at at_in.0 ∙ is_id) in
+        (quietly sent after, time,
+          λ of _ is. ap (λ of. derive of (field 1 105 ix)) (sym is ∙ sym (same 32 _ book_in.0)) ∙ derived)
+
+-- ---- The run
+
+mod _ {id : Key} {derive : Derivation} {now : ℕ} {S S' : Chain} {w last : World} {e : Effects} {answers : Answers}
+    (other : id ≡ TOKEN → ⊥) (G : Given id S w) (D : Did e answers (begin w))
+    (behaves : Behaving id derive now w answers (finish e answers (begin w)).asked)
+    (leaves : (address : ℕ) → outside ≤ address → last address ≡ (finish e answers (begin w)).world address)
+    (Z : Left S S' w last)
+    (H : History id TOKEN derive now (shown_of S)) where
+  abbrev hs : List Head
+  hs = accounts w
+
+  abbrev ix : List ℕ
+  ix = instruction w
+
+  abbrev vs : List View
+  vs = views_to SIZE w
+
+  all : AllStand w
+  all i h at = stands i h at (D.placed i h at).0
+
+  abbrev s0 : State
+  s0 = begin w
+
+  abbrev s1 : State
+  s1 = asked_first answers s0
+
+  abbrev s2 : State
+  s2 = paid_first e answers s0
+
+  book_in : IsAddress ((there hs 0).place.start + 8)
+  book_in = go (get_elem? hs 0) refl
+    where
+      nowhere : (hs : List Head) → get_elem? hs 0 ≡ none → there hs 0 ≡ there [] 0
+      nowhere [] at = refl
+      nowhere (x std.List.∷ hs) at = absurd (grind_qf at)
+
+      go : (o : Option Head) → get_elem? hs 0 ≡ o → IsAddress ((there hs 0).place.start + 8)
+      go none at = let is = ap (λ (h : Head). h.place.start) (nowhere hs at) in (omega only is, omega only is)
+      go (some h) at =
+          let is = ap (λ (h : Head). h.place.start) (there_is hs 0 h at) in
+          let (above, below, _) = D.placed 0 h at in
+          (omega only (is, above), omega only (is, below))
+
+  -- What a call does is assumed of all of them together, so this goes from the last back to the first.
+  start : Asked_first id derive now hs ix (program_at w) w answers
+  start =
+      first_calls hs ix (program_at w) w answers D.reached G.runs book_in
+        (before_that hs e.first TOKENS s1 (before_that hs e.second TOKENS s2 behaves))
+
+  -- ---- The model accepts it.
+
+  agrees : Agrees derive hs ix answers s0
+  agrees h at creating =
+      start.derived h.key creating
+        (ap (λ (h : Head). read w 32 (h.place.start + 8)) (there_is hs 0 h at) ∙ sym (ap (λ (h : Head). h.key) (all 0 h at).is))
+
+  pub accepted : Accepted id TOKEN derive vs ix now e
+  accepted =
+      subst (λ now. Accepted id TOKEN derive vs ix now e) start.time
+        (subst (λ id. Accepted id TOKEN derive vs ix (Rattle.minimal_solana.specs.now answers s0) e) G.runs (D.accepted derive agrees))
+
+  -- ---- What it did is what became of the chain.
+
+  -- The account at a place where something is written, and that this fills it
+  filled : (i : ℕ) (h : Head) (xs : List ℕ)
+      → get_elem? hs i ≡ some h
+      → e.written i ≡ some xs
+      → (h.owner ≡ id) × (length xs ≡ size_to SIZE h.place.long)
+  filled i h xs at is =
+      let (mine, long) = fills accepted.does i (view_to SIZE w h) xs (map_there (view_to SIZE w) hs i h at) is in
+      (mine, long ∙ read_length w (size_to SIZE h.place.long) (h.place.start + 88))
+
+  pub executed : Executed id TOKEN derive (Circle id (shown_of S)) (shown_of S) (shown_of S') vs e
+  executed =
+      acting.executed {limit = SIZE} {S = S} {S' = S'} {w = w} {last = last} {e = e} {answers = answers}
+        {P = Circle id (shown_of S)} TOKENS s1 omega other G start.quiet D.placed accepted.genuine D.first D.second behaves
+        leaves Z filled
+        (λ i j _ _ xs ys _ _ _ a b. once accepted.does i j xs ys a b)
+        (λ t is asset k m a by from closed.
+          fair (seen {limit = SIZE} {S = S} {w = w} all G) (circle_stands H) accepted.does t is asset k m a by from closed)

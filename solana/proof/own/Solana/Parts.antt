@@ -1,0 +1,311 @@
+-- Parts of this are Rattle's, from its bootstrap/proof/src/Machine/X64/Theorem.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- Parts of words: loads, items, operators on two registers, and long divisions.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Width
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Machine use byte_count, load as read, wrap
+from Rattle.object.types use symbol-Runtime as Runtime
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleMini.Code use Code, mention, size_of, ◌++◌
+from RattleMini.Item use Item, routine_item
+from RattleMini.Words use
+    Binary, Half, Word, above, add, and, below, binary, divide, high, is_below, is_equal, is_less,
+    low, multiply, multiply_high, or, remainder, shift_left, shift_right, shift_right_signed, subtract,
+    xor
+from RattleMiniProof.Machine.Meaning use
+    AllIn, CanApply, CanCompute, address_for, apply, half_of, joined, value
+from RattleMiniProof.Machine.Placed use At, first_of, not_invalid, past, past-join, rest_of
+from RattleMiniProof.Solana.Calling use asked, division_runs, step_call
+from RattleMiniProof.Solana.Dividing use Divided, IsQuestion
+from RattleMiniProof.Solana.Instructions use
+    address_at, base_of, step_alu, step_alu_reg, step_load, step_load_long
+from RattleMiniProof.Solana.Operators use by_registers, is_displacement
+from RattleMiniProof.Solana.Product use product_runs
+from RattleMiniProof.Solana.Running use From, Goal, Linked, Runner, World, assume_words, same_address
+from RattleMiniProof.Solana.Station use
+    Changed, IsAt, IsWorking, Runs, Station, changed_then, has_set, keeps, sets, still_at, then_sets
+use Solana.Isa as I
+from Solana.Isa use Reg
+from Solana.Evaluate use
+    displacement, frame_address, image_start, in_half, item_address, long_division, on_registers
+from SolanaMachine.Machine use Core, entered, is_kept, set_register
+from native.Nat use div-add-mod', div-eq_of_lt-le
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Addresses in the frame
+
+mod _ {linked : Linked} {runner : Runner linked} {w : World runner} (station : Station runner w)
+    (bytes : ℕ → ℕ) where
+  abbrev Can : Word → Type 0
+  Can = CanCompute station.frame station.rights bytes
+
+  abbrev worth : Word → ℕ
+  worth = value station.frame bytes
+
+  pub frame_address_is : (word : Word) (it : I.Address) (s : Core)
+      → frame_address word ≡ some it
+      → Can word
+      → s.register 9 ≡ station.frame.pointer
+      → (address_at it s ≡ worth word) × (base_of it ≡ 9)
+  unfolding frame_address CanCompute value
+  frame_address_is (below offset) it s found can at =
+      let (_, same) = only_if_found (leb offset (2 ^ 15)) _ found in
+      rw (← same) (omega only (can, at, station.fits.pointer), refl)
+  frame_address_is (above offset) it s found can at =
+      let (_, same) = only_if_found (ltb offset (2 ^ 15)) _ found in
+      rw (← same) (omega only (can, at, station.fits.pointer), refl)
+  frame_address_is (binary op (below offset) b) it s found can at =
+      let (n, adds, last) = bind_found (displacement op b) _ found in
+      let (is_add, is_number, small) = is_displacement op b n adds in
+      let (fits, same) = only_if_found (leb n offset && leb offset (2 ^ 15)) _ last in
+      let enough : n ≤ offset = grind_qf only fits in
+      let is_sum : worth (binary op (below offset) b) ≡ wrap (station.frame.pointer - offset + wrap n) =
+        λ i. worth (binary (is_add i) (below offset) (is_number i)) in
+      rw (← same) (omega only (is_sum, can.0, at, station.fits.pointer, small, enough), refl)
+  frame_address_is _ _ _ found _ _ = absurd (cc only found)
+
+  -- ---- Instructions whose result is known
+
+  mod _ (goal : Goal runner) {from : ℕ} {s : Core} where
+    abbrev pub Gives : (depth r n : ℕ) → Code → Type 0
+    Gives depth r n code =
+        Runs goal w code from s λ t.
+          (t.register r ≡ n) × Changed station.frame.pointer depth r s t
+
+    pub load_gives : (depth r : ℕ) (width : Width) (address : I.Address) (n : ℕ)
+        → (r ≤ 8) × (base_of address < 16)
+        → IsAt station.frame bytes s
+        → address_at address s ≡ n
+        → AllIn station.rights.may_read n (byte_count width)
+        → At linked.text (I.load width r address) from
+        → Gives depth r (read (byte_count width) n bytes) (I.load width r address)
+    load_gives depth r width address n small at is can code rest =
+        let k = byte_count width in
+        step_load width r address code (omega only small, small.1)
+          (rw is λ a low_end high_end. (station.reads a (can a low_end high_end)).0)
+          (rest _
+            (has_set r _ s
+                ∙ ap (λ a. read k a s.bytes) is
+                ∙ load_cong k n n bytes s.bytes λ i inside.
+                    ap (◌% 256)
+                      (at.has_bytes (n + i) (station.reads (n + i) (can (n + i) (omega only) (omega only inside))).1),
+              sets r _ s (omega only small)))
+
+    -- Leaves the registers from 1 up to `from_here` too.
+    pub item_gives : (depth from_here r : ℕ) (item : Item)
+        → IsWorking from_here r
+        → At linked.text (item_address station.frame.places r item) from
+        → Runs goal w (item_address station.frame.places r item) from s λ t.
+            (t.register r ≡ address_for station.frame item)
+            × Changed station.frame.pointer depth from_here s t
+    unfolding item_address
+    item_gives depth from_here r item small code rest = by_place (station.frame.places item) refl
+      where
+        by_place : (place : Option ℕ) → station.frame.places item ≡ place → From goal w from s
+        by_place none is = absurd (not_invalid (rw is at (rest_of code)))
+        by_place (some offset) is =
+            let here = image_start + offset in
+            let own = rw is at (rest_of code) in
+            let low_enough = (station.fits.places item offset is).1 in
+            let is_here : here ≡ address_for station.frame item =
+              ap (◌+ offset) (sym station.has_image) ∙ sym (rw is refl) in
+            same_address (omega only) (
+              step_load_long r here own (omega only small) (omega only (low_enough, station.has_image)) (
+                same_address (past-join _ _ from ∙ rw is refl) (
+                  rest _ (has_set r here s ∙ is_here, sets r here s small))))
+
+    pub on_registers_gives : (depth a : ℕ) (op : Binary)
+        → (0 < a) × (a ≤ 4)
+        → (s.register a < 2 ^ 64) × (s.register (suc a) < 2 ^ 64)
+        → CanApply op (s.register (suc a))
+        → At linked.text (on_registers op a (suc a)) from
+        → Gives depth a (apply op (s.register a) (s.register (suc a))) (on_registers op a (suc a))
+    unfolding on_registers
+    on_registers_gives depth a multiply_high inside are_words _ code rest =
+        product_runs station.frame.pointer depth a from s inside are_words code
+          λ t gives changed. rest t (gives, changed)
+    on_registers_gives depth a divide inside _ positive code rest =
+        step_alu_reg I.div a (suc a) code (omega only inside) (grind_qf only positive)
+          (rest _ (has_set a _ s, sets a _ s (omega only inside)))
+    on_registers_gives depth a remainder inside _ positive code rest =
+        step_alu_reg I.rem a (suc a) code (omega only inside) (grind_qf only positive)
+          (rest _ (has_set a _ s, sets a _ s (omega only inside)))
+    on_registers_gives depth a add inside _ _ code rest =
+        by_registers goal s add a (suc a) (omega only inside) code
+          (rest _ (has_set a _ s, sets a _ s (omega only inside)))
+    on_registers_gives depth a subtract inside _ _ code rest =
+        by_registers goal s subtract a (suc a) (omega only inside) code
+          (rest _ (has_set a _ s, sets a _ s (omega only inside)))
+    on_registers_gives depth a multiply inside _ _ code rest =
+        by_registers goal s multiply a (suc a) (omega only inside) code
+          (rest _ (has_set a _ s, sets a _ s (omega only inside)))
+    on_registers_gives depth a and inside _ _ code rest =
+        by_registers goal s and a (suc a) (omega only inside) code
+          (rest _ (has_set a _ s, sets a _ s (omega only inside)))
+    on_registers_gives depth a or inside _ _ code rest =
+        by_registers goal s or a (suc a) (omega only inside) code
+          (rest _ (has_set a _ s, sets a _ s (omega only inside)))
+    on_registers_gives depth a xor inside _ _ code rest =
+        by_registers goal s xor a (suc a) (omega only inside) code
+          (rest _ (has_set a _ s, sets a _ s (omega only inside)))
+    on_registers_gives depth a shift_left inside _ _ code rest =
+        by_registers goal s shift_left a (suc a) (omega only inside) code
+          (rest _ (has_set a _ s, sets a _ s (omega only inside)))
+    on_registers_gives depth a shift_right inside _ _ code rest =
+        by_registers goal s shift_right a (suc a) (omega only inside) code
+          (rest _ (has_set a _ s, sets a _ s (omega only inside)))
+    on_registers_gives depth a shift_right_signed inside _ _ code rest =
+        by_registers goal s shift_right_signed a (suc a) (omega only inside) code
+          (rest _ (has_set a _ s, sets a _ s (omega only inside)))
+    on_registers_gives depth a is_equal inside _ _ code rest =
+        by_registers goal s is_equal a (suc a) (omega only inside) code
+          (rest _ (has_set a _ s, sets a _ s (omega only inside)))
+    on_registers_gives depth a is_below inside _ _ code rest =
+        by_registers goal s is_below a (suc a) (omega only inside) code
+          (rest _ (has_set a _ s, sets a _ s (omega only inside)))
+    on_registers_gives depth a is_less inside _ _ code rest =
+        by_registers goal s is_less a (suc a) (omega only inside) code
+          (rest _ (has_set a _ s, sets a _ s (omega only inside)))
+
+-- ---- Long divisions
+
+abbrev pub quotient_of : (a b c d : ℕ) → ℕ
+quotient_of a b c d = joined a b / joined c d
+
+abbrev pub remainder_of : (a b c d : ℕ) → ℕ
+remainder_of a b c d = joined a b % joined c d
+
+abbrev pub worth_of : (quotient : Bool) → Half → (a b c d : ℕ) → ℕ
+worth_of true half a b c d = half_of half (quotient_of a b c d)
+worth_of false half a b c d = half_of half (remainder_of a b c d)
+
+divides_into : (n d q r : ℕ) → q * d + r ≡ n → r < d → (n / d ≡ q) × (n % d ≡ r)
+divides_into n d q r whole small =
+    let spread : (q + 1) * d ≡ q * d + d = grind_qf only in
+    let is : n / d ≡ q = div-eq_of_lt-le {k = q} d (omega only whole) (omega only (whole, spread, small)) in
+    let split : q * d + n % d ≡ n = ap (λ k. k * d + n % d) (sym is) ∙ div-add-mod' n d in
+    (is, omega only (split, whole))
+
+-- The routine gives the right word.
+is_asked : (quotient : Bool) (half : Half) (v u : ℕ → ℕ)
+    → Divided v u
+    → ((k : ℕ) → k < 9 → u k < 2 ^ 64)
+    → asked (in_half quotient half) u ≡ worth_of quotient half (v 1) (v 2) (v 3) (v 4)
+is_asked quotient half v u divided small =
+    let d = joined (v 3) (v 4) in
+    let q = joined (u 1) (u 2) in
+    let r = joined (u 6) (u 7) in
+    let is_q : quotient_of (v 1) (v 2) (v 3) (v 4) ≡ q = (divides_into _ d q r divided.whole divided.is_least).0 in
+    let is_r : remainder_of (v 1) (v 2) (v 3) (v 4) ≡ r = (divides_into _ d q r divided.whole divided.is_least).1 in
+    by_kind quotient half is_q is_r
+  where
+    by_kind : (quotient : Bool) (half : Half)
+        → quotient_of (v 1) (v 2) (v 3) (v 4) ≡ joined (u 1) (u 2)
+        → remainder_of (v 1) (v 2) (v 3) (v 4) ≡ joined (u 6) (u 7)
+        → asked (in_half quotient half) u ≡ worth_of quotient half (v 1) (v 2) (v 3) (v 4)
+    by_kind true low is_q _ = omega only (is_q, small 1 omega)
+    by_kind true high is_q _ = omega only (is_q, small 1 omega)
+    by_kind false low _ is_r = omega only (is_r, small 6 omega)
+    by_kind false high _ is_r = omega only (is_r, small 6 omega)
+
+no_place : {A : Type 0} {text : _} {from r : ℕ} {places : _} {item : Item}
+    → places item ≡ none → At text (item_address places r item) from → A
+unfolding item_address
+no_place is at = absurd (not_invalid (rw is at (rest_of at)))
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) {w : World runner}
+    (station : Station runner w) (bytes : ℕ → ℕ) where
+  abbrev pointer : ℕ
+  pointer = station.frame.pointer
+
+  -- Everything but the operands. They are in `r1` to `r4`.
+  pub divides_gives : (quotient : Bool) (half : Half) (depth from : ℕ) (s : Core)
+      → (s.register 1 < 2 ^ 64) × (s.register 2 < 2 ^ 64) × (s.register 3 < 2 ^ 64) × (s.register 4 < 2 ^ 64)
+      → 0 < joined (s.register 3) (s.register 4)
+      → let which = in_half quotient half in
+        let code = I.alu I.mov 5 which
+          ++ (item_address station.frame.places 0 (routine_item Runtime.Wait)
+            ++ (I.call_reg 0 ++ I.alu_reg I.mov 1 0)) in
+        At linked.text code from
+        → Runs goal w code from s λ t.
+            (t.register 1 ≡ worth_of quotient half (s.register 1) (s.register 2) (s.register 3) (s.register 4))
+            × Changed pointer depth 1 s t
+  divides_gives quotient half depth from s small positive code rest =
+      let which = in_half quotient half in
+      let item = routine_item Runtime.Wait in
+      let in_address = rest_of code in
+      let in_call = rest_of in_address in
+      let t1 = set_register 5 which s in
+      let is_which : which < 4 = by_which quotient half in
+      step_alu I.mov 5 which (first_of code) omega refl (
+        item_gives station bytes goal depth 6 0 item (inl refl) (first_of in_address) λ t2 (is_address, only).
+          by_place t2 is_address only (station.frame.places item) refl)
+    where
+      by_which : (quotient : Bool) (half : Half) → in_half quotient half < 4
+      by_which true low = omega
+      by_which true high = omega
+      by_which false low = omega
+      by_which false high = omega
+
+      by_place : (t : Core)
+          → t.register 0 ≡ address_for station.frame (routine_item Runtime.Wait)
+          → Changed pointer depth 6 (set_register 5 (in_half quotient half) s) t
+          → (place : Option ℕ)
+          → station.frame.places (routine_item Runtime.Wait) ≡ place
+          → From goal w (past (item_address station.frame.places 0 (routine_item Runtime.Wait))
+              (past (I.alu I.mov 5 (in_half quotient half)) from)) t
+      by_place t is_address only none is =
+          no_place is (first_of (rest_of code))
+      by_place t is_address only (some offset) is =
+          let which = in_half quotient half in
+          let in_call = rest_of (rest_of code) in
+          let (whole, routine) = station.has_division offset is in
+          let there : t.register 0 ≡ image_start + offset =
+            is_address ∙ rw is (ap (◌+ offset) station.has_image) in
+          let is1 : t.register 1 ≡ s.register 1 = only.registers 1 omega in
+          let is2 : t.register 2 ≡ s.register 2 = only.registers 2 omega in
+          let is3 : t.register 3 ≡ s.register 3 = only.registers 3 omega in
+          let is4 : t.register 4 ≡ s.register 4 = only.registers 4 omega in
+          let is5 : t.register 5 ≡ which = only.registers 5 omega in
+          step_call 0 (first_of in_call) omega (omega only (there, whole)) (
+            same_address (sym there) (
+              division_runs goal w (image_start + offset) (entered _ t) (record { register = t.register; back = _ }) t.calls
+                routine
+                (record {
+                  small = omega only (is1, is2, is3, is4, small);
+                  is_positive = omega only (is3, is4, positive);
+                })
+                (omega only (is5, by_which quotient half)) refl
+                λ u divided words x answers.
+                  let gives : x.register 0
+                      ≡ worth_of quotient half (s.register 1) (s.register 2) (s.register 3) (s.register 4) =
+                    answers.gives ∙ ap (λ k. asked k u) is5
+                    ∙ is_asked quotient half _ u divided words
+                    ∙ λ i. worth_of quotient half (is1 i) (is2 i) (is3 i) (is4 i) in
+                  step_alu_reg I.mov 1 0 (rest_of in_call) omega refl (
+                    same_address
+                      (past-join (I.alu I.mov 5 which) _ from ∙ past-join _ _ _ ∙ past-join _ _ _) (
+                      rest _ (gives, record {
+                        registers = λ other kept.
+                            let not1 : eqb other 1 ≡ false = grind_qf only kept in
+                            let not5 : eqb other 5 ≡ false = grind_qf only kept in
+                            let up : 8 < other = omega only kept in
+                            rw not1 (
+                              by_test (is_kept other)
+                                (λ holds. answers.kept other holds)
+                                (λ fails.
+                                  let high : 10 < other = grind_qf only (fails, up) in
+                                  let not10 : eqb other 10 ≡ false = grind_qf only high in
+                                  answers.above other high ∙ rw not10 refl)
+                              ∙ only.registers other (inr up) ∙ rw not5 refl);
+                        calls = answers.calls ∙ only.calls;
+                        bytes = λ address aside.
+                            (λ i. answers.bytes i address) ∙ only.bytes address aside;
+                      })))))

@@ -1,0 +1,341 @@
+-- Parts of this are Rattle's, from its compiler/backend/x86/assembler/specs/Machine.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- Solana's machine: SBPF version 3, for the instructions that our compiler emits.
+--
+-- This is trusted. It follows `interpreter.rs` of solana-sbpf 0.23.0, and `machine/test` compares the two.
+-- What it leaves out counts as `unknown`, after which anything may happen, so nothing can be proved of a
+-- program that gets there. What makes the transaction fail `fails`, and has no next state.
+--
+-- It doesn't say when an access is outside the machine's memory, when calls nest too deep, or when the
+-- compute units run out. All of these only make a transaction fail.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Loaded use Text, sign_extend
+from Rattle.assembler.specs.Machine use
+    byte_count, flip_sign, load, negate, signed_shr, stored, wrap
+from RattleFunction.Processor use Access, reads, writes
+from RattleLanguage.Bytes use in_range, range
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- States
+
+-- What a call keeps of its caller.
+pub record Saved : Type 0 where
+  pub register : (index : ℕ) → ℕ
+  pub back : ℕ  -- the address after the call
+
+pub record Core : Type 0 where
+  pub register : (index : ℕ) → ℕ
+  pub calls : List Saved  -- the innermost is first
+  pub bytes : (address : ℕ) → ℕ
+
+abbrev pub set_register : (r word : ℕ) → Core → Core
+set_register r word s = record s { register = λ other. cond (eqb other r) word (s.register other) }
+
+abbrev pub set_bytes : (count address word : ℕ) → Core → Core
+set_bytes count address word s = record s { bytes = stored count address word s.bytes }
+
+-- A call keeps these for its caller.
+abbrev pub is_kept : (index : ℕ) → Bool
+is_kept r = leb 6 r && leb r 10
+
+-- ---- Instructions
+
+pub record Slot : Type 0 where
+  pub operation : ℕ
+  pub to : ℕ
+  pub from : ℕ
+  pub offset : ℕ
+  pub number : ℕ
+
+-- Where there is no code, this is an operation that fails.
+abbrev pub word_at : Text → (address : ℕ) → ℕ
+word_at text address = load 8 address λ at. elim (text at) [ some n ↦ n | none ↦ 0 ]
+
+abbrev pub slot_of : (word : ℕ) → Slot
+slot_of word = record {
+  operation = word % 256;
+  to = word / 2 ^ 8 % 16;
+  from = word / 2 ^ 12 % 16;
+  offset = word / 2 ^ 16 % 2 ^ 16;
+  number = word / 2 ^ 32 % 2 ^ 32;
+}
+
+abbrev pub number_word : Slot → ℕ
+number_word it = sign_extend 32 it.number
+
+abbrev pub offset_word : Slot → ℕ
+offset_word it = sign_extend 16 it.offset
+
+pub data Alu : Type 0 where
+  add subtract multiply divide or and shift_left shift_right remainder xor move shift_right_signed : Alu
+
+pub data Test : Type 0 where
+  equal above above_or_equal not_equal above_or_equal_signed below below_signed : Test
+
+pub data Operation : Type 0 where
+  alu : Alu → (by_register : Bool) → Operation
+  move_low : Operation
+  load_long : Operation
+  loads stores stores_number : Width → Operation
+  jumps : Operation
+  jumps_if : Test → (by_register : Bool) → Operation
+  calls_register calls_number leaves fails_at_once : Operation
+  other : Operation
+
+abbrev pub operations : List (ℕ × Operation)
+operations = [
+  (0x05, jumps),
+  (0x07, alu add false), (0x0F, alu add true),
+  (0x17, alu subtract false), (0x1F, alu subtract true),
+  (0x27, alu multiply false), (0x2F, alu multiply true),
+  (0x37, alu divide false), (0x3F, alu divide true),
+  (0x47, alu or false), (0x4F, alu or true),
+  (0x57, alu and false), (0x5F, alu and true),
+  (0x67, alu shift_left false), (0x6F, alu shift_left true),
+  (0x77, alu shift_right false), (0x7F, alu shift_right true),
+  (0x97, alu remainder false), (0x9F, alu remainder true),
+  (0xA7, alu xor false), (0xAF, alu xor true),
+  (0xB7, alu move false), (0xBF, alu move true),
+  (0xC7, alu shift_right_signed false), (0xCF, alu shift_right_signed true),
+  (0xBC, move_low),
+  (0x18, load_long),
+  (0x61, loads Bits32), (0x69, loads Bits16), (0x71, loads Bits8), (0x79, loads Bits64),
+  (0x62, stores_number Bits32), (0x6A, stores_number Bits16),
+  (0x72, stores_number Bits8), (0x7A, stores_number Bits64),
+  (0x63, stores Bits32), (0x6B, stores Bits16), (0x73, stores Bits8), (0x7B, stores Bits64),
+  (0x15, jumps_if equal false), (0x1D, jumps_if equal true),
+  (0x25, jumps_if above false), (0x2D, jumps_if above true),
+  (0x35, jumps_if above_or_equal false), (0x3D, jumps_if above_or_equal true),
+  (0x55, jumps_if not_equal false), (0x5D, jumps_if not_equal true),
+  (0x75, jumps_if above_or_equal_signed false), (0x7D, jumps_if above_or_equal_signed true),
+  (0xA5, jumps_if below false), (0xAD, jumps_if below true),
+  (0xC5, jumps_if below_signed false), (0xCD, jumps_if below_signed true),
+  (0x8D, calls_register),
+  (0x85, calls_number),
+  (0x95, leaves),
+  (0x00, fails_at_once)
+]
+
+abbrev pub found_in : (code : ℕ) → List (ℕ × Operation) → Operation
+found_in _ [] = other
+found_in code (first ∷ rest) = cond (eqb code first.0) first.1 (found_in code rest)
+
+unfoldable pub operation_of : (code : ℕ) → Operation
+operation_of code = found_in code operations
+
+-- ---- What they do
+
+pub data Outcome : Type 0 where
+  goes : (next : ℕ) → Core → Outcome
+  asks : (hash next : ℕ) → Outcome  -- for a system call
+  ends : (result : ℕ) → Outcome
+  fails : Outcome
+  unknown : Outcome
+
+abbrev pub alu_word : Alu → (a b : ℕ) → ℕ
+alu_word add a b = wrap (a + b)
+alu_word subtract a b = wrap (a + negate b)
+alu_word multiply a b = wrap (a * b)
+alu_word divide a b = a / b
+alu_word remainder a b = a % b
+alu_word or a b = bit_or a b
+alu_word and a b = bit_and a b
+alu_word xor a b = bit_xor a b
+alu_word shift_left a b = wrap (a * 2 ^ (b % 64))
+alu_word shift_right a b = a / 2 ^ (b % 64)
+alu_word shift_right_signed a b = signed_shr a (b % 64)
+alu_word move a b = b
+
+abbrev pub is_division : Alu → Bool
+is_division divide = true
+is_division remainder = true
+is_division _ = false
+
+abbrev pub holds : Test → (a b : ℕ) → Bool
+holds equal a b = eqb a b
+holds not_equal a b = not (eqb a b)
+holds above a b = ltb b a
+holds above_or_equal a b = leb b a
+holds below a b = ltb a b
+holds below_signed a b = ltb (flip_sign a) (flip_sign b)
+holds above_or_equal_signed a b = leb (flip_sign b) (flip_sign a)
+
+-- A jump counts slots from the next one.
+abbrev pub target : (next : ℕ) → Slot → ℕ
+target next it = wrap (next + 8 * offset_word it)
+
+abbrev pub effective : (base : ℕ) → Slot → ℕ
+effective base it = wrap (base + offset_word it)
+
+abbrev pub operand : (by_register : Bool) → Slot → Core → ℕ
+operand by_register it s = cond by_register (s.register it.from) (number_word it)
+
+abbrev pub entered : (back : ℕ) → Core → Core
+entered back s = record s {
+  register = λ r. cond (eqb r 10) (wrap (s.register 10 + 4096)) (s.register r);
+  calls = record { register = s.register; back = back } ∷ s.calls;
+}
+
+abbrev pub returned : List Saved → Core → Outcome
+returned [] s = ends (s.register 0)
+returned (last ∷ others) s =
+    goes last.back
+      (record s {
+        register = λ r. cond (is_kept r) (last.register r) (s.register r);
+        calls = others;
+      })
+
+-- `more` is the next slot's number.
+abbrev pub perform : Operation → (it : Slot) → (more next : ℕ) → Core → Outcome
+perform (alu op by_register) it _ next s =
+    let b = operand by_register it s in
+    cond (is_division op && eqb b 0) fails
+      (goes next (set_register it.to (alu_word op (s.register it.to) b) s))
+perform move_low it _ next s = goes next (set_register it.to (s.register it.from % 2 ^ 32) s)
+perform load_long it more next s =
+    goes (next + 8) (set_register it.to (it.number + 2 ^ 32 * more) s)
+perform (loads w) it _ next s =
+    goes next (set_register it.to (load (byte_count w) (effective (s.register it.from) it) s.bytes) s)
+perform (stores w) it _ next s =
+    goes next (set_bytes (byte_count w) (effective (s.register it.to) it) (s.register it.from) s)
+perform (stores_number w) it _ next s =
+    goes next (set_bytes (byte_count w) (effective (s.register it.to) it) (number_word it) s)
+perform jumps it _ next s = goes (target next it) s
+perform (jumps_if test by_register) it _ next s =
+    goes (cond (holds test (s.register it.to) (operand by_register it s)) (target next it) next) s
+perform calls_register it _ next s =
+    goes (s.register it.to / 8 * 8) (entered next s)
+perform calls_number it _ next s = cond (eqb it.from 0) (asks it.number next) unknown
+perform leaves _ _ _ s = returned s.calls s
+perform fails_at_once _ _ _ _ = fails
+perform other _ _ _ _ = unknown
+
+abbrev pub slot_at : Text → (address : ℕ) → Slot
+slot_at text address = slot_of (word_at text address)
+
+unfoldable pub outcome : Text → (pc : ℕ) → Core → Outcome
+outcome text pc s =
+    let it = slot_at text pc in
+    perform (operation_of it.operation) it (slot_at text (pc + 8)).number (pc + 8) s
+
+-- ---- System calls
+
+pub data SystemCall : Type 0 where
+  aborts moves_bytes fills_bytes : SystemCall
+  other_call : (hash : ℕ) → SystemCall
+
+-- The first 32 bits of the Murmur3 hash of `abort`, `sol_memmove_` and `sol_memset_`
+unfoldable pub system_call_of : (hash : ℕ) → SystemCall
+system_call_of hash =
+    cond (eqb hash 3069975057) aborts
+      (cond (eqb hash 1128493560) moves_bytes (cond (eqb hash 930151202) fills_bytes (other_call hash)))
+
+-- The bytes once `new i` is in the byte `i` of this place
+abbrev pub written : (to size : ℕ) (new bytes : ℕ → ℕ) → ℕ → ℕ
+written to size new bytes address =
+    cond (in_range (range to size) address) (new (address - to)) (bytes address)
+
+abbrev pub bytes_after : SystemCall → Core → (address : ℕ) → ℕ
+bytes_after moves_bytes s =
+    written (s.register 1) (s.register 3) (λ i. s.bytes (s.register 2 + i)) s.bytes
+bytes_after fills_bytes s =
+    written (s.register 1) (s.register 3) (λ _. s.register 2 % 256) s.bytes
+bytes_after _ s = s.bytes
+
+-- The registers from `r1` to `r5` may be anything afterwards.
+pub record Answers (call : SystemCall) (s after : Core) : Type 0 where
+  pub result : after.register 0 ≡ 0
+  pub registers : (r : ℕ) → 5 < r → after.register r ≡ s.register r
+  pub are_words : (r : ℕ) → after.register r < 2 ^ 64
+  pub calls : after.calls ≡ s.calls
+  pub bytes : after.bytes ≡ bytes_after call s
+
+-- ---- Calls that reach beyond the program's own memory
+
+-- The heap starts here, and then the program's input. The program's constants, its code and its stack are
+-- all below.
+abbrev pub outside : ℕ
+outside = 3 * 2 ^ 32
+
+-- The hashes of the calls that a program of ours may make
+abbrev pub invoke_hash : ℕ
+invoke_hash = 2720767109  -- `sol_invoke_signed_c`
+
+abbrev pub create_hash : ℕ
+create_hash = 2474062396  -- `sol_create_program_address`
+
+abbrev pub find_hash : ℕ
+find_hash = 1213221432  -- `sol_try_find_program_address`
+
+abbrev pub clock_hash : ℕ
+clock_hash = 3580583913  -- `sol_get_clock_sysvar`
+
+abbrev pub sysvar_hash : ℕ
+sysvar_hash = 331461893  -- `sol_get_sysvar`
+
+-- A `SolAccountInfo` at this address. A call of another program writes the account's new lamports, owner
+-- and data where it says, the data's length just before the data, and that length here too.
+abbrev pub info_size : ℕ
+info_size = 56
+
+pub record InfoIsOutside (bytes : (address : ℕ) → ℕ) (place : ℕ) : Type 0 where
+  pub has_info : outside ≤ place
+  pub has_lamports : outside ≤ load 8 (place + 8) bytes
+  pub has_data : outside + 8 ≤ load 8 (place + 24) bytes
+  pub has_owner : outside ≤ load 8 (place + 32) bytes
+
+-- Each place that the call writes starts outside, and it goes upward from there. This follows `cpi.rs` of
+-- solana-program-runtime 4.3.2, and the other calls' own definitions. Of any other call nothing is known.
+abbrev pub AimsOutside : (hash : ℕ) → Core → Type 0
+AimsOutside hash s =
+    cond (eqb hash invoke_hash)
+      ((i : ℕ) → i < s.register 3 → InfoIsOutside s.bytes (s.register 2 + info_size * i))
+      (cond (eqb hash create_hash) (outside ≤ s.register 4)
+        (cond (eqb hash find_hash) ((outside ≤ s.register 4) × (outside ≤ s.register 5))
+          (cond (eqb hash clock_hash) (outside ≤ s.register 1)
+            (cond (eqb hash sysvar_hash) (outside ≤ s.register 2) ⊥))))
+
+pub record AnswersOutside (hash : ℕ) (s after : Core) : Type 0 where
+  pub registers : (r : ℕ) → 5 < r → after.register r ≡ s.register r
+  pub are_words : (r : ℕ) → after.register r < 2 ^ 64
+  pub are_bytes : (address : ℕ) → after.bytes address < 256
+  pub calls : after.calls ≡ s.calls
+  pub keeps_own : AimsOutside hash s
+      → (address : ℕ) → address < outside → after.bytes address ≡ s.bytes address
+
+-- ---- Steps
+
+abbrev pub MayAnswer : SystemCall → (s after : Core) → Type 0
+MayAnswer aborts _ _ = ⊥
+MayAnswer (other_call hash) s after = AnswersOutside hash s after
+MayAnswer call s after = Answers call s after
+
+-- The machine may go from here to there.
+abbrev pub Goes : Outcome → (s : Core) → (counter : ℕ) → (after : Core) → Type 0
+Goes (goes next new) _ counter after = (counter ≡ next) × (after ≡ new)
+Goes (asks hash next) s counter after = (counter ≡ next) × MayAnswer (system_call_of hash) s after
+Goes (ends _) _ _ _ = ⊥
+Goes fails _ _ _ = ⊥
+Goes unknown _ _ _ = Unit
+
+abbrev pub Step : Text → (before : ℕ × Core) → (after : ℕ × Core) → Type 0
+Step text before after = Goes (outcome text before.0 before.1) before.1 after.0 after.1
+
+-- ---- What an instruction touches
+
+abbrev pub access_by : Operation → Slot → Core → Option Access
+access_by (loads w) it s = some (reads (range (effective (s.register it.from) it) (byte_count w)))
+access_by (stores w) it s = some (writes (range (effective (s.register it.to) it) (byte_count w)))
+access_by (stores_number w) it s =
+    some (writes (range (effective (s.register it.to) it) (byte_count w)))
+access_by _ _ _ = none
+
+abbrev pub access_of : Text → (pc : ℕ) → Core → Option Access
+access_of text pc s =
+    let it = slot_at text pc in access_by (operation_of it.operation) it s

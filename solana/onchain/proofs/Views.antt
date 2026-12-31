@@ -1,0 +1,75 @@
+-- The accounts, as the kernel sees them
+from RattleGenerated.Prelude use ThisTarget
+mod Views ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.onchain.crate.needs
+from Rattle.onchain.specs.Facts use below, same_or_not, set_there, take_more, take_set
+use Rattle.accounts.types
+from Rattle.accounts.specs use view as kernel_view, views as kernel_views
+from Rattle.onchain.specs.Input use size_to, view_to
+from Rattle.onchain.specs.Shown use get_take, shown
+from Rattle.onchain.specs.World use read
+from lendhouse.Lists use get_set_other, map_last, some_injective
+from native.List use get_elem?, length, length-take_of_le, set, take, take_of_length-le
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub views-views-loop-i-init {𝓁} : needs.views-views-loop-i-init-goal {𝓁}
+views-views-loop-i-init _ known = (omega, (λ w is. refl), λ i v low. absurd (omega low))
+
+pub views-views-loop-i-preserved {𝓁} : needs.views-views-loop-i-preserved-goal {𝓁}
+views-views-loop-i-preserved generics known =
+    let (low, same, sized) = known.loop-i.invariant in
+    let inside : known.loop-i.i < length known.args.heads.now = omega only (known.loop-i-test.is, known.len.ensures.value) in
+    let next : known.i.result ≡ suc known.loop-i.i = omega only known.i.is in
+    let h = known.element-heads.value in
+    let seen : types.view-View = record {
+      key = record { now = h.key };
+      owner = record { now = h.owner };
+      signer = h.place.signer;
+      writable = h.place.writable;
+      lamports = h.lamports;
+      «data» = known.index.result;
+    } in
+    let there : known.loop-i.i < length known.loop-i.out = omega only (inside, known.requires.unnamed-1, known.ranges-loop-i.out-length) in
+    let long : length known.index.result.now ≡ size_to generics.EACH h.place.long =
+      ap length known.index.ensures.value
+        ∙ length-take_of_le known.shown_size.result known.element-contents.value (omega only (known.shown_size.ensures.small, known.ranges-contents.value-length))
+        ∙ known.shown_size.ensures.value in
+    rw next
+      (inside,
+        (λ w is.
+          let (c, at, reads) = is known.loop-i.i h inside known.element-heads.is in
+          let same_data : known.index.result.now ≡ read w (size_to generics.EACH h.place.long) (h.place.start + 88) =
+            known.index.ensures.value ∙ ap (λ n. take n known.element-contents.value) known.shown_size.ensures.value
+              ∙ ap (take (size_to generics.EACH h.place.long)) (some_injective (sym known.element-contents.is ∙ at)) ∙ reads in
+          ap kernel_views (take_set known.loop-i.out known.loop-i.i seen there)
+            ∙ map_last kernel_view (take known.loop-i.i known.loop-i.out) seen
+            ∙ (λ i. same w is i ++ [ record (view_to generics.EACH w (shown h)) { bytes = same_data i } ])
+            ∙ sym (ap (λ hs. map (view_to generics.EACH w) (map shown hs)) (take_more known.args.heads.now known.loop-i.i h known.element-heads.is)
+              ∙ ap (map (view_to generics.EACH w)) (map_last shown (take known.loop-i.i known.args.heads.now) h)
+              ∙ map_last (view_to generics.EACH w) (map shown (take known.loop-i.i known.args.heads.now)) (shown h))),
+        λ i v low at.
+          elim (same_or_not i known.loop-i.i) [
+            | inl is ↦
+              let its : seen ≡ v = some_injective (sym (ap (get_elem? (set known.loop-i.out known.loop-i.i seen)) is ∙ set_there known.loop-i.out known.loop-i.i seen there) ∙ at) in
+              (h, ap (get_elem? known.args.heads.now) is ∙ known.element-heads.is,
+                ap (λ (v : types.view-View). length v.«data».now) (sym its) ∙ long)
+            | inr other ↦ sized i v (below low other) (sym (get_set_other known.loop-i.out known.loop-i.i i seen other) ∙ at)
+          ])
+
+pub views-views-returns {𝓁} : needs.views-views-returns-goal {𝓁}
+views-views-returns generics known =
+    let (low, same, _) = known.loop-i.invariant in
+    let all : known.loop-i.i ≡ length known.args.heads.now = omega only (known.loop-i-test.is, known.len.ensures.value, low) in
+    λ w is.
+      ap (λ n. kernel_views (take n known.loop-i.out)) (sym all) ∙ same w is
+        ∙ ap (λ hs. map (view_to generics.EACH w) (map shown hs)) (take_of_length-le known.args.heads.now (omega only all))
+
+pub views-views-returns-clause-sized {𝓁} : needs.views-views-returns-clause-sized-goal {𝓁}
+views-views-returns-clause-sized _ known i v is =
+    let (low, _, sized) = known.loop-i.invariant in
+    let (small, there) = get_take known.loop-i.out _ i v is in
+    sized i v (omega only (small, known.loop-i-test.is, known.len.ensures.value)) there

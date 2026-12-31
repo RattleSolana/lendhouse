@@ -1,0 +1,33 @@
+-- Parts of this are Rattle's, from its bootstrap/backend/src/Frames.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- What is where in a function's frame. A depth counts bytes below `r9`, which stays where the caller's
+-- frame ends.
+--
+--   8          where the result goes, if it goes by address
+--   16 to 56   six spare words, for the registers of a call
+--   to 312     32 temporaries, for `Evaluate.antt`
+--   then       each local's home, padded to whole words
+--   then       storage, and copies of constant arguments, down to `limit`
+--   then       the arguments that don't fit in registers, down to `size`, where a callee's frame starts
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+pub from RattleMini.Frames use Home, Plan
+
+abbrev pub result_depth : ℕ
+result_depth = 8
+
+abbrev pub spare_depth : (index : ℕ) → ℕ
+spare_depth index = 16 + 8 * index
+
+abbrev pub temporaries_depth : ℕ
+temporaries_depth = 56
+
+abbrev pub temporary_bytes : ℕ
+temporary_bytes = 256
+
+abbrev pub first_home : ℕ
+first_home = 312
+
+-- This many arguments go in registers.
+abbrev pub in_registers : ℕ
+in_registers = 6

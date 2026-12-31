@@ -1,0 +1,268 @@
+-- The call of any program
+from RattleGenerated.Prelude use ThisTarget
+mod Invoking ⦃this_target : ThisTarget⦄ where
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.onchain.crate.needs
+from Rattle.onchain.crate.proofs.Gathering use
+    infos_more, metas_more, more, none_yet, placed_at, seed_length, seeds_more, short_at,
+    take_one
+from Rattle.onchain.crate.proofs.Sending use append_nil
+from Rattle.onchain.specs.Facts use one_byte
+from Rattle.onchain.specs.Calls use Fine, INVOKE, bytes_at, call_words, first_words, infos, joined, metas, seed_words, signer_words, signers_at, word
+from Rattle.onchain.specs.Naming use shown_call, shown_named, shown_seeds, Adds, so_far
+from Rattle.onchain.specs.World use HEAP
+from Rattle.onchain.specs.Stories use appended, has_asked
+from Rattle.std.specs.System.Linux use Appends, request
+from RattleGenerated.Prelude use inl, inr
+from RattleStatements.Proofs.OwnCalls use own_steps
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from lendhouse.Lists use map_there
+from native.Nat use mul-suc, mul-zero
+from native.List use length, length-map, length-set, take, take_of_length-le
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub invoking-push-loop-i-init {𝓁} : needs.invoking-push-loop-i-init-goal {𝓁}
+invoking-push-loop-i-init known =
+    (omega, ap (λ n. take n known.args.m.old.bytes) omega ∙ sym (append_nil (take known.args.m.old.size known.args.m.old.bytes)))
+
+pub invoking-push-loop-i-preserved {𝓁} : needs.invoking-push-loop-i-preserved-goal {𝓁}
+invoking-push-loop-i-preserved known =
+    let inside : known.loop-i.i < length known.args.part.now = omega only (known.loop-i-test.is, known.len-2.ensures.value) in
+    let next : known.i.result ≡ suc known.loop-i.i = omega only known.i.is in
+    rw next (inside,
+      one_byte known.loop-i.m-bytes known.args.m.old.bytes known.args.part.now known.args.m.old.size known.loop-i.i
+        known.element-part.value known.loop-i.invariant.1 known.element-part.is
+        (omega only (inside, known.ranges-loop-i.m-bytes-length, known.if-len-at.is, known.len.ensures.value, known.requires)))
+
+pub invoking-push-returns-clause-ok {𝓁} : needs.invoking-push-returns-clause-ok-goal {𝓁}
+invoking-push-returns-clause-ok known _ =
+    let all : known.loop-i.i ≡ length known.args.part.now =
+      omega only (known.loop-i-test.is, known.len-2.ensures.value, known.loop-i.invariant.0) in
+    record {
+      is = ap so_far known.end-m ∙ ap (λ n. take (known.args.m.old.size + n) known.loop-i.m-bytes) (known.len-3.ensures.value ∙ sym all)
+        ∙ known.loop-i.invariant.1
+        ∙ ap (λ l. so_far known.args.m.old ++ l) (take_of_length-le known.args.part.now (omega only all) ∙ sym (append_nil known.args.part.now));
+    }
+
+pub invoking-info-returns-clause-ok {𝓁} : needs.invoking-info-returns-clause-ok-goal {𝓁}
+invoking-info-returns-clause-ok known is =
+    more (more (more (more (more (more (more (none_yet _) (known.word.ensures.ok known.in_ok-word.is)) (known.word-2.ensures.ok known.in_ok-word-2.is)) (known.word-3.ensures.ok known.in_ok-word-3.is)) (known.word-4.ensures.ok known.in_ok-word-4.is)) (known.word-5.ensures.ok known.in_ok-word-5.is)) (known.word-6.ensures.ok known.in_ok-word-6.is)) (subst (λ f. Adds known.borrow-word-6.new known.args.m.new [ f ]) known.flags.ensures.value (known.push.ensures.ok is))
+
+pub invoking-infos-loop-i-init {𝓁} : needs.invoking-infos-loop-i-init-goal {𝓁}
+invoking-infos-loop-i-init known = (omega, known.requires.unnamed-1, none_yet _)
+
+pub invoking-infos-loop-i-preserved {𝓁} : needs.invoking-infos-loop-i-preserved-goal {𝓁}
+invoking-infos-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let suc_i : known.i.result ≡ suc i = omega only known.i.is in
+    let there = map_there shown_named known.args.accounts.now i known.element-accounts.value known.element-accounts.is in
+    rw suc_i (omega only (known.loop-i-test.is, known.len.ensures.value), known.info.ensures.value,
+      subst (Adds known.args.m.old _) (sym (infos_more (map shown_named known.args.accounts.now) i _ there))
+        (more known.loop-i.invariant.2 (known.info.ensures.ok known.in_ok-info.is)))
+
+pub invoking-infos-returns {𝓁} : needs.invoking-infos-returns-goal {𝓁}
+invoking-infos-returns known = omega only (ap (λ m. m.size) known.end-m, known.loop-i.invariant.1)
+
+pub invoking-metas-loop-i-init {𝓁} : needs.invoking-metas-loop-i-init-goal {𝓁}
+invoking-metas-loop-i-init known = (omega, known.requires.unnamed-1, none_yet _)
+
+pub invoking-metas-loop-i-preserved {𝓁} : needs.invoking-metas-loop-i-preserved-goal {𝓁}
+invoking-metas-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let suc_i : known.i.result ≡ suc i = omega only known.i.is in
+    let there = map_there shown_named known.args.accounts.now i known.element-accounts.value known.element-accounts.is in
+    rw suc_i (omega only (known.loop-i-test.is, known.len.ensures.value), known.push.ensures.value,
+      subst (Adds known.args.m.old _) (sym (metas_more (map shown_named known.args.accounts.now) i _ there))
+        (more known.loop-i.invariant.2 ((more (known.word.ensures.ok known.in_ok-word.is)
+          (subst (λ f. Adds known.borrow-word.new known.borrow-push.new [ f ]) known.flags.ensures.value
+            (known.push.ensures.ok known.in_ok-push.is))))))
+
+pub invoking-metas-returns {𝓁} : needs.invoking-metas-returns-goal {𝓁}
+invoking-metas-returns known = omega only (ap (λ m. m.size) known.end-m, known.loop-i.invariant.1)
+
+pub invoking-infos-returns-clause-ok {𝓁} : needs.invoking-infos-returns-clause-ok-goal {𝓁}
+invoking-infos-returns-clause-ok known _ =
+    let ns = map shown_named known.args.accounts.now in
+    let all : take known.loop-i.i ns ≡ ns =
+      take_of_length-le ns (omega only (length-map known.args.accounts.now shown_named, known.loop-i-test.is, known.len.ensures.value)) in
+    subst (Adds known.args.m.old known.args.m.new) (ap infos all)
+      (subst (λ m. Adds known.args.m.old m (infos (take known.loop-i.i ns))) (sym known.end-m) known.loop-i.invariant.2)
+
+pub invoking-metas-returns-clause-ok {𝓁} : needs.invoking-metas-returns-clause-ok-goal {𝓁}
+invoking-metas-returns-clause-ok known _ =
+    let ns = map shown_named known.args.accounts.now in
+    let all : take known.loop-i.i ns ≡ ns =
+      take_of_length-le ns (omega only (length-map known.args.accounts.now shown_named, known.loop-i-test.is, known.len.ensures.value)) in
+    subst (Adds known.args.m.old known.args.m.new) (ap metas all)
+      (subst (λ m. Adds known.args.m.old m (metas (take known.loop-i.i ns))) (sym known.end-m) known.loop-i.invariant.2)
+
+pub invoking-infos-info-requires {𝓁} : needs.invoking-infos-info-requires-goal {𝓁}
+invoking-infos-info-requires known = record {
+  unnamed-1 = known.loop-i.invariant.1;
+  unnamed-2 = placed_at (map shown_named known.args.accounts.now) known.loop-i.i _ known.requires.unnamed-2
+    (map_there shown_named known.args.accounts.now known.loop-i.i known.element-accounts.value known.element-accounts.is);
+}
+
+pub invoking-metas-overflow_add-start {𝓁} : needs.invoking-metas-overflow_add-start-goal {𝓁}
+invoking-metas-overflow_add-start known =
+    let placed =
+      placed_at (map shown_named known.args.accounts.now) known.loop-i.i _ known.requires.unnamed-2
+        (map_there shown_named known.args.accounts.now known.loop-i.i known.element-accounts.value known.element-accounts.is) in
+    omega only (placed.1, known.wide_words.address_space)
+
+pub invoking-signs-loop-i-init {𝓁} : needs.invoking-signs-loop-i-init-goal {𝓁}
+invoking-signs-loop-i-init known =
+    (omega, known.requires.unnamed-1, omega only (mul-zero known.args.each), omega, none_yet _)
+
+pub invoking-signs-overflow_add-next {𝓁} : needs.invoking-signs-overflow_add-next-goal {𝓁}
+invoking-signs-overflow_add-next known =
+    omega only (known.loop-i.invariant.3, known.loop-i.invariant.0, known.requires.unnamed-2.0, known.requires.unnamed-2.1,
+      known.requires.unnamed-2.2, known.wide_words.address_space)
+
+pub invoking-signs-loop-i-preserved {𝓁} : needs.invoking-signs-loop-i-preserved-goal {𝓁}
+invoking-signs-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let suc_i : known.i.result ≡ suc i = omega only known.i.is in
+    let wider : known.args.each * suc i ≡ known.args.each * i + known.args.each = mul-suc known.args.each i in
+    let next : known.next.result ≡ known.args.at + 16 * (known.args.each * suc i) =
+      omega only (known.next.is, known.loop-i.invariant.2, wider) in
+    rw suc_i (omega only known.loop-i-test.is, known.word-2.ensures.value, next,
+      omega only (known.next.is, known.loop-i.invariant.3, known.requires.unnamed-2.1),
+      more known.loop-i.invariant.4
+        (subst (λ n. Adds known.loop-i.m known.borrow-word-2.new [ word n, word known.args.each ]) known.loop-i.invariant.2
+          (more (known.word.ensures.ok known.in_ok-word.is) (known.word-2.ensures.ok known.in_ok-word-2.is))))
+
+pub invoking-signs-returns-clause-ok {𝓁} : needs.invoking-signs-returns-clause-ok-goal {𝓁}
+invoking-signs-returns-clause-ok known _ =
+    let all : known.loop-i.i ≡ known.args.signers = omega only (known.loop-i-test.is, known.loop-i.invariant.0) in
+    subst (λ n. Adds known.args.m.old known.args.m.new (signer_words known.args.at known.args.each n)) all
+      (subst (λ m. Adds known.args.m.old m (signer_words known.args.at known.args.each known.loop-i.i)) (sym known.end-m)
+        known.loop-i.invariant.4)
+
+pub invoking-places-loop-i-init {𝓁} : needs.invoking-places-loop-i-init-goal {𝓁}
+invoking-places-loop-i-init known = (omega, known.requires.unnamed-1, omega, omega, none_yet _)
+
+pub invoking-places-overflow_add-next {𝓁} : needs.invoking-places-overflow_add-next-goal {𝓁}
+invoking-places-overflow_add-next known =
+    omega only (known.loop-i.invariant.3, known.loop-i.invariant.0, known.requires.unnamed-2.0, known.requires.unnamed-2.1,
+      known.ranges-seed.seed-length, known.len-3.ensures.value,
+      short_at (shown_seeds known.args.seeds.now) known.loop-i.i _ known.requires.unnamed-2.2
+        (map_there _ known.args.seeds.now known.loop-i.i known.element-seeds.value known.element-seeds.is),
+      known.wide_words.address_space)
+
+pub invoking-places-loop-i-preserved {𝓁} : needs.invoking-places-loop-i-preserved-goal {𝓁}
+invoking-places-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let seeds = shown_seeds known.args.seeds.now in
+    let seed = known.element-seeds.value.now in
+    let suc_i : known.i.result ≡ suc i = omega only known.i.is in
+    let there = map_there (λ s. s.now) known.args.seeds.now i known.element-seeds.value known.element-seeds.is in
+    let short = short_at seeds i seed known.requires.unnamed-2.2 there in
+    rw suc_i (omega only (known.loop-i-test.is, known.len.ensures.value), known.word-2.ensures.value,
+      omega only (known.next.is, known.len-3.ensures.value, known.loop-i.invariant.2, seed_length seeds i seed there),
+      omega only (known.next.is, known.len-3.ensures.value, known.loop-i.invariant.3, short),
+      subst (Adds known.args.m.old known.borrow-word-2.new) (sym (seeds_more known.args.at seeds i seed there))
+        (more known.loop-i.invariant.4
+          (subst (λ n. Adds known.loop-i.m known.borrow-word-2.new [ word n, word (length seed) ]) known.loop-i.invariant.2
+            (subst (λ n. Adds known.loop-i.m known.borrow-word-2.new [ word known.loop-i.next, word n ]) known.len-2.ensures.value
+              (more (known.word.ensures.ok known.in_ok-word.is) (known.word-2.ensures.ok known.in_ok-word-2.is))))))
+
+pub invoking-all-loop-i-init {𝓁} : needs.invoking-all-loop-i-init-goal {𝓁}
+invoking-all-loop-i-init known = (omega, known.requires, none_yet _)
+
+pub invoking-all-loop-i-preserved {𝓁} : needs.invoking-all-loop-i-preserved-goal {𝓁}
+invoking-all-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let suc_i : known.i.result ≡ suc i = omega only known.i.is in
+    let there = map_there (λ s. s.now) known.args.seeds.now i known.element-seeds.value known.element-seeds.is in
+    rw suc_i (omega only (known.loop-i-test.is, known.len.ensures.value), known.push.ensures.value,
+      subst (Adds known.args.m.old known.borrow-push.new) (sym (take_one (shown_seeds known.args.seeds.now) i _ there))
+        (more known.loop-i.invariant.2 (known.push.ensures.ok known.in_ok-push.is)))
+
+pub invoking-places-returns-clause-ok {𝓁} : needs.invoking-places-returns-clause-ok-goal {𝓁}
+invoking-places-returns-clause-ok known _ =
+    let seeds = shown_seeds known.args.seeds.now in
+    let all : take known.loop-i.i seeds ≡ seeds =
+      take_of_length-le seeds (omega only (length-map known.args.seeds.now (λ s. s.now), known.loop-i-test.is, known.len.ensures.value)) in
+    subst (λ l. Adds known.args.m.old known.args.m.new (seed_words known.args.at l)) all
+      (subst (λ m. Adds known.args.m.old m (seed_words known.args.at (take known.loop-i.i seeds))) (sym known.end-m) known.loop-i.invariant.4)
+
+pub invoking-all-returns-clause-ok {𝓁} : needs.invoking-all-returns-clause-ok-goal {𝓁}
+invoking-all-returns-clause-ok known _ =
+    let seeds = shown_seeds known.args.seeds.now in
+    let all : take known.loop-i.i seeds ≡ seeds =
+      take_of_length-le seeds (omega only (length-map known.args.seeds.now (λ s. s.now), known.loop-i-test.is, known.len.ensures.value)) in
+    subst (λ l. Adds known.args.m.old known.args.m.new (l)) all
+      (subst (λ m. Adds known.args.m.old m (take known.loop-i.i seeds)) (sym known.end-m) known.loop-i.invariant.2)
+
+pub invoking-first-returns-clause-ok {𝓁} : needs.invoking-first-returns-clause-ok-goal {𝓁}
+invoking-first-returns-clause-ok known is =
+    let signers : known.signers_at.result ≡ signers_at known.args.accounts = omega only (known.signers_at.is, known.metas_at.is) in
+    let bytes : known.bytes_at.result ≡ bytes_at known.args.accounts known.args.signers known.args.seeds =
+      omega only (known.bytes_at.is, signers) in
+    let words : (s b m : ℕ) → List (List ℕ) = λ s b m. [
+        word (HEAP + 40), word (HEAP + 80), word (known.args.accounts + 1), word s, word known.args.signers,
+        word (known.args.program.now.start + 8), word m, word known.args.accounts, word b, word known.args.bytes
+      ] in
+    let sent : Adds known.args.m.old known.args.m.new (words known.signers_at.result known.bytes_at.result known.metas_at.result) =
+      more (more (more (more (more (more (more (more (more (more (none_yet _) (known.word.ensures.ok known.in_ok-word.is)) (known.word-2.ensures.ok known.in_ok-word-2.is)) (known.word-3.ensures.ok known.in_ok-word-3.is)) (known.word-4.ensures.ok known.in_ok-word-4.is)) (known.word-5.ensures.ok known.in_ok-word-5.is)) (known.word-6.ensures.ok known.in_ok-word-6.is)) (known.word-7.ensures.ok known.in_ok-word-7.is)) (known.word-8.ensures.ok known.in_ok-word-8.is)) (known.word-9.ensures.ok known.in_ok-word-9.is)) (known.word-10.ensures.ok is) in
+    subst (λ s. Adds known.args.m.old known.args.m.new (words s (bytes_at known.args.accounts known.args.signers known.args.seeds) (HEAP + 136 + 56 * known.args.accounts))) signers
+      (subst (λ b. Adds known.args.m.old known.args.m.new (words known.signers_at.result b (HEAP + 136 + 56 * known.args.accounts))) bytes
+        (subst (λ m. Adds known.args.m.old known.args.m.new (words known.signers_at.result known.bytes_at.result m)) known.metas_at.is sent))
+
+pub invoking-gather-returns {𝓁} : needs.invoking-gather-returns-goal {𝓁}
+invoking-gather-returns known m is =
+    let c = shown_call known.args.program.now known.args.accounts.now known.args.bytes.now known.args.signers known.args.each
+      known.args.seeds.now in
+    let start : _ = record { bytes = native.List.replicate 1024 0; size = 0 } in
+    let count : (n : ℕ) → n ≡ length known.args.accounts.now → n ≡ length c.accounts =
+      λ n long. long ∙ sym (length-map known.args.accounts.now shown_named) in
+    let seeds : (n : ℕ) → n ≡ length known.args.seeds.now → n ≡ length c.seeds =
+      λ n long. long ∙ sym (length-map known.args.seeds.now (λ s. s.now)) in
+    let a = count known.len-3.result known.len-3.ensures.value in
+    let b = known.len-4.ensures.value in
+    let d = seeds known.len-5.result known.len-5.ensures.value in
+    let first : Adds start known.borrow-first.new (first_words c.program (length c.accounts) (length c.bytes) c.signers (length c.seeds)) =
+      subst (λ n. Adds start known.borrow-first.new (first_words c.program n (length c.bytes) c.signers (length c.seeds))) a
+        (subst (λ n. Adds start known.borrow-first.new (first_words c.program known.len-3.result n c.signers (length c.seeds))) b
+          (subst (λ n. Adds start known.borrow-first.new (first_words c.program known.len-3.result known.len-4.result c.signers n)) d
+            (known.first.ensures.ok known.in_ok-first.is))) in
+    let seeds_at : known.seeds_at.result ≡ signers_at (length c.accounts) + 16 * c.signers =
+      omega only (known.seeds_at.is, count known.len.result known.len.ensures.value, count known.len-2.result known.len-2.ensures.value) in
+    let bytes_end : known.seeds_at.result + 16 * known.len-6.result + known.len-7.result
+        ≡ bytes_at (length c.accounts) c.signers (length c.seeds) + length c.bytes =
+      omega only (seeds_at, seeds known.len-6.result known.len-6.ensures.value, known.len-7.ensures.value) in
+    let all : Adds start known.borrow-all.new (call_words c) =
+      more first (more (known.infos.ensures.ok known.in_ok-infos.is) (more (known.info.ensures.ok known.in_ok-info.is)
+        (more (known.metas.ensures.ok known.in_ok-metas.is)
+          (more (subst (λ at. Adds known.borrow-metas.new known.borrow-signs.new (signer_words at c.each c.signers)) seeds_at
+              (known.signs.ensures.ok known.in_ok-signs.is))
+            (more (subst (λ at. Adds known.borrow-signs.new known.borrow-places.new (seed_words at c.seeds)) bytes_end
+                (known.places.ensures.ok known.in_ok-places.is))
+              (more (known.push.ensures.ok known.in_ok-push.is) (known.all.ensures.ok known.in_ok-all.is))))))) in
+    let same : known.borrow-all.new ≡ m = grind is in
+    subst (λ m. (m.size ≤ 1024) × (so_far m ≡ joined (call_words c))) same (known.all.ensures.value, all.is)
+
+pub invoking-invoke-write-always {𝓁} : needs.invoking-invoke-write-always-goal {𝓁}
+invoking-invoke-write-always known =
+    let c = shown_call known.args.program.now known.args.accounts.now known.args.bytes.now known.args.signers known.args.each
+      known.args.seeds.now in
+    let sent : known.index.result.now ≡ joined (call_words c) =
+      known.index.ensures.value ∙ (known.gather-m.ensures.value known.in_ok-m.field-0 known.in_ok-m.is).1 in
+    own_steps λ now it.
+      appended known.requires.io (λ call is. Fine.invokes c known.requires.plain is)
+        (subst (λ (bytes : List ℕ). Appends (request "write" [ INVOKE, length bytes ] [ bytes ]) known.io.old now) sent it)
+
+pub invoking-invoke-returns {𝓁} : needs.invoking-invoke-returns-goal {𝓁}
+invoking-invoke-returns known =
+    let c = shown_call known.args.program.now known.args.accounts.now known.args.bytes.now known.args.signers known.args.each
+      known.args.seeds.now in
+    let sent : known.index.result.now ≡ joined (call_words c) =
+      known.index.ensures.value ∙ (known.gather-m.ensures.value known.in_ok-m.field-0 known.in_ok-m.is).1 in
+    let it = subst (λ (bytes : List ℕ). Appends (request "write" [ INVOKE, length bytes ] [ bytes ]) known.io.old known.write.io)
+      sent known.write.ensures.io.0 in
+    record {
+      plain = tt;
+      io = (appended known.requires.io (λ call is. Fine.invokes c known.requires.plain is) it, λ _. has_asked {parts = call_words c} it);
+    }

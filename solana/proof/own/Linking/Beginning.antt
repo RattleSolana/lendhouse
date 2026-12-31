@@ -1,0 +1,201 @@
+-- As the program starts, its memory is well formed, and it has what MIR's first memory has.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use each_at
+from RattleFunction.Agreement use Agree, IsWellFormed, block_is, has_byte, is_outside_mir, is_real
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use any_found, by_test
+from RattleFunction.Proofs.Frame use block_found
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Options use any, is_some, repeat
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use BlockId, uninit
+from RattleMemory.Memory use Block, is_stack, new_block, pages, static
+from RattleMini.Item use static_item
+from RattleMini.Program use is_among, program_of
+from RattleMini.Source use Source
+from RattleMiniProof.Data.Chunks use length-repeat
+from RattleMiniProof.Data.Given use IsGiven, address_in
+from RattleMiniProof.Host use Describes
+from RattleMiniProof.Linking.Checks use statics_are_distinct
+from RattleMiniProof.Linking.FirstMemory use FirstMemory, IsStatic, first_memory, place_of
+from RattleMiniProof.Linking.Hosted use bytes, is_given, setting
+from RattleMiniProof.Linking.Pieces use IsLinked, Pieces, bytes_from
+from RattleMiniProof.Linking.Placed use program
+from RattleMiniProof.Whole.Formed use ArePlaced, is_false
+from Solana.Linker use Layout, image_start, places
+from SolanaMachine.Loading use Starts
+from SolanaMachine.Machine use Core
+from native.Bool use ltb
+from native.List use get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length, length-append
+from std.Bool use false, false≢true, true, ◌&&◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (source : Source) (ids : List StaticId) (layout : Layout) (pieces : Pieces)
+    (linked : IsLinked source ids layout pieces)
+    (is_for_x86 : source.declarations.target ≡ x86_64) where
+  abbrev image_bytes : (address : ℕ) → Option ℕ
+  image_bytes = bytes source ids layout pieces linked is_for_x86
+
+  abbrev pub given : IsGiven image_bytes image_start (places layout) (program_of source ids) (is_among ids)
+  given = is_given source ids layout pieces linked is_for_x86
+
+  abbrev the_setting : Setting
+  the_setting = setting source ids layout pieces linked is_for_x86
+
+  pub at_first : FirstMemory image_start given
+  at_first = first_memory image_start given (statics_are_distinct source ids (places layout) linked.is_complete)
+
+  pub is_low : (address n : ℕ)
+      → image_bytes address ≡ some n
+      → (image_start ≤ address) × (address < 2 ^ 32)
+        × (get_elem? (program source ids layout pieces linked).constants address ≡ some n)
+  is_low address n found =
+      let constants = (program source ids layout pieces linked).constants in
+      by_test (ltb address image_start) (λ early. absurd (cc only (rw early at found)))
+        λ late.
+          let there = rw late at found in
+          let page = repeat image_start 0 in
+          let size : length constants ≤ 2 ^ 32 =
+            omega only (length-append page (bytes_from pieces.constants), length-repeat image_start 0,
+              linked.constants_laid.size, linked.constants_fit) in
+          let cases : (address < 2 ^ 32) ⊎ (2 ^ 32 ≤ address) = omega in
+          elim cases [
+            | inl below ↦ (grind_qf only late, below, there)
+            | inr above ↦ absurd (
+                cc only (there, get_elem?-eq-none constants {n = address} (omega only (above, size))))
+          ]
+
+  mod _ (start : Core) (starts : Starts (program source ids layout pieces linked) start) where
+    has_image : (address n : ℕ) → image_bytes address ≡ some n → start.bytes address ≡ n
+    has_image address n found =
+        let constants = (program source ids layout pieces linked).constants in
+        let there = (is_low address n found).2 in
+        let cases : (address < length constants) ⊎ (length constants ≤ address) = omega in
+        elim cases [
+          | inl inside ↦
+              starts.has_constants address inside
+              ∙ some-injective _ _ (sym (get_elem?-eq-get_or constants 0 {n = address} inside) ∙ there)
+          | inr past ↦ absurd (cc only (there, get_elem?-eq-none constants {n = address} past))
+        ]
+
+    -- What holds of each block
+    record IsKnown (block : Block) : Type 0 where
+      it : IsStatic image_start given (λ bytes. bytes) [] block
+      kind : block.kind ≡ static it.item.id
+      place : block.addresses.start ≡ image_start + it.emitted.offset
+      size : block.addresses.size ≡ it.emitted.layout.size
+      is_constant : block.writable ≡ false
+      is_hidden : block.exposed ≡ false
+      is_low : end_of block.addresses ≤ 2 ^ 32
+
+    known_block : (id : BlockId) (block : Block) → get_elem? at_first.memory id ≡ some block → IsKnown block
+    known_block id block found =
+        let it = each_at _ at_first.memory at_first.are_statics id block found in
+        record {
+          it = it;
+          kind = ap (λ (own : Block). own.kind) it.is_block;
+          place = ap (λ (own : Block). own.addresses.start) it.is_block;
+          size = ap (λ (own : Block). own.addresses.size) it.is_block;
+          is_constant = ap (λ (own : Block). own.writable) it.is_block ∙ it.emitted.is_constant;
+          is_hidden = ap (λ (own : Block). own.exposed) it.is_block;
+          is_low =
+              omega only (ap (λ (own : Block). own.addresses.start) it.is_block,
+                ap (λ (own : Block). own.addresses.size) it.is_block, it.emitted.is_low);
+        }
+
+    known_byte : (address : ℕ)
+        → any (has_byte address) at_first.memory ≡ true
+        → (image_start ≤ address) × (address < 2 ^ 32)
+    known_byte address some_has =
+        let (id, block, there, has) = any_found (has_byte address) at_first.memory some_has in
+        let it = known_block id block there in
+        (grind_qf only (has, it.place), grind_qf only (has, it.is_low))
+
+    are_real : (id : BlockId)
+        → id < length (program_of source ids).statics
+        → block_is is_real at_first.memory id ≡ true
+    are_real id inside =
+        let below : id < length at_first.memory = omega only (inside, at_first.count) in
+        let block = get_or at_first.memory id (new_block pages (range 0 0) λ _. uninit) in
+        let there = get_elem?-eq-get_or at_first.memory (new_block pages (range 0 0) λ _. uninit) {n = id} below in
+        let it = known_block id block there in
+        rw there (grind_qf only (it.place, it.is_low))
+
+    is_outside : (address : ℕ)
+        → is_outside_mir the_setting address ≡ true
+        → (n : ℕ) × (image_bytes address ≡ some n)
+    is_outside address outside =
+        elim (image_bytes address) as (λ found. is_some found ≡ true → (n : ℕ) × (found ≡ some n)) [
+          | some n ↦ λ _. (n, refl)
+          | none ↦ λ never. absurd (cc only never)
+        ]
+          (grind_qf only outside)
+
+    pub is_formed : IsWellFormed the_setting at_first.memory start.bytes
+    is_formed = record {
+      has_bytes = starts.are_bytes;
+      has_image = has_image;
+      is_mapped = λ address mapped.
+          by_test (any (has_byte address) at_first.memory)
+            (λ in_mir. omega only (known_byte address in_mir))
+            λ not_there.
+              by_test (in_range (the_setting).stack address)
+                (λ on_stack. grind_qf only on_stack)
+                λ not_on_stack.
+                  let (n, found) = is_outside address (grind_qf only (mapped, not_there, not_on_stack)) in
+                  omega only (is_low address n found);
+      image_is_apart = λ address outside.
+          let (n, found) = is_outside address outside in
+          let low = is_low address n found in
+          let nothing =
+            is_false (any (λ (block : Block). has_byte address block && block.writable) at_first.memory)
+              λ some_has.
+                let (id, block, there, has) = any_found _ at_first.memory some_has in
+                false≢true (sym (known_block id block there).is_constant ∙ grind_qf only has) in
+          grind_qf only (low, nothing);
+      cache_is_apart = λ address never. absurd (grind_qf only never);
+      has_statics = λ id block item there holds. 
+          let it = known_block id block there in
+          let is_it : it.it.item.id ≡ item = grind_qf only (rw it.kind at holds) in
+          (grind_qf only (it.place, it.is_low),
+            it.place ∙ sym (ap (address_in image_start (places layout)) (ap static_item (sym is_it)) ∙ rw it.it.emitted.is_placed refl));
+      are_disjoint = λ id other address both.
+          let (first, at_first_id, has) = block_found (has_byte address) at_first.memory id (grind_qf only both) in
+          let (second, at_other, has_too) = block_found (has_byte address) at_first.memory other (grind_qf only both) in
+          at_first.are_apart id other first second address at_first_id at_other has has_too;
+      owns_stack = λ id block address there has on_stack.
+          let it = known_block id block there in absurd (grind_qf only (has, on_stack, it.is_low));
+    }
+
+    -- Nothing is on the stack.
+    pub none_is_own : (id : BlockId) (block : Block)
+        → get_elem? at_first.memory id ≡ some block
+        → is_stack block.kind ≡ false
+    none_is_own id block there = rw (known_block id block there).kind refl
+
+    pub are_placed : ArePlaced the_setting at_first.memory
+    are_placed = record {
+      each = λ id block there.
+          let it = known_block id block there in
+          (omega only it.place, λ on_stack. absurd (grind_qf only (on_stack, it.kind)),
+            λ exposed. absurd (grind_qf only (exposed, it.is_hidden)), λ _. omega only it.is_low);
+    }
+
+    pub agrees : Agree (Describes image_start (places layout)) at_first.memory start.bytes
+    agrees id block address there has =
+        let it = known_block id block there in
+        let own = it.it in
+        let i = address - (image_start + own.emitted.offset) in
+        let inside : i < own.emitted.layout.size = grind_qf only (has, it.place, it.size) in
+        let is_at : image_start + own.emitted.offset + i ≡ address = grind_qf only (has, it.place) in
+        let (n, found, encodes) = own.emitted.encodes at_first.memory i are_real inside in
+        let is_there = has_image address n (ap image_bytes (sym is_at) ∙ found) in
+        let within : in_range (place_of image_start given own.item own.emitted) address ≡ true = grind_qf only (inside, is_at) in
+        let is_byte : block.contents address ≡ own.emitted.bytes i =
+          ap (λ (one : Block). one.contents address) own.is_block ∙ rw within refl in
+        rw (is_there, is_byte) encodes

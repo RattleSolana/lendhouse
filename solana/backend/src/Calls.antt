@@ -1,0 +1,166 @@
+-- Parts of this are Rattle's, from its bootstrap/backend/src/Statements/Calls.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- Calls, and the two ends of a function. Every value takes one word: itself, or its address.
+--
+-- The first six arguments go in `r1` to `r6`, and the address of a result that isn't a word in `r7`. Further
+-- arguments go at the lowest end of the caller's frame. A result that is a word comes back in `r0`.
+--
+-- Frames grow downward, in the 256 KiB that the machine has for them. The caller moves `r9` to the end of
+-- its own frame. The machine keeps `r6` to `r9` over a call, so a function has nothing to restore.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.object.types use symbol-Runtime as Runtime
+from RattleDenotation.Context use Context
+from RattleLanguage.Options use bind, traverse, ◌>>=◌
+from Prim.Native.String use String
+from RattleLanguage.Syntax use Operand
+from RattleLanguage.Types use Concrete
+from RattleMini.Control use routine_named
+from RattleMini.Code use Code, given, nothing, size_of, ◌++◌
+from RattleMini.Item use Item, Places, routine_item
+from RattleMini.Objects use object
+use RattleMini.Operands
+use RattleMini.Words as Words
+from RattleMini.Statements.Calls use
+    Passed, a_number, address_at, as_word, is_word, lay, or_invalid, word_at
+from RattleMini.Words use Command, Word, above, address_of, below, load, skip, ◌⨾◌
+from Solana.Frames use Home, Plan, in_registers, result_depth, spare_depth
+use Solana.Isa as I
+from Solana.Isa use alu, alu_reg, call_reg, frame, jump_if, load_number, Reg, reg, system_call, under
+from Solana.Evaluate use into
+from Solana.Store use command_code
+from native.Bool use leb, ltb
+from native.List use length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub abort_hash : ℕ
+abort_hash = 3069975057
+
+-- The whole code of the routine that every abort goes to
+unfoldable pub abort_routine : Code
+abort_routine = system_call abort_hash
+
+-- It doesn't come back.
+unfoldable pub go_to : Places → Item → Code
+go_to places item = into places (address_of item) 0 0 ++ call_reg 0
+
+unfoldable pub put : Reg → Passed → Code
+put r (word_at depth) = I.load Bits64 r (under frame depth)
+put r (address_at depth) = alu_reg I.mov r frame ++ alu I.sub r depth
+put r (a_number n) = load_number r (n % 2 ^ 64)
+
+unfoldable pub keep_result : Home → Code
+keep_result home = elim home.size [
+  | zero ↦ nothing
+  | suc _ ↦ I.store Bits64 (under frame home.depth) 0
+]
+
+mod _ (plan : Plan) where
+  unfoldable pub pass : (index : ℕ) → Passed → Code
+  pass index it = elim (ltb index in_registers) [
+    | true ↦ put (suc index) it
+    | false ↦ put 0 it ++ I.store Bits64 (under frame (plan.size - 8 * (index - in_registers))) 0
+  ]
+
+  unfoldable pub pass_all : (index : ℕ) → List Passed → Code
+  pass_all _ [] = nothing
+  pass_all index (first ∷ rest) = pass index first ++ pass_all (suc index) rest
+
+  unfoldable pub call_code : Places → (target : Word) → List Passed → (result : Home) → Code
+  call_code places target passed result =
+      given (leb (plan.limit + 8 * (length passed - in_registers)) plan.size) (into places target 8 0)
+      ++ (pass_all 0 passed
+      ++ (put 7 (address_at result.depth)
+      ++ (alu I.sub frame plan.size ++ call_reg 8)))
+
+  -- The callee returns to this.
+  unfoldable pub after_return : (result : Home) → Code
+  after_return result =
+      alu I.add frame plan.size
+      ++ elim (is_word result.type) [ true ↦ keep_result result | false ↦ nothing ]
+
+-- ---- Entering
+
+-- What comes in a register is kept: a word in its home, and an address for later.
+unfoldable pub keep : (index : ℕ) → Home → Code
+keep index home = elim (ltb index in_registers) [
+  | true ↦ elim (is_word home.type) [
+    | true ↦ elim home.size [
+      | zero ↦ nothing
+      | suc _ ↦ I.store Bits64 (under frame home.depth) (suc index)
+    ]
+    | false ↦ I.store Bits64 (under frame (spare_depth index)) (suc index)
+  ]
+  | false ↦ nothing
+]
+
+abbrev pub incoming : (index : ℕ) → Word
+incoming index = elim (ltb index in_registers) [
+  | true ↦ below (spare_depth index)
+  | false ↦ above (8 * (index - in_registers))
+]
+
+unfoldable pub receive : (index : ℕ) → Home → Command
+receive index home = elim (is_word home.type) [
+  | true ↦ elim (ltb index in_registers) [
+    | true ↦ skip
+    | false ↦ Words.copy home.size (below home.depth) (incoming index)
+  ]
+  | false ↦ Words.copy home.size (below home.depth) (load Bits64 (incoming index))
+]
+
+unfoldable pub keep_all : Plan → (count : ℕ) → Option Code
+keep_all _ zero = some nothing
+keep_all plan (suc index) = do
+  earlier ← keep_all plan index
+  home ← plan.home index
+  some (earlier ++ keep index home)
+
+unfoldable pub receive_all : Plan → (count : ℕ) → Option Command
+receive_all _ zero = some skip
+receive_all plan (suc index) = do
+  earlier ← receive_all plan index
+  home ← plan.home index
+  some (earlier ⨾ receive index home)
+
+-- A frame ends at least this far from the end of the stack.
+abbrev pub least_pointer : ℕ
+least_pointer = 0x2_0000_0200
+
+unfoldable pub prologue : Places → Plan → (parameters : ℕ) → Code
+prologue places plan parameters =
+    let fails = go_to places (routine_item Runtime.Overflow) in
+    load_number 0 (least_pointer + plan.size)
+    ++ (jump_if I.ge frame (reg 0) (size_of fails) ++ (fails
+    ++ (I.store Bits64 (under frame result_depth) 7
+    ++ (or_invalid (keep_all plan parameters)
+    ++ or_invalid (bind (receive_all plan parameters) λ it. some (command_code places it))))))
+
+mod _ (context : Context) (plan : Plan) (places : Places) where
+  unfoldable pub function_call :
+      (target : Word) → List Operand → (result : Home) (top : ℕ) → Option Code
+  function_call target arguments result top = bind (lay context plan places arguments top) λ laid. some (
+      command_code places laid.command
+      ++ (call_code plan places target laid.passed result ++ after_return plan result))
+
+  -- `result` is the function's result type.
+  unfoldable pub return_code : (result : Concrete) → Operand → Option Code
+  return_code result a = elim (is_word result) [
+    | true ↦ bind (as_word context plan a) λ it. some (put 0 it ++ I.leave)
+    | false ↦
+        bind
+          (Operands.write context plan places a (object (load Bits64 (below result_depth)) result))
+          λ writes. some (command_code places writes ++ I.leave)
+  ]
+
+  -- A system call of Rattle's goes to the routine that stands for it.
+  unfoldable pub system_call_code : (name : String) → List Operand → (result : Home) → Option Code
+  system_call_code name operands result = do
+    target ← Operands.item_address context plan places (routine_item (routine_named name))
+    passed ← traverse (as_word context plan) (take 6 operands)
+    some (
+        call_code plan places target passed result
+        ++ (alu I.add frame plan.size ++ keep_result result))

@@ -1,0 +1,29 @@
+-- When the calls of Solana's machine are those of a program's story, as ../specs/World.antt has it
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Machine use load
+from Rattle.onchain.specs.Steps use Answers
+from Rattle.onchain.specs.World use Ask, HEAP, World, read
+from SolanaMachine.Machine use outside
+from SolanaMachine.Runs use Asked
+from SolanaMachine.Story use byte_of
+from native.List use length
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- `ask` is what the program's story has for `call`, a call of Solana's, and `after` the memory that it left.
+pub record IsCall (it : Ask) (left : World) (call : Asked) : Type 0 where
+  pub hash : it.hash ≡ call.hash
+  -- The first five words that were sent are its arguments.
+  pub arguments : (r : ℕ) → r < 5 → call.before.register (suc r) ≡ load 8 (8 * r) (byte_of it.words)
+  -- They all stand there.
+  pub sent : read it.before (length it.words) HEAP ≡ it.words
+  pub before : (address : ℕ) → outside ≤ address → call.before.bytes address ≡ it.before address
+  pub succeeds : call.after.register 0 ≡ 0
+  pub after : (address : ℕ) → outside ≤ address → left address ≡ call.after.bytes address
+
+-- The calls from number `k` on
+abbrev pub AreCalls : (answers : Answers) (k : ℕ) → List Ask → List Asked → Type 0
+AreCalls answers k [] [] = Unit {0}
+AreCalls answers k (it ∷ asked) (call ∷ calls) = IsCall it (answers k) call × AreCalls answers (suc k) asked calls
+AreCalls answers k _ _ = ⊥

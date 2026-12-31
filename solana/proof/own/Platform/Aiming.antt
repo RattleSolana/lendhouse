@@ -1,0 +1,105 @@
+-- A careful request has Solana write outside the program's own memory only.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Machine use load
+from RattleLanguage.Bytes use in_range, range
+from RattleThreads.Proofs.Solo.Stretches use both_hold as both
+from RattleMiniProof.Whole.Careful use ask_is_careful, info_is_careful, infos_are_careful, word_in
+from SolanaMachine.Machine use
+    AimsOutside, Core, InfoIsOutside, clock_hash, create_hash, find_hash, info_size, invoke_hash, outside,
+    sysvar_hash, written
+from SolanaMachine.Story use byte_of
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List
+from std.Path use ap, ap₂, refl, ◌∙◌, ◌≡◌
+
+-- What is written is what is loaded.
+pub loads_what_is_there : (count size index : ℕ) (new bytes : ℕ → ℕ)
+    → index + count ≤ size
+    → load count (outside + index) (written outside size new bytes) ≡ load count index new
+unfolding load
+loads_what_is_there zero _ _ _ _ _ = refl
+loads_what_is_there (suc count) size index new bytes inside =
+    let there : in_range (range outside size) (outside + index) ≡ true = grind_qf only inside in
+    let at : outside + index - outside ≡ index = omega only in
+    let first : written outside size new bytes (outside + index) ≡ new index = rw there (ap new at) in
+    let next : outside + index + 1 ≡ outside + (index + 1) = omega only in
+    ap₂ (λ a b. a % 256 + 256 * b) first
+      (ap (λ from. load count from (written outside size new bytes)) next
+        ∙ loads_what_is_there count size (index + 1) new bytes (omega only inside))
+
+five_hold : (a b c d e : Bool)
+    → a && (b && (c && (d && e))) ≡ true
+    → (a ≡ true) × (b ≡ true) × (c ≡ true) × (d ≡ true) × (e ≡ true)
+five_hold _ _ _ _ _ all_hold = grind_qf only all_hold
+
+each_is_careful : (sent : List ℕ) (size place count : ℕ)
+    → infos_are_careful sent size place count ≡ true
+    → (i : ℕ) → i < count → info_is_careful sent size (place + info_size * i) ≡ true
+each_is_careful _ _ _ zero _ _ never = absurd (omega only never)
+each_is_careful sent size place (suc count) each zero _ =
+    let first : info_is_careful sent size place ≡ true = (both (info_is_careful sent size place) (infos_are_careful sent size (place + info_size) count) each).0 in
+    let same : place + info_size * 0 ≡ place = omega only in
+    ap (λ at. info_is_careful sent size at) same ∙ first
+each_is_careful sent size place (suc count) each (suc i) below =
+    let rest = (both (info_is_careful sent size place) (infos_are_careful sent size (place + info_size) count) each).1 in
+    let same : place + info_size * suc i ≡ place + info_size + info_size * i = omega only in
+    ap (λ at. info_is_careful sent size at) same
+    ∙ each_is_careful sent size (place + info_size) count rest i (omega only below)
+
+either_one : (test : Bool) {a b : Bool} {A B : Type 0}
+    → (a ≡ true → A)
+    → (b ≡ true → B)
+    → cond test a b ≡ true
+    → cond test A B
+either_one true one _ = one
+either_one false _ two = two
+
+mod _ (hash size : ℕ) (sent : List ℕ) (bytes : ℕ → ℕ) (s : Core)
+    (same_bytes : s.bytes ≡ written outside size (byte_of sent) bytes)
+    (has_words : (r : ℕ) → r < 5 → s.register (suc r) ≡ word_in sent (8 * r)) where
+  word_there : (index place : ℕ) → place ≡ outside + index → index + 8 ≤ size
+      → load 8 place s.bytes ≡ word_in sent index
+  word_there index place at inside =
+      ap₂ (load 8) at same_bytes ∙ loads_what_is_there 8 size index (byte_of sent) bytes inside
+
+  is_outside_info : (place : ℕ) → info_is_careful sent size place ≡ true → InfoIsOutside s.bytes place
+  is_outside_info place careful =
+      let (above, inside, lamports, data_there, owner) = five_hold (leb outside place)
+        (leb (place - outside + info_size) size) (leb outside (word_in sent (place - outside + 8)))
+        (leb (outside + 8) (word_in sent (place - outside + 24)))
+        (leb outside (word_in sent (place - outside + 32))) careful in
+      let high : outside ≤ place = grind_qf only above in
+      let fits : place - outside + info_size ≤ size = grind_qf only inside in
+      record {
+        has_info = high;
+        has_lamports =
+            rw (word_there (place - outside + 8) (place + 8) (omega only high) (omega only fits))
+              (grind_qf only lamports);
+        has_data =
+            rw (word_there (place - outside + 24) (place + 24) (omega only high) (omega only fits))
+              (grind_qf only data_there);
+        has_owner =
+            rw (word_there (place - outside + 32) (place + 32) (omega only high) (omega only fits))
+              (grind_qf only owner);
+      }
+
+  pub aims_outside : ask_is_careful hash size sent ≡ true → AimsOutside hash s
+  aims_outside careful =
+      let (long, which) = both (leb 40 size) _ careful in
+      let whole : 40 ≤ size = grind_qf only long in
+      let word : (r : ℕ) → r < 5 → leb outside (word_in sent (8 * r)) ≡ true → outside ≤ s.register (suc r) =
+        λ r below high. rw (has_words r below) (grind_qf only high) in
+      either_one (eqb hash invoke_hash)
+        (λ infos i below.
+          let places : s.register 2 ≡ word_in sent 8 = has_words 1 omega in
+          let count : s.register 3 ≡ word_in sent 16 = has_words 2 omega in
+          rw places (
+            is_outside_info _ (each_is_careful sent size (word_in sent 8) (word_in sent 16) infos i (rw (← count) below))))
+        (either_one (eqb hash create_hash) (word 3 omega)
+          (either_one (eqb hash find_hash)
+            (λ two. let (first, second) = both (leb outside (word_in sent 24)) (leb outside (word_in sent 32)) two in (word 3 omega first, word 4 omega second))
+            (either_one (eqb hash clock_hash) (word 0 omega)
+              (either_one (eqb hash sysvar_hash) (word 1 omega) λ never. absurd (false≢true never)))))
+        which

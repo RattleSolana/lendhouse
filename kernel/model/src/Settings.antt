@@ -1,0 +1,237 @@
+-- No operation changes the settings of a listing or a pool, or what its vault has besides its cash. So
+-- what the kernel writes, which leaves them alone, is all that changed. This is what connects the kernel's
+-- view of a pool, `Loan`, to that of a transaction, `pool-under`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use eqb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Lists use some_injective
+from lendhouse.Spec use
+    Entry, Listing, ONE, Payment, Pool, Portfolio, Terms, addDebt, ceilDiv, dropDebt, isEmpty, leave, pay, put,
+    seizure, writeDown
+from lendhouse.Inv use staked
+from lendhouse.Ops use bind_spec, guard_spec
+from lendhouse.Local use Loan
+from lendhouse.Standing use
+    sale-price, Standing, Trade, advance, agree, change-each, collect, local-borrow, local-deposit,
+    local-liquidate, local-mark, local-redeem, local-reflag, local-repay, local-settle, local-supply, local-terms,
+    local-wants, local-withdraw, local-write-off, move, with-pool
+from lendhouse.Local use pool-under
+
+-- A pool without what operations change
+abbrev pub settings : Pool → Pool
+settings b = record b {
+  cash = 0;
+  performing = 0;
+  flagged = 0;
+  lost = 0;
+  reserve = 0;
+  index = 0;
+  shares = 0;
+  lastTime = 0;
+  room = 0;
+  vault = 0;
+}
+
+pub keeps_under : (old new : Pool) (surplus : ℕ)
+    → settings new ≡ settings old
+    → new.vault ≡ new.cash + surplus
+    → new ≡ pool-under old surplus new
+keeps_under old new surplus same vault =
+    let whole : new ≡ record (settings new) {
+      cash = new.cash;
+      performing = new.performing;
+      flagged = new.flagged;
+      lost = new.lost;
+      reserve = new.reserve;
+      index = new.index;
+      shares = new.shares;
+      lastTime = new.lastTime;
+      room = new.room;
+      vault = new.vault;
+    } = refl in
+    subst
+      (λ b. new
+        ≡ record b {
+          cash = new.cash;
+          performing = new.performing;
+          flagged = new.flagged;
+          lost = new.lost;
+          reserve = new.reserve;
+          index = new.index;
+          shares = new.shares;
+          lastTime = new.lastTime;
+          room = new.room;
+          vault = new.cash + surplus;
+        }) same
+      (subst (λ v. new ≡ record new { vault = v }) vault refl)
+
+keeps_drop : (f : Bool) (s : ℕ) (b : Pool) → settings (dropDebt f s b) ≡ settings b
+keeps_drop true s b = refl
+keeps_drop false s b = refl
+
+keeps_add : (f : Bool) (s : ℕ) (b : Pool) → settings (addDebt f s b) ≡ settings b
+keeps_add true s b = refl
+keeps_add false s b = refl
+
+keeps_down : (f : Bool) (s : ℕ) (b : Pool) → settings (writeDown f s b) ≡ settings b
+keeps_down true s b = refl
+keeps_down false s b = refl
+
+pub keeps_collect : (f : Bool) (r : Payment) (b : Pool) → settings (collect f r b) ≡ settings b
+keeps_collect true r b = refl
+keeps_collect false r b = refl
+
+keeps_move : (f to : Bool) (s : ℕ) (b : Pool) → settings (move f to s b) ≡ settings b
+keeps_move f to s b = keeps_add to s (dropDebt f s b) ∙ keeps_drop f s b
+
+pub keeps_supply : (b b' : Pool) (a least minted : ℕ) → local-supply b a least ≡ some (b', minted) → settings b' ≡ settings b
+unfolding local-supply
+keeps_supply b b' a least minted h = ap (λ r. settings r.0) (some_injective (sym (guard_spec _ h).1))
+
+pub keeps_redeem : (b b' : Pool) (staked n least out : ℕ) → local-redeem b staked n least ≡ some (b', out) → settings b' ≡ settings b
+unfolding local-redeem
+keeps_redeem b b' staked n least out h = ap (λ r. settings r.0) (some_injective (sym (guard_spec _ h).1))
+
+pub keeps_repay : (p p' : Portfolio) (b b' : Pool) (slot limit cost : ℕ)
+    → local-repay p b slot limit ≡ some ((p', b'), cost)
+    → settings b' ≡ settings b
+unfolding local-repay
+keeps_repay p p' b b' slot limit cost h =
+    let (e, at, run) = bind_spec (get_elem? p.debts slot) _ h in
+    ap (λ r. settings r.0.1) (some_injective (sym (guard_spec _ run).1))
+      ∙ keeps_collect p.flag (pay b.index e.amount limit) b
+
+-- A deposit changes no more of a listing than its total and its vault.
+pub keeps_deposit : (p p' : Portfolio) (l l' : Listing) (slot k amount surplus : ℕ)
+    → local-deposit p l slot k amount ≡ some (p', l')
+    → l'.vault ≡ l'.total + surplus
+    → l' ≡ record l { total = l'.total; vault = l'.total + surplus }
+unfolding local-deposit
+keeps_deposit p p' l l' slot k amount surplus h vault =
+    let (held, at, run) = bind_spec (put p.held slot k amount) _ h in
+    let is : record l { total = l.total + amount; vault = l.vault + amount } ≡ l' =
+      ap (λ r. r.1) (some_injective (guard_spec _ run).1) in
+    let known : l' ≡ record l { total = l'.total; vault = l'.vault } =
+      subst (λ x. x ≡ record l { total = x.total; vault = x.vault }) is refl in
+    known ∙ ap (λ v. record l { total = l'.total; vault = v }) vault
+
+-- Loans of which each keeps its settings
+abbrev pub KeepsAll : List Loan → List Loan → Type 0
+KeepsAll old new =
+    (i : ℕ) (l : Loan)
+    → get_elem? new i ≡ some l
+    → (l0 : Loan) × (get_elem? old i ≡ some l0) × (settings l.pool ≡ settings l0.pool)
+
+keeps_refl : (ls : List Loan) → KeepsAll ls ls
+keeps_refl ls i l h = (l, h, refl)
+
+keeps_trans : (a b c : List Loan) → KeepsAll a b → KeepsAll b c → KeepsAll a c
+keeps_trans a b c f g i l h = let (m, at, s) = g i l h in let (k, there, t) = f i m at in (k, there, s ∙ t)
+
+keeps_each : (h : ℕ → Pool → Pool) (es : List Entry) (ls : List Loan)
+    → ((s : ℕ) (b : Pool) → settings (h s b) ≡ settings b)
+    → KeepsAll ls (change-each (λ s. with-pool (h s)) es ls)
+keeps_each h [] ls k = keeps_refl ls
+keeps_each h (e ∷ es) [] k = keeps_refl []
+keeps_each h (e ∷ es) (l ∷ ls) k = go (keeps_each h es ls k)
+  where
+    first : (c : Bool) → settings (cond c l (with-pool (h e.amount) l)).pool ≡ settings l.pool
+    first true = refl
+    first false = k e.amount l.pool
+
+    go : KeepsAll ls (change-each (λ s. with-pool (h s)) es ls)
+        → KeepsAll (l ∷ ls) (change-each (λ s. with-pool (h s)) (e ∷ es) (l ∷ ls))
+    go rest zero x at = (l, refl, ap (λ y. settings y.pool) (sym (some_injective at)) ∙ first (eqb e.amount 0))
+    go rest (suc i) x at = rest i x at
+
+keeps_set : (ls : List Loan) (place : ℕ) (l l' : Loan)
+    → get_elem? ls place ≡ some l
+    → settings l'.pool ≡ settings l.pool
+    → KeepsAll ls (set ls place l')
+keeps_set [] place l l' at same = absurd grind
+keeps_set (x ∷ ls) zero l l' at same = go
+  where
+    go : KeepsAll (x ∷ ls) (l' ∷ ls)
+    go zero y h = (x, refl, ap (λ z. settings z.pool) (sym (some_injective h)) ∙ same ∙ ap (λ z. settings z.pool) (sym (some_injective at)))
+    go (suc i) y h = (y, h, refl)
+keeps_set (x ∷ ls) (suc place) l l' at same = go (keeps_set ls place l l' at same)
+  where
+    go : KeepsAll ls (set ls place l') → KeepsAll (x ∷ ls) (x ∷ set ls place l')
+    go rest zero y h = (x, refl, ap (λ z. settings z.pool) (sym (some_injective h)))
+    go rest (suc i) y h = rest i y h
+
+pub keeps_reflag : (a : Standing) (to : Bool) → KeepsAll a.loans (local-reflag a to).loans
+unfolding local-reflag
+keeps_reflag a to = go (agree to a.portfolio.flag)
+  where
+    changed : Standing
+    changed = record a {
+      portfolio = record a.portfolio { flag = to };
+      loans = change-each (λ s. with-pool (move a.portfolio.flag to s)) a.portfolio.debts a.loans;
+    }
+
+    go : (c : Bool) → KeepsAll a.loans (cond c a changed).loans
+    go true = keeps_refl a.loans
+    go false = keeps_each (move a.portfolio.flag to) a.portfolio.debts a.loans (keeps_move a.portfolio.flag to)
+
+keeps_write_off : (a : Standing) → KeepsAll a.loans (local-write-off a).loans
+keeps_write_off a = keeps_each (writeDown a.portfolio.flag) a.portfolio.debts a.loans (keeps_down a.portfolio.flag)
+
+keeps_settle : (a : Standing) → KeepsAll a.loans (local-settle a).loans
+keeps_settle a = go (isEmpty a.portfolio.held)
+  where
+    go : (c : Bool) → KeepsAll a.loans (cond c (local-write-off a) (local-reflag a (local-wants a))).loans
+    go true = keeps_write_off a
+    go false = keeps_reflag a (local-wants a)
+
+-- The four operations on a portfolio
+
+pub keeps_mark : (a a' : Standing) (fl : Bool) → local-mark a fl ≡ some a' → KeepsAll a.loans a'.loans
+unfolding local-mark
+keeps_mark a a' fl h = subst (λ x. KeepsAll a.loans x.loans) (some_injective (guard_spec _ h).1) (keeps_reflag a fl)
+
+pub keeps_withdraw : (a a' : Standing) (n amount : ℕ) → local-withdraw a n amount ≡ some a' → KeepsAll a.loans a'.loans
+unfolding local-withdraw
+keeps_withdraw a a' n amount h =
+    let (e, at, run) = bind_spec (get_elem? a.portfolio.held n) _ h in
+    subst (λ x. KeepsAll a.loans x.loans) (some_injective (guard_spec _ run).1) (keeps_refl a.loans)
+
+pub keeps_borrow : (a a' : Standing) (n k amount : ℕ) → local-borrow a n k amount ≡ some a' → KeepsAll a.loans a'.loans
+unfolding local-borrow
+keeps_borrow a a' n k amount h =
+    let (l, at, run) = bind_spec (get_elem? a.loans n) _ h in
+    let (debts, is, run2) = bind_spec (put a.portfolio.debts n k (ceilDiv (amount * ONE) l.pool.index)) _ run in
+    let (e, here, run3) = bind_spec (get_elem? debts n) _ run2 in
+    subst (λ x. KeepsAll a.loans x.loans) (some_injective (guard_spec _ run3).1)
+      (keeps_set a.loans n l (with-pool (advance amount (ceilDiv (amount * ONE) l.pool.index)) l) at refl)
+
+pub keeps_liquidate : (a a' : Standing) (d c limit least : ℕ) (t : Trade)
+    → local-liquidate a d c limit least ≡ some (a', t)
+    → KeepsAll a.loans a'.loans
+unfolding local-liquidate
+keeps_liquidate a a' d c limit least t h =
+    let (x, at-x, run) = bind_spec (get_elem? a.portfolio.debts d) _ h in
+    let (y, at-y, run2) = bind_spec (get_elem? a.portfolio.held c) _ run in
+    let run3 = (guard_spec _ run2).1 in
+    let (l, at-l, run4) = bind_spec (get_elem? a.loans d) _ run3 in
+    let (z, at-z, run5) = bind_spec (get_elem? a.collateral c) _ run4 in
+    let is = some_injective (guard_spec _ run5).1 in
+    let q : Terms = local-terms a x y l z limit in
+    let r : Payment = pay l.pool.index x.amount q.most in
+    let got : ℕ = seizure (a.portfolio.flag && isEmpty (leave a.portfolio.debts d x (x.amount - r.cleared))) r.cost l.price.high q.bonus (sale-price z) y.amount in
+    let paid : Standing = record a {
+      portfolio = record a.portfolio {
+        held = leave a.portfolio.held c y (y.amount - got);
+        debts = leave a.portfolio.debts d x (x.amount - r.cleared);
+      };
+      loans = set a.loans d (with-pool (collect a.portfolio.flag r) l);
+    } in
+    subst (λ q. KeepsAll a.loans q.0.loans) is
+      (keeps_trans a.loans paid.loans (local-settle paid).loans
+        (keeps_set a.loans d l (with-pool (collect a.portfolio.flag r) l) at-l (keeps_collect a.portfolio.flag r l.pool))
+        (keeps_settle paid))

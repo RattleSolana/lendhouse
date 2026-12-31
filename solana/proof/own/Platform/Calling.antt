@@ -1,0 +1,207 @@
+-- The machine's side of `write(hash, words, size)`: it makes one of Solana's own calls.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Loaded use Text
+from Rattle.assembler.specs.Machine use load
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Code use Code, nothing, ◌++◌
+from RattleMiniProof.Machine.Placed use At, first_of, past, rest_of, size_of-join, size_of-nothing
+from RattleMiniProof.Platform.Following use
+    Ends, calls_system, copies, loaded, moved, never_aborts, numbered, parted, same_place
+from Solana.Division use either, move
+use Solana.Isa as I
+from Solana.Isa use concat, num, reg
+from Solana.Platform use asks, calls_one, heap, solana_calls
+use SolanaMachine.Machine as M
+from SolanaMachine.Machine use
+    AnswersOutside, Core, MayAnswer, SystemCall, set_register, system_call_of, written
+from SolanaMachine.Runs use Asked, asked_by
+from native.Bool use eqb
+from std.List use List, [], ◌++◌ as append, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Those of Solana's calls that the machine leaves to Solana
+abbrev AreOthers : List ℕ → Type 0
+AreOthers [] = Unit
+AreOthers (hash ∷ rest) =
+    ((hash < 2 ^ 32) × (system_call_of hash ≡ M.other_call hash)) × AreOthers rest
+
+are_others : AreOthers solana_calls
+unfolding system_call_of
+are_others = ((omega, refl), ((omega, refl), ((omega, refl), ((omega, refl), ((omega, refl), tt)))))
+
+mod _ {text : Text} (bound result : ℕ) (last : Core) (s : Core) (calls : List Asked) where
+  -- The call has answered 0, and the routine is about to give the size back.
+  pub record Called : Type 0 where
+    pub before : Core
+    pub after : Core
+    pub same_bytes : before.bytes ≡ s.bytes
+    pub same_calls : before.calls ≡ s.calls
+    pub same_registers : (r : ℕ) → r < 8 → before.register r ≡ s.register r
+    pub answers : AnswersOutside (s.register 7) before after
+    pub is_zero : after.register 0 ≡ 0
+    pub is_small : s.register 7 < 2 ^ 32
+    pub later : List Asked
+    pub are_calls : calls ≡ record { hash = s.register 7; before = before; after = after } ∷ later
+    pub pc : ℕ
+    pub code : At text (move 0 6 ++ (I.leave ++ nothing)) pc
+    pub ends : Ends {text = text} bound result last pc after later
+
+mod _ {text : Text} {bound result : ℕ} {last : Core} where
+  is_asked : (hash next : ℕ) (before after : Core)
+      → system_call_of hash ≡ M.other_call hash
+      → asked_by (M.asks hash next) before after ≡ [ record { hash = hash; before = before; after = after } ]
+  is_asked hash next before after is_other =
+      ap (λ (it : SystemCall).
+            elim it [
+              | M.other_call _ ↦ [ record { hash = hash; before = before; after = after } ]
+              | _ ↦ []
+            ]) is_other
+
+  pub calls_out : (hashes : List ℕ) → AreOthers hashes
+      → {pc : ℕ} {s : Core} {calls : List Asked}
+      → At text (calls_one hashes) pc
+      → Ends {text = text} bound result last pc s calls
+      → Called {text = text} bound result last s calls
+  unfolding calls_one
+  calls_out [] _ at run = absurd (never_aborts run at)
+  calls_out (hash ∷ others) ((small, is_other), are_other) {s = s} {calls = calls} at run =
+      let named = numbered run 8 hash (first_of at) omega (omega only small) in
+      let now = set_register 8 hash s in
+      elim (
+        parted named 7 (reg 8) (calls_one others)
+          (I.system_call hash ++ either I.ne 0 (num 0) _ _) (rest_of at) (omega, omega)) [
+        | inr (_, code, goes_on) ↦
+            let it = calls_out others are_other code goes_on in
+            record {
+              before = it.before;
+              after = it.after;
+              same_bytes = it.same_bytes;
+              same_calls = it.same_calls;
+              same_registers = λ r below.
+                  it.same_registers r below
+                  ∙ by_test {Goal = now.register r ≡ s.register r} (eqb r 8) (λ never. absurd (grind_qf only (never, below)))
+                    λ differs. rw differs refl;
+              answers = it.answers;
+              is_zero = it.is_zero;
+              is_small = it.is_small;
+              later = it.later;
+              are_calls = it.are_calls;
+              pc = it.pc;
+              code = it.code;
+              ends = it.ends;
+            }
+        | inl (is_hash, (_, code, goes_on)) ↦
+            let it = calls_system goes_on hash (first_of code) small in
+            elim (parted it.ends 0 (num 0) _ _ (rest_of code) (omega, tt)) [
+              | inr (_, aborts, never) ↦ absurd (never_aborts never aborts)
+              | inl (is_zero, (there, ending, ends)) ↦ record {
+                  before = now;
+                  after = it.after;
+                  same_bytes = refl;
+                  same_calls = refl;
+                  same_registers = λ r below.
+                      by_test {Goal = now.register r ≡ s.register r} (eqb r 8)
+                        (λ never. absurd (grind_qf only (never, below))) λ differs. rw differs refl;
+                  answers =
+                      subst (λ own. AnswersOutside own now it.after) (sym is_hash)
+                        (subst (λ how. MayAnswer how now it.after) is_other it.answers);
+                  is_zero = is_zero;
+                  is_small = rw is_hash small;
+                  later = it.later;
+                  are_calls =
+                      sym it.same_calls ∙ ap (λ first. append first it.later) (is_asked hash 0 now it.after is_other)
+                      ∙ ap (λ own. record { hash = own; before = now; after = it.after } ∷ it.later) (sym is_hash);
+                  pc = there;
+                  code = ending;
+                  ends = ends;
+                }
+            ]
+      ]
+
+-- ---- The whole routine
+
+mod _ {text : Text} (bound result : ℕ) (last : Core) (s : Core) (calls : List Asked) where
+  abbrev pub bytes_there : ℕ → ℕ
+  bytes_there = written heap (s.register 3) (λ i. s.bytes (s.register 2 + i)) s.bytes
+
+  pub record Asks : Type 0 where
+    pub before : Core
+    pub after : Core
+    pub same_bytes : before.bytes ≡ bytes_there
+    pub same_calls : before.calls ≡ s.calls
+    pub has_words : (r : ℕ) → r < 5 → before.register (suc r) ≡ load 8 (heap + 8 * r) bytes_there
+    pub has_size : before.register 6 ≡ s.register 3
+    pub answers : AnswersOutside (s.register 1) before after
+    pub is_zero : after.register 0 ≡ 0
+    pub is_small : s.register 1 < 2 ^ 32
+    pub later : List Asked
+    pub are_calls : calls ≡ record { hash = s.register 1; before = before; after = after } ∷ later
+    pub pc : ℕ
+    pub code : At text (move 0 6 ++ (I.leave ++ nothing)) pc
+    pub ends : Ends {text = text} bound result last pc after later
+
+-- The registers once the five words are in them
+abbrev with_words : Core → (word : ℕ → ℕ) → Core
+with_words s word =
+    set_register 5 (word 4)
+      (set_register 4 (word 3) (set_register 3 (word 2) (set_register 2 (word 1) (set_register 1 (word 0) s))))
+
+five_words : (s : Core) (word : ℕ → ℕ) (r : ℕ) → r < 5 → (with_words s word).register (suc r) ≡ word r
+five_words _ _ zero _ = refl
+five_words _ _ (suc zero) _ = refl
+five_words _ _ (suc (suc zero)) _ = refl
+five_words _ _ (suc (suc (suc zero))) _ = refl
+five_words _ _ (suc (suc (suc (suc zero)))) _ = refl
+five_words _ _ (suc (suc (suc (suc (suc _))))) never = absurd (omega only never)
+
+past_five : (a b c d e : Code) (from : ℕ)
+    → past e (past d (past c (past b (past a from)))) ≡ past (concat [ a, b, c, d, e ]) from
+past_five a b c d e from =
+    omega only (size_of-join a (concat [ b, c, d, e ]), size_of-join b (concat [ c, d, e ]),
+      size_of-join c (concat [ d, e ]), size_of-join d (concat [ e ]), size_of-join e nothing, size_of-nothing)
+
+mod _ {text : Text} {bound result : ℕ} {last : Core} where
+  pub makes_the_call : {pc : ℕ} {s : Core} {calls : List Asked}
+      → At text asks pc
+      → Ends {text = text} bound result last pc s calls
+      → Asks {text = text} bound result last s calls
+  unfolding asks
+  makes_the_call {s = s} at run =
+      let start = first_of at in
+      let one = moved run 6 3 (first_of start) (omega, omega) in
+      let two = moved one 7 1 (first_of (rest_of start)) (omega, omega) in
+      let three = numbered two 1 heap (first_of (rest_of (rest_of start))) omega omega in
+      let four = copies three (first_of (rest_of (rest_of (rest_of start)))) in
+      let last_of_start = rest_of (rest_of (rest_of (rest_of start))) in
+      let five = same_place (past_five _ _ _ _ _ _) (numbered four.ends 8 heap (first_of last_of_start) omega omega) in
+      let loads = first_of (rest_of at) in
+      let word = λ (r : ℕ). load 8 (heap + 8 * r) four.after.bytes in
+      let six = loaded five 1 8 0 (first_of loads) (omega, omega) in
+      let seven = loaded six 2 8 8 (first_of (rest_of loads)) (omega, omega) in
+      let eight = loaded seven 3 8 16 (first_of (rest_of (rest_of loads))) (omega, omega) in
+      let nine = loaded eight 4 8 24 (first_of (rest_of (rest_of (rest_of loads)))) (omega, omega) in
+      let ten = same_place (past_five _ _ _ _ _ _) (loaded nine 5 8 32 (first_of (rest_of (rest_of (rest_of (rest_of loads))))) (omega, omega)) in
+      let it = calls_out solana_calls are_others (rest_of (rest_of at)) ten in
+      let is_hash = four.registers 7 omega in
+      let word_is : (r : ℕ) → r < 5 → it.before.register (suc r) ≡ load 8 (heap + 8 * r) four.after.bytes =
+        λ r below. it.same_registers (suc r) (omega only below) ∙ five_words (set_register 8 heap four.after) word r below in
+      record {
+        before = it.before;
+        after = it.after;
+        same_bytes = it.same_bytes ∙ four.bytes;
+        same_calls = it.same_calls ∙ four.calls_stay;
+        has_words = λ r below. word_is r below ∙ ap (load 8 (heap + 8 * r)) four.bytes;
+        has_size = it.same_registers 6 omega ∙ four.registers 6 omega;
+        answers = subst (λ own. AnswersOutside own it.before it.after) is_hash it.answers;
+        is_zero = it.is_zero;
+        is_small = subst (λ own. own < 2 ^ 32) is_hash it.is_small;
+        later = it.later;
+        are_calls =
+            it.are_calls
+            ∙ ap (λ own. record { hash = own; before = it.before; after = it.after } ∷ it.later) is_hash;
+        pc = it.pc;
+        code = it.code;
+        ends = it.ends;
+      }

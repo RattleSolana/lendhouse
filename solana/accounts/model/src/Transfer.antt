@@ -1,0 +1,173 @@
+-- One instruction, from what the code sees and answers to what happens to the accounts on the chain, for any program that
+-- has the token program move tokens and then writes its own accounts. `Executed` is what is assumed of the adapter, of
+-- the token program and of Solana, and ../../../onchain/claim/Acting.antt proves it of the machine.
+from Prim.Native.Nat use zero-le, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from solana.Bytes use same-bytes
+from solana.Chain use Chain, Derivation, Key, Sealed, Seeing, Unshared, Unsigned, View, balance
+
+-- A transfer that the code asks for. Accounts are named by their places in the instruction. `asset` is
+-- the place and the bump of the account whose vault pays, or nothing if the actor pays.
+pub record Move : Type 0 where
+  pub from : ℕ
+  pub to : ℕ
+  pub amount : ℕ
+  -- Where the authority stands. If the actor pays, it signs the instruction.
+  pub authority : ℕ
+  pub asset : Option (ℕ × ℕ)
+
+pub record Effects : Type 0 where
+  pub first : Option Move
+  pub second : Option Move
+  -- The new contents of the account at a place, if it has any
+  pub written : ℕ → Option (List ℕ)
+
+abbrev pub key-at : List View → ℕ → Key → Bool
+key-at vs place k = elim (get_elem? vs place) [ none ↦ false | some v ↦ same-bytes v.key k ]
+
+-- How much a transfer takes from the token account `k`, and how much it brings
+abbrev pub taken : List View → Option Move → Key → ℕ
+taken vs none k = 0
+taken vs (some t) k = cond (key-at vs t.from k) t.amount 0
+
+abbrev pub brought : List View → Option Move → Key → ℕ
+brought vs none k = 0
+brought vs (some t) k = cond (key-at vs t.to k) t.amount 0
+
+-- Who signs for a transfer: the account at `by`, or the authority of the asset's vault
+abbrev pub Signs : Derivation → List View → (by : ℕ) → Option (ℕ × ℕ) → Key → Type 0
+Signs derive vs by none h = (v : View) × (get_elem? vs by ≡ some v) × (v.signer ≡ true) × (v.key ≡ h)
+Signs derive vs by (some a) h = (v : View) × (get_elem? vs a.0 ≡ some v) × (derive v.key a.1 ≡ some h)
+
+abbrev pub Authorised : Derivation → Key → Chain → List View → Option Move → Type 0
+Authorised derive token C vs o =
+    (t : Move) (k m h : Key)
+    → o ≡ some t
+    → key-at vs t.from k ≡ true
+    → Sealed token m h (C k)
+    → Signs derive vs t.authority t.asset h
+
+-- That what the transfers run is the token program. `Executed` is assumed only if so.
+abbrev pub Genuine : Key → List View → (tokens : ℕ) → Effects → Type 0
+Genuine token vs tokens out =
+    (t : Move)
+    → (out.first ≡ some t) ⊎ (out.second ≡ some t)
+    → (v : View) × (get_elem? vs tokens ≡ some v) × (v.key ≡ token)
+
+-- `P` holds of the accounts that the program derives a vault's authority from.
+pub record Executed (program token : Key) (derive : Derivation) (P : Key → Type 0) (C C' : Chain) (vs : List View)
+    (out : Effects) : Type 0 where
+  pub seen : Seeing C vs
+  -- The adapter writes what the code answered, and only that. Nobody else can write the program's
+  -- accounts, or give it new ones during the instruction.
+  pub wrote : (place : ℕ) (v : View) (xs : List ℕ)
+      → get_elem? vs place ≡ some v
+      → out.written place ≡ some xs
+      → C' v.key ≡ record (C v.key) { bytes = xs }
+  pub ours : (k : Key)
+      → ((C k).owner ≡ program) ⊎ ((C' k).owner ≡ program)
+      → ((place : ℕ) (v : View) (xs : List ℕ)
+        → get_elem? vs place ≡ some v
+        → out.written place ≡ some xs
+        → v.key ≡ k
+        → ⊥)
+      → C' k ≡ C k
+  -- The program calls no other but for the transfers, so without any all that nobody wrote stays.
+  pub still : out.first ≡ none
+      → out.second ≡ none
+      → (k : Key)
+      → ((place : ℕ) (v : View) (xs : List ℕ)
+        → get_elem? vs place ≡ some v
+        → out.written place ≡ some xs
+        → v.key ≡ k
+        → ⊥)
+      → C' k ≡ C k
+  -- The token program takes from a sealed account only if its authority signs.
+  pub first : Authorised derive token C vs out.first
+  pub second : Authorised derive token C vs out.second
+  -- A vault stays one.
+  pub vaults : (k m h of : Key) (bump : ℕ)
+      → P of
+      → derive of bump ≡ some h
+      → Sealed token m h (C k)
+      → Sealed token m h (C' k)
+  -- Whatever token account it is, its balance changes by the transfers, and by nothing else.
+  pub moved : (k : Key)
+      → (C k).owner ≡ token
+      → balance (C k) + (brought vs out.first k + brought vs out.second k)
+        ≡ balance (C' k) + (taken vs out.first k + taken vs out.second k)
+
+pub same_bytes : (a b : List ℕ) → same-bytes a b ≡ true → a ≡ b
+same_bytes [] [] h = refl
+same_bytes [] (y ∷ ys) h = absurd grind
+same_bytes (x ∷ xs) [] h = absurd grind
+same_bytes (x ∷ xs) (y ∷ ys) h =
+    let e : x ≡ y = grind_qf h in
+    let r : same-bytes xs ys ≡ true = grind_qf h in
+    rw (e, same_bytes xs ys r) refl
+
+pub bytes_same : (a : List ℕ) → same-bytes a a ≡ true
+bytes_same [] = refl
+bytes_same (x ∷ xs) = let e : eqb x x ≡ true = grind_qf in rw (e, bytes_same xs) refl
+
+pub key_at : {vs : List View} {place : ℕ} {v : View} → get_elem? vs place ≡ some v → key-at vs place v.key ≡ true
+key_at {v = v} h = rw h (bytes_same v.key)
+
+pub at_key : {vs : List View} {place : ℕ} {k : Key} {v : View}
+    → get_elem? vs place ≡ some v
+    → key-at vs place k ≡ true
+    → v.key ≡ k
+at_key {vs} {place} {k} {v} h e =
+    same_bytes _ _ (subst (λ o. elim o as (λ _. Bool) [ none ↦ false | some v ↦ same-bytes v.key k ] ≡ true) h e)
+
+-- How much a transfer takes from the vault of the asset `x`
+abbrev pub charged : List View → Option Move → Key → ℕ
+charged vs none x = 0
+charged vs (some t) x = elim t.asset [ none ↦ 0 | some a ↦ cond (key-at vs a.0 x) t.amount 0 ]
+
+-- The vaults that a transfer takes from are those of the program's assets.
+abbrev pub Payers : (Key → Type 0) → List View → Option Move → Type 0
+Payers P vs o =
+    (t : Move) (a : ℕ × ℕ) (v : View)
+    → o ≡ some t
+    → t.asset ≡ some a
+    → get_elem? vs a.0 ≡ some v
+    → P v.key
+
+-- Only an asset's own transfers take from its vault.
+pub charged_all : {derive : Derivation} {token : Key} {C : Chain} {vs : List View} {P : Key → Type 0} (o : Option Move)
+    {x m h k : Key} {bump : ℕ}
+    → Unshared derive P
+    → Unsigned derive P vs
+    → Payers P vs o
+    → P x
+    → Authorised derive token C vs o
+    → derive x bump ≡ some h
+    → Sealed token m h (C k)
+    → taken vs o k ≤ charged vs o x
+charged_all none one unsigned _ _ A d s = omega
+charged_all {derive} {vs = vs} (some t) {x} {m} {h} {k} {bump} one unsigned payers px A d s = go (key-at vs t.from k) refl
+  where
+    signed : (a : Option (ℕ × ℕ))
+        → t.asset ≡ a
+        → Signs derive vs t.authority a h
+        → t.amount ≤ elim a as (λ _. ℕ) [ none ↦ 0 | some a ↦ cond (key-at vs a.0 x) t.amount 0 ]
+    signed none _ (v, there, signs, is) = absurd (unsigned t.authority v x bump px there signs (d ∙ ap some (sym is)))
+    signed (some a) by (v, there, from) =
+        let is : v.key ≡ x = one v.key x h a.1 bump (payers t a v refl by there) px from d in
+        let at : key-at vs a.0 x ≡ true = subst (λ y. key-at vs a.0 y ≡ true) is (key_at {vs = vs} {place = a.0} there) in
+        rw at omega
+
+    go : (c : Bool)
+        → key-at vs t.from k ≡ c
+        → cond c t.amount 0
+          ≤ elim t.asset as (λ _. ℕ) [ none ↦ 0 | some a ↦ cond (key-at vs a.0 x) t.amount 0 ]
+    go true e = signed t.asset refl (A t k m h refl e s)
+    go false e = zero-le

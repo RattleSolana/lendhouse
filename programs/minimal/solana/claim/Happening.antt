@@ -1,0 +1,40 @@
+-- The lending circle's Solana program is what ./Chain.antt says, as its source keeps its claim.
+
+from Claim.Wanted use claim
+from Keeps.Chain use IsRight
+from Keeps.Happens use Happens
+from Keeps.Histories use is_history, keeps_all
+from Keeps.Whenever use whenever
+from Prim.Native.Nat use ℕ
+from Rattle.minimal_solana.specs use Did, finish
+from RattleDenotation.Program use Program as MirProgram
+from RattleLanguage.Syntax use FunctionId
+from RattleMiniProof.Theorem use KeepsClaim
+from Solana.Loaded use no_inputs
+from SolanaMachine.File use file_of
+from SolanaMachine.Loading use Program, Starts, code_start, text_of
+from SolanaMachine.Machine use Core
+from SolanaMachine.Runs use Asked
+use SolanaMachine.Runs as runs
+from solana.Transfer use Effects
+from std.List use List
+from std.Path use ◌≡◌
+
+-- The program keeps its claim, by `Meets` of the backend's proof.
+pub is_right : (source : MirProgram) (main : FunctionId) (program : Program) (file : List ℕ)
+    → ((first last : Core) (steps result : ℕ) (calls : List Asked)
+        → Starts program first
+        → runs.Exits (text_of program) steps code_start first calls result last
+        → ∥ KeepsClaim source main (claim no_inputs) first last calls result ∥₁)
+    → file_of program ≡ file
+    → IsRight file
+is_right source main program file keeps is_file = record {
+  program = program;
+  is_file = is_file;
+  happens = does;
+  follows = is_history does;
+  keeps = keeps_all does;
+}
+  where
+    does : Happens program
+    does = whenever Effects finish Did source main program keeps

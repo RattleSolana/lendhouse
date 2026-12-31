@@ -1,0 +1,404 @@
+-- Parts of this are Rattle's, from its compiler/backend/x86/assembler/specs/Lemmas/Running.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- What it means for code to reach a goal from an address, on Solana's machine.
+--
+-- This takes the place of Rattle's `assembler.specs.Running` and its lemmas, and has the same names.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use IsUserAddress, Text
+from Rattle.assembler.specs.Machine use wrap
+from RattleDenotation.Operations use Builtin, for_frame, for_tables, on_memory, reserve
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Cache use Cache, Updates
+from RattleFunction.Frames use Frame, frames_after
+from RattleFunction.Operations use
+    HasFaulted, IsLocal, IsOverflowing, IsPanicking, at_builtin, is_readable, is_writable,
+    perform_local, resumed, touched_after
+from RattleFunction.Processor use
+    Access, Cpu, Encoding, Image, Processor, Rights, Routine, Setting, atomic, in_cache, overflow,
+    panic, plain, program_in, reads, updates, writes
+from RattleMiniProof.Sequential.Simulation use
+    HoldsTables, Reaches, State, aborts, assumes, by_instruction, by_memory, by_step, faults,
+    panics, the_cache
+from RattleInstances.Thread use ThreadStep, chooses, reserves
+from RattleLanguage.Bytes use Range, end_of
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Syntax use AbortKind, stack_overflow, table_overflow, user_abort
+from RattleLanguage.Value use Value
+use RattleMachine.History
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Memory, MemoryChoice
+from RattleMemory.Result use done, impossible
+from RattleTrees.Node use choose, ω
+from SolanaMachine.Machine use
+    Core, MayAnswer, Outcome, Saved, Step, access_of, asks, bytes_after, ends, fails, fills_bytes,
+    goes, moves_bytes, outcome, system_call_of, unknown
+from std.Bool use Bool, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Logic use inl, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ---- The processor
+
+-- A register is read as a word, whatever number stands for it.
+pub record Registers : Type 0 where
+  pub counter : ℕ
+  pub register : (index : ℕ) → ℕ
+  pub calls : List Saved
+
+abbrev pub core_of : Cpu Registers → Core
+core_of cpu = record {
+  register = λ r. wrap (cpu.registers.register r);
+  calls = cpu.registers.calls;
+  bytes = cpu.bytes;
+}
+
+-- A program in memory. Its text is only for execution, and its constants start at `start`.
+pub record Linked : Type 0 where
+  pub text : Text
+  pub start : ℕ
+
+-- The bytes pass the test, and don't wrap around.
+pub record AllPass (allows : (address : ℕ) → Bool) (part : Range) : Type 0 where
+  pub each : (address : ℕ) → part.start ≤ address → address < end_of part → allows address ≡ true
+  pub is_low : 0 < part.size → IsUserAddress (end_of part)
+
+abbrev pub Allows : Rights → Option Access → Type 0
+Allows _ none = Unit
+Allows (plain readable _) (some (reads part)) = AllPass readable part
+Allows (plain _ writable) (some (writes part)) = AllPass writable part
+Allows _ _ = ⊥
+
+-- What a system call may touch
+abbrev pub AllowsCall : Rights → (hash : ℕ) → Core → Type 0
+AllowsCall rights hash s = elim (system_call_of hash) [
+  | moves_bytes ↦
+      Allows rights (some (reads (RattleLanguage.Bytes.range (s.register 2) (s.register 3))))
+      × Allows rights (some (writes (RattleLanguage.Bytes.range (s.register 1) (s.register 3))))
+  | fills_bytes ↦
+      Allows rights (some (writes (RattleLanguage.Bytes.range (s.register 1) (s.register 3))))
+  | _ ↦ ⊥
+]
+
+-- The next instruction goes on, and keeps to these rights.
+abbrev pub GoesOn : Rights → Core → Option Access → Outcome → Type 0
+GoesOn rights _ access (goes _ _) = Allows rights access
+GoesOn rights s _ (asks hash _) = AllowsCall rights hash s
+GoesOn _ _ _ _ = ⊥
+
+mod _ (linked : Linked) where
+  abbrev pub MayRun : Image → Rights → Cpu Registers → Type 0
+  MayRun _ rights cpu =
+      let s = core_of cpu in
+      let pc = cpu.registers.counter in
+      GoesOn rights s (access_of linked.text pc s) (outcome linked.text pc s)
+
+  abbrev pub StepOn : Image → Rights → (before after : Cpu Registers) → Type 0
+  StepOn _ _ before after =
+      Step linked.text (before.registers.counter, core_of before)
+        (after.registers.counter, core_of after)
+
+-- The rest of a `Processor`
+pub record Abi : Type 1 where
+  pub Tables : Type 0
+  pub Passes :
+      Setting → Tables → Encoding → (ℕ → Bool) → Routine → List Value → Cpu Registers → Type 0
+  pub Returns :
+      Setting
+      → Encoding
+      → Routine
+      → List Value
+      → Cpu Registers
+      → Value
+      → Cpu Registers
+      → Type 0
+  pub frame_top : Setting → Routine → List Value → Cpu Registers → ℕ
+  pub is_lent : Setting → Routine → List Value → Cpu Registers → ℕ → Bool
+  pub cache : Program → Image → Cache Tables
+
+pub record Runner (linked : Linked) : Type 1 where
+  pub abi : Abi
+  pub setting : Setting
+
+mod _ {linked : Linked} (runner : Runner linked) where
+  abbrev pub the_processor : Processor
+  the_processor = record {
+    Registers = Registers;
+    program_counter = λ registers. registers.counter;
+    MayRun = MayRun linked;
+    Step = StepOn linked;
+    Passes = runner.abi.Passes;
+    Returns = runner.abi.Returns;
+    frame_top = runner.abi.frame_top;
+    is_lent = runner.abi.is_lent;
+    Tables = runner.abi.Tables;
+    cache = runner.abi.cache;
+  }
+
+  -- All of a state but the processor's part and the counts.
+  pub record World : Type 0 where
+    pub thread : Thread
+    pub memory : Memory
+    pub frames : List Frame
+    pub touched : List History.Access
+    pub tables : runner.abi.Tables
+
+  -- The counts are at least these.
+  pub record Goal : Type 1 where
+    pub Holds : State the_processor → Type 0
+    pub steps : ℕ
+    pub instructions : ℕ
+
+pub record AreWords (s : Core) : Type 0 where
+  pub register : (r : ℕ) → s.register r < 2 ^ 64
+
+pub record Shows (registers : Registers) (pc : ℕ) (s : Core) : Type 0 where
+  pub is_at : registers.counter ≡ pc
+  pub register : ◌≡◌ {A = ℕ → ℕ} (λ r. wrap (registers.register r)) s.register
+  pub calls : registers.calls ≡ s.calls
+
+mod _ {linked : Linked} {runner : Runner linked} where
+  abbrev pub state_of :
+      World runner
+      → Registers
+      → (bytes : ℕ → ℕ) (steps instructions : ℕ) → State (the_processor runner)
+  state_of w registers bytes steps instructions = record {
+    thread = w.thread;
+    memory = w.memory;
+    frames = w.frames;
+    touched = w.touched;
+    steps = steps;
+    cpu = record { registers = registers; bytes = bytes };
+    tables = w.tables;
+    instructions = instructions;
+  }
+
+  pub record IsValidWorld (w : World runner) (bytes : ℕ → ℕ) : Type 0 where
+    pub well_formed : IsWellFormed runner.setting w.memory bytes
+    pub is_reachable :
+        Updates
+          (the_cache (the_processor runner) runner.setting)
+          (λ _. true)
+          (the_cache (the_processor runner) runner.setting).empty
+          w.tables
+    pub holds_tables : HoldsTables (the_processor runner) runner.setting w.tables bytes
+
+  abbrev pub may_read : World runner → (address : ℕ) → Bool
+  may_read w address =
+      is_readable runner.setting w.memory w.touched address
+      || in_cache runner.setting.image address
+        && (the_cache (the_processor runner) runner.setting).is_fixed w.tables address
+
+  abbrev pub rights_of : World runner → Rights
+  rights_of w = plain (may_read w) (is_writable runner.setting w.memory w.touched)
+
+  -- The goal is reached from any state with this world and core, at this address.
+  pub record From (goal : Goal runner) (w : World runner) (pc : ℕ) (s : Core) : Type 0 where
+    pub reaches : (registers : Registers) (steps instructions : ℕ)
+        → Shows registers pc s
+        → (goal.steps ≤ steps) × (goal.instructions ≤ instructions)
+        → Reaches
+            (the_processor runner)
+            runner.setting goal.Holds
+            (state_of w registers s.bytes steps instructions)
+
+  abbrev pub after_an_instruction : Goal runner → Goal runner
+  after_an_instruction goal = record goal { instructions = suc goal.instructions }
+
+  abbrev pub after_a_step : Goal runner → Goal runner
+  after_a_step goal = record goal { steps = suc goal.steps }
+
+  -- The world after MIR's next step
+  abbrev pub moved : World runner → Thread → Memory → World runner
+  moved w thread memory = record w {
+    thread = thread;
+    memory = memory;
+    frames = frames_after w.thread w.frames;
+  }
+
+-- MIR waits at a reserve for as long as the code may still run out.
+pub data AfterReserves (Holds : Thread → Type 0) : Thread → Type 0 where
+  already : {thread : Thread} → Holds thread → AfterReserves Holds thread
+  past_frame : (next : Unit {0} → Computation) (callers : List Caller)
+      → AfterReserves Holds (resumed (next tt) callers)
+      → AfterReserves Holds (at_builtin (reserve for_frame) next callers)
+  past_table : (next : Unit {0} → Computation) (callers : List Caller)
+      → AfterReserves Holds (resumed (next tt) callers)
+      → AfterReserves Holds (at_builtin (reserve for_tables) next callers)
+  -- A store chooses its NaNs before it finds that its type has no layout.
+  past_choice : (next : ℕ → Computation) (callers : List Caller)
+      → AfterReserves Holds (resumed (next 0) callers)
+      → AfterReserves Holds (at_node (choose ω next) callers)
+
+abbrev pub world_of :
+    {linked : Linked} (runner : Runner linked) → State (the_processor runner) → World runner
+world_of _ now = record {
+  thread = now.thread;
+  memory = now.memory;
+  frames = now.frames;
+  touched = now.touched;
+  tables = now.tables;
+}
+
+mod _ {linked : Linked} {runner : Runner linked} where
+  pub from_state : (goal : Goal runner) (now : State (the_processor runner))
+      → (goal.steps ≤ now.steps) × (goal.instructions ≤ now.instructions)
+      → From goal (world_of runner now) now.cpu.registers.counter (core_of now.cpu)
+      → Reaches (the_processor runner) runner.setting goal.Holds now
+  from_state goal now counts rest =
+      rest.reaches now.cpu.registers now.steps now.instructions
+        (record { is_at = refl; register = refl; calls = refl })
+        counts
+
+mod _ {linked : Linked} {runner : Runner linked} {goal : Goal runner} {w : World runner} {pc : ℕ}
+    {s : Core} where
+  pub forget_instruction : From goal w pc s → From (after_an_instruction goal) w pc s
+  forget_instruction rest = record {
+    reaches = λ registers steps count shows counts.
+        rest.reaches registers steps count shows (omega only counts);
+  }
+
+  pub forget_step : From goal w pc s → From (after_a_step goal) w pc s
+  forget_step rest = record {
+    reaches = λ registers steps count shows counts.
+        rest.reaches registers steps count shows (omega only counts);
+  }
+
+  pub assume_valid : (IsValidWorld w s.bytes → From goal w pc s) → From goal w pc s
+  assume_valid rest = record {
+    reaches = λ registers steps count shows counts. assumes λ valid.
+        (rest (record {
+          well_formed = valid.0;
+          is_reachable = valid.1;
+          holds_tables = valid.2;
+        })).reaches
+          registers steps count shows counts;
+  }
+
+  pub assume_words : (AreWords s → From goal w pc s) → From goal w pc s
+  assume_words rest = record {
+    reaches = λ registers steps count shows counts.
+        (rest (record {
+          register = λ r.
+              subst (λ (all : ℕ → ℕ). all r < 2 ^ 64) shows.register (omega only);
+        })).reaches
+          registers steps count shows counts;
+  }
+
+  pub same_address : {other : ℕ} → other ≡ pc → From goal w other s → From goal w pc s
+  same_address same rest = subst (λ address. From goal w address s) same rest
+
+  pub same_core : {t : Core} → t ≡ s → From goal w pc t → From goal w pc s
+  same_core same rest = subst (From goal w pc) same rest
+
+  -- ---- MIR's moves
+
+  pub has_faulted : HasFaulted w.thread → From goal w pc s
+  has_faulted it = record { reaches = λ _ _ _ _ _. faults it }
+
+  pub has_aborted :
+      runner.setting.image.entry overflow ≡ some pc
+      → IsOverflowing w.thread
+        ⊎ (runs_out w.thread ≡ some stack_overflow)
+        ⊎ (runs_out w.thread ≡ some table_overflow)
+      → From goal w pc s
+  has_aborted is_at reason = record {
+    reaches = λ _ _ _ shows _. aborts (is_at ∙ ap some (sym shows.is_at)) reason;
+  }
+
+  pub has_trapped : (kind : AbortKind) {next : ⊥ → Computation} {callers : List Caller}
+      → w.thread ≡ at_builtin (Builtin.abort kind) next callers
+      → runner.setting.image.entry (elim kind [ user_abort ↦ panic | _ ↦ overflow ]) ≡ some pc
+      → From goal w pc s
+  has_trapped user_abort is_there is_at = record {
+    reaches = λ _ _ _ shows _.
+        panics (is_at ∙ ap some (sym shows.is_at)) (subst⁻¹ IsPanicking is_there tt);
+  }
+  has_trapped _ is_there is_at = has_aborted is_at (inl (subst⁻¹ IsOverflowing is_there tt))
+
+  pub take_step : (thread : Thread)
+      → ThreadStep (program_in runner.setting) w.thread thread
+      → From (after_a_step goal) (moved w thread w.memory) pc s
+      → From goal w pc s
+  take_step thread moves rest = record {
+    reaches = λ registers steps count shows counts.
+        by_step moves (rest.reaches registers (suc steps) count shows (omega only counts));
+  }
+
+  pub use_memory : (o : MemoryOp) (next : MemoryAnswer o → Computation) (callers : List Caller)
+      → w.thread ≡ at_builtin (on_memory o) next callers
+      → (choice : MemoryChoice o) → IsLocal runner.setting w.memory o choice
+      → ((skipped : ℕ) → ¬ (perform_local w.memory o choice skipped ≡ impossible))
+      → ((skipped : ℕ) (answer : MemoryAnswer o) (memory : Memory)
+          → perform_local w.memory o choice skipped ≡ done (answer, memory)
+          → From goal
+              (record (moved w (resumed (next answer) callers) memory) {
+                touched = touched_after (plain_access o answer) w.touched;
+              })
+              pc s)
+      → From goal w pc s
+  use_memory o next callers is_at choice is_local is_possible rest = record {
+    reaches = λ registers steps count shows counts.
+        by_memory is_at choice is_local is_possible λ skipped answer memory gives.
+          (rest skipped answer memory gives).reaches registers (suc steps) count shows
+            (omega only counts);
+  }
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) (w : World runner) (pc : ℕ)
+    (s : Core) (Holds : Thread → Type 0)
+    (rest : (thread : Thread) → Holds thread → From goal (record w { thread = thread }) pc s) where
+  pub pass_reserves :
+      {thread : Thread} → AfterReserves Holds thread → From goal (record w { thread = thread }) pc s
+  pass_reserves {thread} (already holds) = rest thread holds
+  pass_reserves (past_frame next callers later) =
+      take_step _ (reserves for_frame next callers) (forget_step (pass_reserves later))
+  pass_reserves (past_table next callers later) =
+      take_step _ (reserves for_tables next callers) (forget_step (pass_reserves later))
+  pass_reserves (past_choice next callers later) =
+      take_step _ (chooses ω next callers 0) (forget_step (pass_reserves later))
+
+-- ---- Instructions
+
+-- `register` and `bytes` agree with `s`, but don't have to be computed.
+same_state : {registers : Registers} {pc : ℕ} {s : Core}
+    → Shows registers pc s
+    → core_of (record { registers = registers; bytes = s.bytes }) ≡ s
+same_state {s} shows i = record {
+  register = shows.register i;
+  calls = shows.calls i;
+  bytes = s.bytes;
+}
+
+mod _ {linked : Linked} {runner : Runner linked} {goal : Goal runner} {w : World runner}
+    {pc : ℕ} {s : Core} where
+  -- However the next instruction goes, the goal is reached.
+  pub run_counted :
+      GoesOn (rights_of w) s (access_of linked.text pc s) (outcome linked.text pc s)
+      → ((next : ℕ) (after : Core)
+          → Step linked.text (pc, s) (next, after)
+          → From (after_an_instruction goal) w next after)
+      → From goal w pc s
+  run_counted may_run rest = record {
+    reaches = λ registers steps count shows counts.
+        let before : ◌≡◌ {A = ℕ × Core}
+            (registers.counter, core_of (record { registers = registers; bytes = s.bytes }))
+            (pc, s) =
+          λ i. (shows.is_at i, same_state shows i) in
+        by_instruction
+          (subst⁻¹
+            (λ (at : ℕ × Core).
+              GoesOn (rights_of w) at.1 (access_of linked.text at.0 at.1)
+                (outcome linked.text at.0 at.1))
+            before may_run)
+          λ cpu went.
+            (rest cpu.registers.counter (core_of cpu)
+                (subst (λ (at : ℕ × Core).
+                  Step linked.text at (cpu.registers.counter, core_of cpu)) before went)).reaches
+              cpu.registers steps (suc count)
+              (record { is_at = refl; register = refl; calls = refl })
+              (omega only counts);
+  }

@@ -1,0 +1,85 @@
+-- Parts of lists, and what a program's accounts show
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.onchain.specs.World use World, read
+from RattleGenerated.Prelude use Ok, Result
+from solana.Bytes use field
+from solana.Bytes use same-bytes
+from lendhouse.Lists use some_injective
+from native.Bool use eqb
+from native.List use drop, get_elem?, get_or, length, lengths, set, take, take-append_of_le, take_of_length-le
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ok_same : {A E : Type 0} {a b : A} → (let one : Result A E = Ok a in one ≡ Ok b) → a ≡ b
+ok_same {a = a} is = ap (λ r. elim r [ Ok x ↦ x | RattleGenerated.Prelude.Err _ ↦ a ]) is
+
+pub first_field : (ix : List ℕ) (k b : ℕ) → get_elem? ix k ≡ some b → field 1 k ix ≡ b
+first_field [] k b is = absurd grind
+first_field (x ∷ ix) zero b is =
+    let sum : x + 256 * 0 ≡ x = omega in
+    sum ∙ some_injective is
+first_field (x ∷ ix) (suc k) b is = first_field ix k b is
+
+pub take_more : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x
+    → take (suc i) xs ≡ take i xs ++ [ x ]
+take_more [] i x h = absurd grind
+take_more (y ∷ ys) zero x h = ap (λ y. [ y ]) (some_injective h)
+take_more (y ∷ ys) (suc i) x h = ap (λ l. y ∷ l) (take_more ys i x h)
+
+pub take_set : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → i < length xs → take (suc i) (set xs i x) ≡ take i xs ++ [ x ]
+take_set [] i x h = absurd (omega h)
+take_set (y ∷ ys) zero x h = refl
+take_set (y ∷ ys) (suc i) x h = ap (λ l. y ∷ l) (take_set ys i x (omega h))
+
+pub same_or_not : (a b : ℕ) → (a ≡ b) ⊎ (a ≡ b → ⊥)
+same_or_not zero zero = inl refl
+same_or_not zero (suc b) = inr (λ e. omega e)
+same_or_not (suc a) zero = inr (λ e. omega e)
+same_or_not (suc a) (suc b) = elim (same_or_not a b) [ inl e ↦ inl (ap suc e) | inr other ↦ inr (λ e. other (omega e)) ]
+
+pub below : {i j : ℕ} → j < suc i → (j ≡ i → ⊥) → j < i
+below low other = omega (low, other)
+
+pub set_there : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → i < length xs → get_elem? (set xs i x) i ≡ some x
+set_there [] i x h = absurd (omega h)
+set_there (y ∷ ys) zero x h = refl
+set_there (y ∷ ys) (suc i) x h = set_there ys i x (omega h)
+
+pub append_assoc : (a b c : List ℕ) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+append_assoc [] b c = refl
+append_assoc (x ∷ xs) b c = ap (λ l. x ∷ l) (append_assoc xs b c)
+
+-- One byte more of `bytes`, after the first `at` of `old`
+pub one_byte : (now old bytes : List ℕ) (at i byte : ℕ)
+    → take (at + i) now ≡ take at old ++ take i bytes
+    → get_elem? bytes i ≡ some byte
+    → at + i < length now
+    → take (at + suc i) (set now (at + i) byte) ≡ take at old ++ take (suc i) bytes
+one_byte now old bytes at i byte before there inside =
+    let next : at + suc i ≡ suc (at + i) = omega in
+    ap (λ n. take n (set now (at + i) byte)) next ∙ take_set now (at + i) byte inside
+      ∙ ap (λ l. l ++ [ byte ]) before ∙ append_assoc (take at old) (take i bytes) [ byte ]
+      ∙ ap (λ l. take at old ++ l) (sym (take_more bytes i byte there))
+
+pub read_length : (w : World) (n a : ℕ) → length (read w n a) ≡ n
+read_length w zero a = refl
+read_length w (suc n) a = ap suc (read_length w n (suc a))
+
+-- The first `k` bytes were filled by a read, and the others left.
+pub filled_part : (w : World) {old new part part' : List ℕ} {end k address : ℕ}
+    → end ≡ k
+    → k ≤ length old
+    → (part ≡ take end old) × (new ≡ part' ++ drop end old)
+    → {read_there : List ℕ} → part' ≡ read_there
+    → read_there ≡ read w (length part) address
+    → take k new ≡ read w k address
+filled_part w {old} {new} {part} {part'} {end} {k} {address} is_end fits (is_part, is_new) is_read reads =
+    let long : length part ≡ k = grind (lengths, is_part, is_end, fits) in
+    let its : part' ≡ read w k address = is_read ∙ reads ∙ ap (λ n. read w n address) long in
+    let new_long : length part' ≡ k = ap length its ∙ read_length w k address in
+    ap (take k) is_new ∙ take-append_of_le k part' (drop end old) (omega only new_long)
+      ∙ take_of_length-le part' (omega only new_long) ∙ its

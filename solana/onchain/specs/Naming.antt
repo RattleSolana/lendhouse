@@ -1,0 +1,33 @@
+-- What the code of ../src/invoking.rt has, as ./Calls.antt names it. A program's claim needs none of this.
+from Prim.Native.Nat use ℕ
+from Rattle.onchain.specs.Calls use Call, Named, joined
+from Rattle.onchain.specs.Shown use shown_place
+from RattleOwnership.References use RefValue
+use Rattle.onchain.types
+from native.List use take
+from std.List use List, map, ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub shown_named : types.invoking-Named → Named
+shown_named n = record { place = shown_place n.place; writable = n.writable; signer = n.signer }
+
+abbrev pub shown_seeds : List (RefValue (List ℕ)) → List (List ℕ)
+shown_seeds = map (λ s. s.now)
+
+abbrev pub shown_call : types.input-Place → List types.invoking-Named → (bytes : List ℕ) → (signers each : ℕ)
+    → List (RefValue (List ℕ)) → Call
+shown_call program accounts bytes signers each seeds = record {
+  program = shown_place program;
+  accounts = map shown_named accounts;
+  bytes = bytes;
+  signers = signers;
+  each = each;
+  seeds = shown_seeds seeds;
+}
+
+abbrev pub so_far : types.invoking-Message → List ℕ
+so_far m = take m.size m.bytes
+
+-- `new` has these parts after what `old` has.
+pub record Adds (old new : types.invoking-Message) (parts : List (List ℕ)) : Type 0 where
+  pub is : so_far new ≡ so_far old ++ joined parts

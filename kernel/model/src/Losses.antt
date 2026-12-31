@@ -1,0 +1,315 @@
+-- What a pool can lose to bad assets, §10 of docs/kernel.md: the measures, and sums of them.
+-- `Bounded.antt` shows what each operation does to them.
+--
+-- Some listings and pools are bad: their prices are anything at any time. The rest are good. Of
+-- a portfolio, only the good collateral is sure to be there, for what a liquidator pays for it. Of the
+-- bad collateral, and of the debts in a bad asset, all that anybody can say is that the kernel never
+-- counts an atom for more than `max_price`.
+from Prim.Native.Nat use min, zero-le, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from lendhouse.Arith use ceilDiv_bounds, div_mono, sumOf_mono
+from lendhouse.Inv use amountIn_same, owingAs
+from lendhouse.Isolation use div_add
+from lendhouse.Spec use
+    BPS, Entry, ONE, PRICE-ONE, Portfolio, World, amountIn, ceilDiv, debtPrice, holding, lenientPrice, nextIndex,
+    owedAt, owing, sumOf, value
+from native.Bool use eqb
+from native.Nat use
+    add-mul, div-mul-le_self, le_of_mul-le-mul_right, le_refl, le_trans, mul-le-mul_left,
+    mul-le-mul_right, mul_assoc
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌≡◌
+
+-- What the measures need to know of a world: interest up to now, the prices as `insolvent` reads them, and settings
+pub record View : Type 0 where
+  pub index : ℕ → ℕ
+  pub price : ℕ → ℕ  -- of an atom of a debt
+  pub worth : ℕ → ℕ  -- of an atom of collateral
+  pub bonus : ℕ → ℕ
+  pub most : ℕ → ℕ  -- `max_price` of a listing
+  pub most-owed : ℕ → ℕ  -- and of a pool
+  pub limit : ℕ → ℕ  -- `loss_limit` of a pool
+
+abbrev pub look : World → View
+look w = record {
+  index = λ j. nextIndex (w.pools j) w.now;
+  price = λ j. debtPrice (w.pools j) w.now;
+  worth = λ j. lenientPrice (w.listings j) w.now;
+  bonus = λ j. (w.listings j).bonus;
+  most = λ j. (w.listings j).maxPrice;
+  most-owed = λ j. (w.pools j).maxPrice;
+  limit = λ j. (w.pools j).lossLimit;
+}
+
+-- The bad listings and pools
+pub record Bad : Type 0 where
+  pub listings : List ℕ
+  pub pools : List ℕ
+
+abbrev pub among : ℕ → List ℕ → Bool
+among a [] = false
+among a (b ∷ bs) = eqb a b || among a bs
+
+-- Quote units, times what makes a price and an index whole
+abbrev pub SCALE : ℕ
+SCALE = 4722366482869645213696
+
+-- Of one portfolio
+
+abbrev pub costOf : View → Entry → ℕ
+costOf v e = ceilDiv (owedAt (v.index e.asset) e.amount * v.price e.asset) PRICE-ONE
+
+abbrev pub paidFor : View → Entry → ℕ
+paidFor v e = value (v.worth e.asset) e.amount * BPS / (BPS + v.bonus e.asset)
+
+-- What its debts in good assets cost, and what liquidators pay for its good collateral.
+unfoldable pub good-debt : View → Bad → Portfolio → ℕ
+good-debt v bad p = sumOf (λ e. cond (among e.asset bad.pools) 0 (costOf v e)) p.debts
+
+unfoldable pub good-held : View → Bad → Portfolio → ℕ
+good-held v bad p = sumOf (λ e. cond (among e.asset bad.listings) 0 (paidFor v e)) p.held
+
+-- The most that its bad collateral ever counts for, and its debts in bad assets.
+unfoldable pub junk : View → Bad → Portfolio → ℕ
+junk v bad p = sumOf (λ a. value (v.most a) (holding a p)) bad.listings
+
+unfoldable pub doubt : View → Bad → Portfolio → ℕ
+doubt v bad p = sumOf (λ a. owing a p * (v.index a * v.most-owed a) / SCALE) bad.pools
+
+-- What may be missing if all bad assets go against the lenders.
+unfoldable pub hole : View → Bad → Portfolio → ℕ
+hole v bad p = good-debt v bad p + doubt v bad p - good-held v bad p
+
+-- What is missing without a flag to show for it, and without bad collateral to blame.
+unfoldable pub hidden : View → Bad → Portfolio → ℕ
+hidden v bad p = cond p.flag 0 (good-debt v bad p - (good-held v bad p + junk v bad p))
+
+-- The part of the hole that can fall on the pool `k`, times `SCALE`.
+unfoldable pub at-stake : View → Bad → ℕ → Portfolio → ℕ
+at-stake v bad k p = min (owing k p * (v.index k * v.price k)) (hole v bad p * SCALE)
+
+-- Of a world
+
+-- What the pool `k` has lost and may lose by that, times `SCALE`.
+unfoldable pub loss : View → Bad → ℕ → ℕ → List Portfolio → ℕ
+loss v bad k lost ps = lost * ONE * v.price k + sumOf (at-stake v bad k) ps
+
+-- All that the bad assets count for at one time: the exposure limits bound this.
+unfoldable pub exposed : View → Bad → List Portfolio → ℕ
+exposed v bad ps = sumOf (junk v bad) ps + sumOf (doubt v bad) ps
+
+pub scale_is : ONE * PRICE-ONE ≡ SCALE
+scale_is = refl
+
+-- Sums
+
+pub sumOf_le :
+    {A : Type 0} (f g : A → ℕ) (xs : List A) → ((x : A) → f x ≤ g x) → sumOf f xs ≤ sumOf g xs
+sumOf_le f g xs h = sumOf_mono f g xs h
+
+pub sumOf_zero : {A : Type 0} (xs : List A) → sumOf (λ (x : A). 0) xs ≡ 0
+sumOf_zero [] = refl
+sumOf_zero (x ∷ xs) = omega (sumOf_zero xs)
+
+pub sumOf_plus :
+    {A : Type 0} (f g : A → ℕ) (xs : List A) → sumOf (λ x. f x + g x) xs ≡ sumOf f xs + sumOf g xs
+sumOf_plus f g [] = refl
+sumOf_plus f g (x ∷ xs) = omega (sumOf_plus f g xs)
+
+pub sumOf_times :
+    {A : Type 0} (f : A → ℕ) (c : ℕ) (xs : List A) → sumOf (λ x. f x * c) xs ≡ sumOf f xs * c
+sumOf_times f c [] = omega
+sumOf_times f c (x ∷ xs) = omega (sumOf_times f c xs, add-mul (f x) (sumOf f xs) c)
+
+-- A sum over a table by rows, and by columns
+pub sumOf_swap : {A B : Type 0} (f : A → B → ℕ) (xs : List A) (ys : List B)
+    → sumOf (λ x. sumOf (f x) ys) xs ≡ sumOf (λ y. sumOf (λ x. f x y) xs) ys
+sumOf_swap f [] ys = sym (sumOf_zero ys)
+sumOf_swap f (x ∷ xs) ys =
+    omega (sumOf_swap f xs ys, sumOf_plus (f x) (λ y. sumOf (λ x. f x y) xs) ys)
+
+-- A measure that rounds down gives no more for the parts than for the whole.
+pub sumOf_parts : {A : Type 0} (g : ℕ → ℕ) (f : A → ℕ) (xs : List A)
+    → ((m n : ℕ) → g m + g n ≤ g (m + n))
+    → sumOf (λ x. g (f x)) xs ≤ g (sumOf f xs)
+sumOf_parts g f [] add = zero-le
+sumOf_parts g f (x ∷ xs) add = omega (sumOf_parts g f xs add, add (f x) (sumOf f xs))
+
+pub value_add : (q m n : ℕ) → value q m + value q n ≤ value q (m + n)
+value_add q m n =
+    le_trans (div_add (m * q) (n * q) PRICE-ONE omega) (div_mono PRICE-ONE (omega (add-mul m n q)))
+
+pub scaled_add : (c m n : ℕ) → m * c / SCALE + n * c / SCALE ≤ (m + n) * c / SCALE
+scaled_add c m n =
+    le_trans (div_add (m * c) (n * c) SCALE omega) (div_mono SCALE (omega (add-mul m n c)))
+
+-- The exposure limits
+
+-- All bad collateral together counts for no more than the caps let in,
+pub junk_capped : (v : View) (bad : Bad) (cap : ℕ → ℕ) (ps : List Portfolio)
+    → ((a : ℕ) → sumOf (holding a) ps ≤ cap a)
+    → sumOf (junk v bad) ps ≤ sumOf (λ a. value (v.most a) (cap a)) bad.listings
+unfolding junk
+junk_capped v bad cap ps h =
+    omega (sumOf_swap (λ p a. value (v.most a) (holding a p)) ps bad.listings,
+      sumOf_le (λ a. sumOf (λ p. value (v.most a) (holding a p)) ps) (λ a. value (v.most a) (cap a))
+        bad.listings
+        λ a.
+          le_trans (sumOf_parts (value (v.most a)) (holding a) ps (value_add (v.most a)))
+            (div_mono PRICE-ONE (mul-le-mul_right (v.most a) (h a))))
+
+-- and the debts in bad assets for no more than what is lent of them.
+pub doubt_lent : (v : View) (bad : Bad) (lent : ℕ → ℕ) (ps : List Portfolio)
+    → ((a : ℕ) → sumOf (owing a) ps ≤ lent a)
+    → sumOf (doubt v bad) ps ≤ sumOf (λ a. lent a * (v.index a * v.most-owed a) / SCALE) bad.pools
+unfolding doubt
+doubt_lent v bad lent ps h =
+    omega (sumOf_swap (λ p a. owing a p * (v.index a * v.most-owed a) / SCALE) ps bad.pools,
+      sumOf_le (λ a. sumOf (λ p. owing a p * (v.index a * v.most-owed a) / SCALE) ps)
+        (λ a. lent a * (v.index a * v.most-owed a) / SCALE) bad.pools
+        λ a.
+          le_trans
+            (sumOf_parts (λ n. n * (v.index a * v.most-owed a) / SCALE) (owing a) ps
+              (scaled_add (v.index a * v.most-owed a)))
+            (div_mono SCALE (mul-le-mul_right (v.index a * v.most-owed a) (h a))))
+
+-- Solvent portfolios hide nothing
+
+pub among_le : (g : ℕ → ℕ) (b : ℕ) (xs : List ℕ) → among b xs ≡ true → g b ≤ sumOf g xs
+among_le g b [] h = absurd grind
+among_le g b (x ∷ xs) h = go (eqb b x) refl h (among_le g b xs)
+  where
+    go : (c : Bool)
+        → eqb b x ≡ c
+        → c || among b xs ≡ true
+        → (among b xs ≡ true → g b ≤ sumOf g xs)
+        → g b ≤ g x + sumOf g xs
+    go true e t later = let same : b ≡ x = grind_qf in omega (ap g same)
+    go false e t later = omega (later t)
+
+-- What liquidators pay for a thing is no more than its worth at the highest price.
+paid_le_value : (v : View) (e : Entry)
+    → v.worth e.asset ≤ v.most e.asset
+    → paidFor v e ≤ value (v.most e.asset) e.amount
+paid_le_value v e h =
+    let x : ℕ = value (v.worth e.asset) e.amount in
+    let m : ℕ = BPS + v.bonus e.asset in
+    let low : x * BPS / m * m ≤ x * m =
+      le_trans (div-mul-le_self (x * BPS) m) (mul-le-mul_left x omega) in
+    le_trans (le_of_mul-le-mul_right {k = m} low omega)
+      (div_mono PRICE-ONE (mul-le-mul_left e.amount h))
+
+held_split : (v : View) (bad : Bad) (es : List Entry)
+    → ((j : ℕ) → v.worth j ≤ v.most j)
+    → sumOf (paidFor v) es
+      ≤ sumOf (λ e. cond (among e.asset bad.listings) 0 (paidFor v e)) es
+        + sumOf (λ a. value (v.most a) (sumOf (amountIn a) es)) bad.listings
+held_split v bad [] h = zero-le
+held_split v bad (e ∷ es) h =
+    omega (held_split v bad es h, grow, one (among e.asset bad.listings) refl)
+  where
+    here : ℕ → ℕ
+    here a = value (v.most a) (amountIn a e)
+
+    rest : ℕ → ℕ
+    rest a = value (v.most a) (sumOf (amountIn a) es)
+
+    grow :
+        sumOf here bad.listings + sumOf rest bad.listings
+        ≤ sumOf (λ a. value (v.most a) (amountIn a e + sumOf (amountIn a) es)) bad.listings
+    grow = omega (sumOf_plus here rest bad.listings,
+        sumOf_le (λ a. here a + rest a)
+          (λ a. value (v.most a) (amountIn a e + sumOf (amountIn a) es)) bad.listings
+          λ a. value_add (v.most a) (amountIn a e) (sumOf (amountIn a) es))
+
+    itself : amountIn e.asset e ≡ e.amount
+    itself = amountIn_same e.asset e.amount
+
+    one : (c : Bool)
+        → among e.asset bad.listings ≡ c
+        → paidFor v e ≤ cond c 0 (paidFor v e) + sumOf here bad.listings
+    one false t = omega
+    one true t = omega (paid_le_value v e (h e.asset), among_le here e.asset bad.listings t,
+        ap (value (v.most e.asset)) itself)
+
+debt_split : (v : View) (bad : Bad) (es : List Entry)
+    → sumOf (λ e. cond (among e.asset bad.pools) 0 (costOf v e)) es ≤ sumOf (costOf v) es
+debt_split v bad es =
+    sumOf_le (λ e. cond (among e.asset bad.pools) 0 (costOf v e)) (costOf v) es
+      λ e. drop (among e.asset bad.pools) (costOf v e)
+  where
+    drop : (c : Bool) (n : ℕ) → cond c 0 n ≤ n
+    drop true n = zero-le
+    drop false n = le_refl n
+
+-- So a portfolio that isn't insolvent, or that has no debts, hides nothing.
+pub solvent_hides_nothing : (v : View) (bad : Bad) (p : Portfolio)
+    → ((j : ℕ) → v.worth j ≤ v.most j)
+    → sumOf (costOf v) p.debts ≤ sumOf (paidFor v) p.held
+    → hidden v bad p ≡ 0
+unfolding hidden good-debt good-held junk
+solvent_hides_nothing v bad p h le =
+    let none : good-debt v bad p - (good-held v bad p + junk v bad p) ≡ 0 =
+      omega (le, held_split v bad p.held h, debt_split v bad p.debts) in
+    either p.flag none
+  where
+    either : {n : ℕ} (c : Bool) → n ≡ 0 → cond c 0 n ≡ 0
+    either true e = refl
+    either false e = e
+
+-- An open pool
+
+stake_split : (v : View) (bad : Bad) (k : ℕ) (p : Portfolio)
+    → at-stake v bad k p
+      ≤ owingAs true k p * (v.index k * v.price k)
+        + (hidden v bad p + (junk v bad p + doubt v bad p)) * SCALE
+unfolding at-stake hole hidden
+stake_split v bad k p = go p.flag
+  where
+    d : ℕ
+    d = good-debt v bad p
+
+    g : ℕ
+    g = good-held v bad p
+
+    j : ℕ
+    j = junk v bad p
+
+    u : ℕ
+    u = doubt v bad p
+
+    c : ℕ
+    c = v.index k * v.price k
+
+    go : (f : Bool)
+        → min (owing k p * c) ((d + u - g) * SCALE)
+          ≤ cond f (owing k p) 0 * c + (cond f 0 (d - (g + j)) + (j + u)) * SCALE
+    go true = omega
+    go false =
+        let some : d + u - g ≤ d - (g + j) + (j + u) = omega in omega (mul-le-mul_right SCALE some)
+
+-- While a pool is open, all of its flagged debt and all it lost is within its limit, so what it may lose
+-- is that, what the bad assets count for, and what is hidden.
+pub open_loss : (v : View) (bad : Bad) (k lost : ℕ) (ps : List Portfolio)
+    → lost + owedAt (v.index k) (sumOf (owingAs true k) ps) ≤ v.limit k
+    → loss v bad k lost ps
+      ≤ v.limit k * ONE * v.price k + (sumOf (hidden v bad) ps + exposed v bad ps) * SCALE
+unfolding loss exposed owedAt
+open_loss v bad k lost ps is-open =
+    let c : ℕ = v.index k * v.price k in
+    let f : ℕ = sumOf (owingAs true k) ps in
+    let rest : Portfolio → ℕ = λ p. hidden v bad p + (junk v bad p + doubt v bad p) in
+    let split =
+      sumOf_le (at-stake v bad k) (λ p. owingAs true k p * c + rest p * SCALE) ps
+        (stake_split v bad k) in
+    let whole : f * v.index k ≤ ceilDiv (f * v.index k) ONE * ONE =
+      (ceilDiv_bounds (f * v.index k) ONE omega).0 in
+    let within : lost * ONE + f * v.index k ≤ v.limit k * ONE =
+      omega (whole, mul-le-mul_right ONE is-open, add-mul lost (ceilDiv (f * v.index k) ONE) ONE) in
+    omega (split, sumOf_plus (λ p. owingAs true k p * c) (λ p. rest p * SCALE) ps,
+      sumOf_times (owingAs true k) c ps, sumOf_times rest SCALE ps,
+      sumOf_plus (hidden v bad) (λ p. junk v bad p + doubt v bad p) ps,
+      sumOf_plus (junk v bad) (doubt v bad) ps,
+      ap (λ n. n * SCALE) (sumOf_plus (hidden v bad) (λ p. junk v bad p + doubt v bad p) ps),
+      mul-le-mul_right (v.price k) within, add-mul (lost * ONE) (f * v.index k) (v.price k),
+      mul_assoc f (v.index k) (v.price k))

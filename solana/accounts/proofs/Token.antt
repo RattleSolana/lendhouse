@@ -1,0 +1,30 @@
+-- When nobody else has any right to a token account
+from RattleGenerated.Prelude use ThisTarget
+mod Token ⦃this_target : ThisTarget⦄ where
+
+from Rattle.accounts.crate.needs use token-safe_vault-returns-clause-met-goal, token-safe_vault-returns-goal
+from solana.Loops use byte_in
+from std.Logic use inl, inr
+from std.Path use sym, ◌∙◌
+
+pub token-safe_vault-returns-clause-met {𝓁} : token-safe_vault-returns-clause-met-goal {𝓁}
+token-safe_vault-returns-clause-met known held thawed no-delegate no-closer = elim known.after-if-holds_key.branch [
+    | inl way ↦ way.value-is
+    | inr way ↦ elim way.not-then-holds_key.branch [
+      | inl w ↦ absurd (grind_qf (w.if-holds_key.is, known.holds_key.ensures.value.1 held))
+      | inr (inl w) ↦
+        absurd (w.if-raw-eq1.is (sym (byte_in 108 w.element-raw.value known.args.raw.now w.element-raw.is) ∙ thawed))
+      | inr (inr (inl w)) ↦ absurd (w.if-read_u32-eq0.is (w.read_u32.ensures.value ∙ no-delegate))
+      | inr (inr (inr w)) ↦
+        absurd (w.if-read_u32-eq0-then-read_u32-eq0.is (w.read_u32-then-read_u32-eq0.ensures.value ∙ no-closer))
+    ]
+  ]
+
+pub token-safe_vault-returns {𝓁} : token-safe_vault-returns-goal {𝓁}
+token-safe_vault-returns known h = elim known.after-if-holds_key.branch [
+  | inl way ↦ (known.holds_key.ensures.value.0 way.if-holds_key.is,
+      byte_in 108 _ known.args.raw.now way.element-raw.is ∙ way.if-raw-eq1.is,
+      sym way.read_u32.ensures.value ∙ way.if-read_u32-eq0.is,
+      sym way.read_u32-then-read_u32-eq0.ensures.value ∙ way.if-read_u32-eq0-then-read_u32-eq0.is)
+  | inr way ↦ absurd (grind_qf (h, way.value-is))
+]

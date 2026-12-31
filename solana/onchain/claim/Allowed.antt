@@ -1,0 +1,179 @@
+-- Every call in `Fine` stays outside of the program's own memory. ./Whenever.antt has what a program's
+-- `Careful` takes from this.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use load
+from Rattle.onchain.specs.Calls use
+    AllFine, AllPlaced, Call, Callable, Fine, Named, Payable, Payment, Place, Placed, bytes_at, call_words,
+    find_words, first_words, info_words, infos, invoke_words, joined, metas, seed_words, signer_words, signers_at
+from Rattle.onchain.specs.Stories use joined_append
+from Rattle.onchain.specs.World use INPUT
+from RattleDenotation.Platform use Event, Exchange
+from RattleGuarantees.Calls use calls_of
+from RattleLanguage.Options use all
+from RattleMiniProof.Whole.Careful use
+    ask_is_careful, infos_are_careful, is_careful, request_is_careful, word_in
+from SolanaMachine.Machine use invoke_hash, outside
+from SolanaMachine.Story use byte_of
+from solana.Bytes use bytes-of, number, number_bytes
+from native.Bool use leb
+from native.List use length, length-append
+from native.Nat use suc-add
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_right : Exchange → Bool
+is_right call = request_is_careful call.request
+
+pub completed : (trace : List Event) → is_careful trace ≡ all is_right (calls_of trace)
+completed [] = refl
+completed (Event.requested _ _ ∷ rest) = completed rest
+completed (Event.replied _ call ∷ rest) = ap (λ others. is_right call && others) (completed rest)
+completed (Event.map_refused _ ∷ rest) = completed rest
+completed (Event.spawn_refused _ ∷ rest) = completed rest
+
+both : {a b : Bool} → a ≡ true → b ≡ true → a && b ≡ true
+both is others = ap₂ ◌&&◌ is others
+
+is_low : (a b : ℕ) → a ≤ b → leb a b ≡ true
+is_low a b h = grind_qf h
+
+-- A number that was sent, as the check reads it
+abbrev digits : (count n : ℕ) → ℕ
+digits zero n = 0
+digits (suc count) n = n % 256 % 256 + 256 * digits count (n / 256)
+
+are_digits : (count n : ℕ) → digits count n ≡ number (bytes-of count n)
+are_digits zero n = refl
+are_digits (suc count) n = omega (are_digits count (n / 256))
+
+word_is : (n : ℕ) → n < 2 ^ 64 → digits 8 n ≡ n
+word_is n small = are_digits 8 n ∙ number_bytes 8 n small
+
+-- The lamports, the data and the owner of an account
+info_right : (p : Place) → Placed p
+    → leb outside (digits 8 (p.start + 72))
+        && (leb (outside + 8) (digits 8 (p.start + 88)) && leb outside (digits 8 (p.start + 40)))
+      ≡ true
+info_right p (above, below, _) =
+    let right : (low offset : ℕ) → low ≤ INPUT → offset ≤ 88 → leb low (digits 8 (p.start + offset)) ≡ true =
+      λ low offset is_below near.
+        ap (leb low) (word_is (p.start + offset) (omega (below, near))) ∙ is_low low (p.start + offset) (omega (above, is_below)) in
+    both (right outside 72 omega omega) (both (right (outside + 8) 88 omega omega) (right outside 40 omega omega))
+
+pays_right : (p : Payment) → Payable p
+    → ask_is_careful invoke_hash (length (joined (invoke_words p))) (joined (invoke_words p)) ≡ true
+unfolding load
+pays_right p may =
+    both (info_right p.from may.from) (
+      both (info_right p.to may.to) (both (info_right p.authority may.authority) (both (info_right p.tokens may.tokens) refl)))
+
+-- ---- Any other call
+
+-- A word that stands `k` after `before`, read from all that is sent
+later : (count k : ℕ) (before rest : List ℕ)
+    → load count (length before + k) (byte_of (before ++ rest)) ≡ load count k (byte_of rest)
+unfolding load
+later zero k before rest = refl
+later (suc count) k before rest =
+    ap₂ (λ b l. b % 256 + 256 * l) (there before k)
+      (ap (λ i. load count i (byte_of (before ++ rest))) omega ∙ later count (k + 1) before rest)
+  where
+    there : (before : List ℕ) (k : ℕ) → byte_of (before ++ rest) (length before + k) ≡ byte_of rest k
+    there [] k = ap (byte_of rest) omega
+    there (b ∷ before) k = ap (λ i. byte_of (b ∷ (before ++ rest)) i) (suc-add (length before) k) ∙ there before k
+
+word_later : (sent before rest : List ℕ) (index k : ℕ)
+    → sent ≡ before ++ rest
+    → index ≡ length before + k
+    → word_in sent index ≡ word_in rest k
+word_later sent before rest index k is at = ap₂ word_in is at ∙ later 8 k before rest
+
+abbrev infos_of : List Place → List ℕ
+infos_of [] = []
+infos_of (p ∷ ps) = joined (info_words p) ++ infos_of ps
+
+abbrev AreThere : List Place → Type 0
+AreThere [] = Unit {0}
+AreThere (p ∷ ps) = Placed p × AreThere ps
+
+infos_right : (ps : List Place) (sent before after : List ℕ) (place : ℕ)
+    → AreThere ps
+    → sent ≡ before ++ (infos_of ps ++ after)
+    → place ≡ outside + length before
+    → infos_are_careful sent (length sent) place (length ps) ≡ true
+unfolding load
+infos_right [] sent before after place _ _ _ = refl
+infos_right (p ∷ ps) sent before after place (placed, others) is at =
+    let here = joined (info_words p) in
+    let rest = infos_of ps ++ after in
+    let splits : sent ≡ before ++ (here ++ rest) = is ∙ ap (λ l. before ++ l) (append_assoc here (infos_of ps) after) in
+    let next : sent ≡ (before ++ here) ++ rest = splits ∙ sym (append_assoc before here rest) in
+    let long : length sent ≡ length before + (56 + length rest) =
+      ap length splits ∙ length-append before (here ++ rest) ∙ ap (λ n. length before + n) (length-append here rest) in
+    let reads : (k : ℕ) → word_in sent (place - outside + k) ≡ word_in (here ++ rest) k =
+      λ k. word_later sent before (here ++ rest) (place - outside + k) k splits (omega only at) in
+    both
+      (both (is_low outside place (omega only at)) (both (is_low (place - outside + 56) (length sent) (omega only (at, long)))
+        (ap₂ ◌&&◌ (ap (leb outside) (reads 8))
+          (ap₂ ◌&&◌ (ap (leb (outside + 8)) (reads 24)) (ap (leb outside) (reads 32))) ∙ info_right p placed)))
+      (infos_right ps sent (before ++ here) after (place + 56) others next (omega only (at, length-append before here)))
+
+places_of : (c : Call) → Callable c
+    → (ps : List Place) × ((AreThere ps) × ((length ps ≡ length c.accounts + 1)
+      × (joined (infos c.accounts ++ info_words c.program) ≡ infos_of ps)))
+places_of c may = go c.accounts may.accounts
+  where
+    go : (ns : List Named) → AllPlaced ns
+        → (ps : List Place) × ((AreThere ps) × ((length ps ≡ length ns + 1)
+          × (joined (infos ns ++ info_words c.program) ≡ infos_of ps)))
+    go [] _ = ([ c.program ], ((may.program, tt), (refl, refl)))
+    go (n ∷ ns) (here, rest) =
+        let (ps, (there, (long, same))) = go ns rest in
+        (n.place ∷ ps, ((here, there), (omega only long, ap (λ l. joined (info_words n.place) ++ l) same)))
+
+calls_right : (c : Call) → Callable c
+    → ask_is_careful invoke_hash (length (joined (call_words c))) (joined (call_words c)) ≡ true
+unfolding load
+calls_right c may =
+    let (ps, (there, (many, same))) = places_of c may in
+    let accounts = length c.accounts in
+    let last = metas c.accounts
+      ++ (signer_words (signers_at accounts + 16 * c.signers) c.each c.signers
+      ++ (seed_words (bytes_at accounts c.signers (length c.seeds) + length c.bytes) c.seeds ++ (c.bytes ∷ c.seeds))) in
+    let first = joined (first_words c.program accounts (length c.bytes) c.signers (length c.seeds)) in
+    let sent = joined (call_words c) in
+    let splits : sent ≡ first ++ (infos_of ps ++ joined last) =
+      ap (λ l. first ++ l) (
+        joined_append (infos c.accounts) (info_words c.program ++ last)
+        ∙ ap (λ l. joined (infos c.accounts) ++ l) (joined_append (info_words c.program) last)
+        ∙ sym (append_assoc (joined (infos c.accounts)) (joined (info_words c.program)) (joined last))
+        ∙ ap (λ l. l ++ joined last) (sym (joined_append (infos c.accounts) (info_words c.program)) ∙ same)) in
+    let count : word_in sent 16 ≡ length ps = word_is (accounts + 1) (omega only may.few.0) ∙ sym many in
+    let right : infos_are_careful sent (length sent) (outside + 80) (word_in sent 16) ≡ true =
+      ap (infos_are_careful sent (length sent) (outside + 80)) count
+        ∙ infos_right ps sent first (joined last) (outside + 80) there splits refl in
+    let long : length sent ≡ length first + length (infos_of ps ++ joined last) =
+      ap length splits ∙ length-append first (infos_of ps ++ joined last) in
+    both (is_low 40 (length sent) (omega only (long, eighty))) right
+  where
+    eighty : length (joined (first_words c.program (length c.accounts) (length c.bytes) c.signers (length c.seeds))) ≡ 80
+    eighty = refl
+
+pub fine : (call : Exchange) → Fine call → is_right call ≡ true
+unfolding load
+fine call (Fine.reads size address h is) = ap request_is_careful is ∙ is_low outside address h
+fine call (Fine.writes bytes address h is) = ap request_is_careful is ∙ is_low outside address h
+fine call (Fine.gets_clock is) = ap request_is_careful is
+fine call (Fine.gets_restart is) = ap request_is_careful is
+fine call (Fine.creates asset program bump _ _ _ is) = ap request_is_careful is
+fine call (Fine.finds name long first second b program eight _ _ _ _ is) =
+    ap request_is_careful is
+      ∙ both (is_low 40 (length (joined (find_words name long first second b program))) (omega only eight)) refl
+fine call (Fine.invokes c may is) = ap request_is_careful is ∙ calls_right c may
+fine call (Fine.pays p may is) = ap request_is_careful is ∙ pays_right p may
+
+pub allowed : (calls : List Exchange) → AllFine calls → all is_right calls ≡ true
+allowed [] _ = refl
+allowed (call ∷ calls) (first, rest) = both (fine call first) (allowed calls rest)

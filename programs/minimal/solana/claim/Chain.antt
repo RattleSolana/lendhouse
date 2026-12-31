@@ -1,0 +1,86 @@
+-- What a chain has come through, if the lending circle's program on it is the file that is proved, and what this assumes
+-- of Solana and of the token program. ./Histories.antt proves that this is a history of the model.
+--
+-- The assumptions are `Behaves` of ../../../../solana/onchain/claim/Transfers.antt, and `Given` and `Left` of its
+-- Accounts.antt, for each run of the program, and what the constructors of `OnChain` ask for. All of them are about the
+-- memory that Solana shares with a program, and about accounts. What the program does with these isn't assumed.
+
+from Keeps.Accounts use Given, Left, shown_to
+from Keeps.Calls use IsCall
+from Keeps.Happens use Happens
+from Keeps.Transfers use Behaves
+from Prim.Native.Nat use ℕ
+from Rattle.onchain.specs.Input use views_to
+from Rattle.onchain.specs.World use Ask, World
+from SolanaMachine.File use file_of
+from SolanaMachine.Loading use Program, Starts, code_start, text_of
+from SolanaMachine.Machine use Core
+from SolanaMachine.Runs use Asked, Exits
+from lendhouse.Contract use Kept
+from minimal.Accounts use Circle, History, Passes
+from minimal.Book use SIZE, u64
+from minimal.Faithful use circle, site
+from native.List use get_elem?
+from solana.Chain use Chain, Derivation, Key, TOKEN, Unshared, Unsigned
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- ---- The chain
+
+-- `P` was deployed at the address `id`, and since then instructions of it have run, and others have acted. A run that
+-- doesn't end with 0 changes nothing, so it isn't here.
+pub data OnChain (P : Program) (id : Key) (derive : Derivation) : ℕ → Chain → Type 0 where
+  deployed : (now : ℕ) (S : Chain)
+      → ((k : Key) → (S k).owner ≡ id → u64 0 (S k).bytes ≡ 0)
+      → OnChain P id derive now S
+  ran : {now : ℕ} {S : Chain} (S' : Chain) (first last : Core) (steps : ℕ) (calls : List Asked)
+      → OnChain P id derive now S
+      → Unshared derive (Circle id S)
+      → Unsigned derive (Circle id S) (views_to SIZE first.bytes)
+      → Starts P first
+      → Exits (text_of P) steps code_start first calls 0 last
+      → Given id S first.bytes
+      → ((k : ℕ) (call : Asked) (it : Ask) (after : World)
+        → get_elem? calls k ≡ some call
+        → IsCall it after call
+        → Behaves id derive now first.bytes it after)
+      → Left S S' first.bytes last.bytes
+      → OnChain P id derive now S'
+  others : {now now' : ℕ} {S : Chain} (S' : Chain)
+      → OnChain P id derive now S
+      → Passes id TOKEN derive now now' S S'
+      → OnChain P id derive now' S'
+
+-- The model shows accounts of more bytes than a circle has without their data, as the program does.
+abbrev pub shown_of : Chain → Chain
+shown_of = shown_to SIZE
+
+-- Whatever such a chain comes through is a history of the model.
+abbrev pub Follows : Program → Type 0
+Follows P =
+    (id : Key) (derive : Derivation) (now : ℕ) (S : Chain)
+    → (id ≡ TOKEN → ⊥)
+    → OnChain P id derive now S
+    → ∥ History id TOKEN derive now (shown_of S) ∥₁
+
+-- So each circle on it has a book that the kernel's model can get to, and all that is proved of those holds of it: every
+-- pool's shares and debts are what its members have, and the vaults hold the tokens that the book counts on.
+abbrev pub KeepsAll : Program → Type 0
+KeepsAll P =
+    (id : Key) (derive : Derivation) (now : ℕ) (S : Chain)
+    → (id ≡ TOKEN → ⊥)
+    → OnChain P id derive now S
+    → (x : Key)
+    → Circle id (shown_of S) x
+    → ∥ Kept (circle id TOKEN derive x) (site now (shown_of S)) ∥₁
+
+-- ---- What is proved of the file
+
+pub record IsRight (file : List ℕ) : Type 0 where
+  pub program : Program
+  pub is_file : file_of program ≡ file
+  -- What each run of it does, without the assumptions above
+  pub happens : Happens program
+  pub follows : Follows program
+  pub keeps : KeepsAll program

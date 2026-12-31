@@ -1,0 +1,300 @@
+-- Settings that change in a running market. A listing gets new weights, price limits and a new cap, and a pool new
+-- terms and price limits, once it was charged interest until now, so that no new rate reaches back.
+--
+-- For any valid new settings, everything here goes on to hold: the books and the tokens (`reset_inv`), the bounds of
+-- all arithmetic (`reset_valid` and `Bounds.live_sized`), what each share is worth (`reset_fair`), and every other
+-- listing, pool, portfolio and stake (`reset_apart`). What no program can promise its borrowers then is that a loan
+-- stays as safe as it was: `reset_can_liquidate` has one that a new weight makes liquidatable. And a new loss limit may
+-- open a pool that was closed, or close one. So who may change settings, and with how much notice, is what a program
+-- owes its users an answer to.
+from Prim.Native.Nat use min, ℕ, ◌/◌, ◌≤◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+from lendhouse.Spec use
+    BPS, Listing, MAX-INDEX, ONE, PRICE-ONE, Pool, Portfolio, World, accruePool, burden, ceilDiv, debtShares,
+    entryBook, exitBook, expired, fresh, grossBook, healthy, holding, initialCredit, lenient, liquidatable,
+    loanBurden, maintenanceCredit, malformed, owedAt, roomAt, strict, sumOf, sureBook, update
+from lendhouse.Inv use Accrued, Inv, SharesOk, accrued, owingAs, staked
+from lendhouse.Books use Reserved, accrue_books, accrue_reserved
+from lendhouse.Health use Valid, ValidListing, ValidPool
+from lendhouse.Fair use Fair, keeps_books
+from lendhouse.Ops use at_update
+
+-- `l` with the settings of `new`
+abbrev pub reset-listing : Listing → Listing → Listing
+reset-listing l new = record l {
+  maxPrice = new.maxPrice;
+  maxAge = new.maxAge;
+  expiry = new.expiry;
+  initial = new.initial;
+  maintenance = new.maintenance;
+  bonus = new.bonus;
+  leastBonus = new.leastBonus;
+  cap = new.cap;
+}
+
+-- `b` with the settings of `new`. Less may leave from now on if the new limit is lower, and more from the next window on
+-- if it is higher.
+abbrev pub reset-pool : Pool → Pool → Pool
+reset-pool b new = record b {
+  maxPrice = new.maxPrice;
+  maxAge = new.maxAge;
+  expiry = new.expiry;
+  weight = new.weight;
+  base = new.base;
+  kink = new.kink;
+  slope1 = new.slope1;
+  slope2 = new.slope2;
+  debtCap = new.debtCap;
+  lossLimit = new.lossLimit;
+  minDebt = new.minDebt;
+  cut = new.cut;
+  outflow = new.outflow;
+  window = new.window;
+  room = min b.room new.outflow;
+}
+
+-- New settings are valid, and a cap is no lower than what is there already. One that is just as high lets no more in.
+pub data Reset (w w' : World) : Type 0 where
+  resets-listing : (k : ℕ) (new : Listing)
+      → ValidListing (reset-listing (w.listings k) new)
+      → (w.listings k).total ≤ new.cap
+      → w' ≡ record w { listings = update w.listings k (reset-listing (w.listings k) new) }
+      → Reset w w'
+  resets-pool : (k : ℕ) (new : Pool)
+      → ValidPool (reset-pool (w.pools k) new)
+      → debtShares (w.pools k) ≤ new.debtCap
+      → w' ≡ record w { pools = update w.pools k (reset-pool (accruePool w.now (w.pools k)) new) }
+      → Reset w w'
+
+pub reset_inv : {w w' : World} → Inv w → Reset w w' → Inv w'
+unfolding grossBook
+reset_inv {w} I (resets-listing k new V room is) = rw is (record {
+  total =
+      λ j.
+        at_update (λ j l. l.total ≡ sumOf (holding j) w.portfolios) w.listings k _ j (I.total k)
+          λ _. I.total j;
+  performing = I.performing;
+  flagged = I.flagged;
+  shares = I.shares;
+  cash = I.cash;
+  custody = λ j. at_update (λ j l. l.total ≤ l.vault) w.listings k _ j (I.custody k) λ _. I.custody j;
+  capped = λ j. at_update (λ j l. l.total ≤ l.cap) w.listings k _ j room λ _. I.capped j;
+  from-one = I.from-one;
+  to-max = I.to-max;
+  clock = I.clock;
+  reserve = I.reserve;
+  backed = I.backed;
+})
+reset_inv {w} I (resets-pool k new V room is) =
+    let A : Accrued w.now (w.pools k) (accruePool w.now (w.pools k)) = accrued true w.now (w.pools k) in
+    let R : Reserved (accruePool w.now (w.pools k)) = accrue_reserved true w.now (w.pools k) (I.to-max k) (I.reserve k) in
+    rw is (record {
+      total = I.total;
+      performing =
+          λ j.
+            at_update (λ j b. b.performing ≡ sumOf (owingAs false j) w.portfolios) w.pools k _ j
+              (I.performing k) λ _. I.performing j;
+      flagged =
+          λ j.
+            at_update (λ j b. b.flagged ≡ sumOf (owingAs true j) w.portfolios) w.pools k _ j (I.flagged k)
+              λ _. I.flagged j;
+      shares =
+          λ j.
+            at_update (λ j b. SharesOk b.shares (sumOf (staked j) w.stakes)) w.pools k _ j (I.shares k)
+              λ _. I.shares j;
+      cash = λ j. at_update (λ j b. b.cash ≤ b.vault) w.pools k _ j (I.cash k) λ _. I.cash j;
+      custody = I.custody;
+      capped = I.capped;
+      from-one =
+          λ j. at_update (λ j b. ONE ≤ b.index) w.pools k _ j (omega (I.from-one k, A.index-up (I.to-max k))) λ _. I.from-one j;
+      to-max = λ j. at_update (λ j b. b.index ≤ MAX-INDEX) w.pools k _ j (A.to-max (I.to-max k)) λ _. I.to-max j;
+      clock = λ j. at_update (λ j b. b.lastTime ≤ w.now) w.pools k _ j (A.clock (I.clock k)) λ _. I.clock j;
+      reserve = λ j. at_update (λ j b. Reserved b) w.pools k _ j (new-cut R) λ _. I.reserve j;
+      backed = I.backed;
+    })
+  where
+    new-cut : Reserved (accruePool w.now (w.pools k)) → Reserved (reset-pool (accruePool w.now (w.pools k)) new)
+    new-cut R = record { cut = V.cut; small = R.small; backed = R.backed }
+
+pub reset_valid : {w w' : World} → Valid w → Reset w w' → Valid w'
+reset_valid {w} V (resets-listing k new N room is) = rw is (record {
+  listing = λ j. at_update (λ j l. ValidListing l) w.listings k _ j N λ _. V.listing j;
+  pool = V.pool;
+})
+reset_valid {w} V (resets-pool k new N room is) = rw is (record {
+  listing = V.listing;
+  pool = λ j. at_update (λ j b. ValidPool b) w.pools k _ j (now-valid N) λ _. V.pool j;
+})
+  where
+    now-valid : ValidPool (reset-pool (w.pools k) new) → ValidPool (reset-pool (accruePool w.now (w.pools k)) new)
+    now-valid N = record {
+      weight = N.weight;
+      price = N.price;
+      age = N.age;
+      expiry = N.expiry;
+      kink = N.kink;
+      rate = N.rate;
+      cap = N.cap;
+      loss = N.loss;
+      least = N.least;
+      cut = N.cut;
+      flow = N.flow;
+    }
+
+-- No share of a pool loses value.
+pub reset_fair : {w w' : World} (j : ℕ) → Inv w → Reset w w' → Fair (w.pools j) (w'.pools j)
+unfolding entryBook exitBook grossBook sureBook
+reset_fair {w} j I (resets-listing k new V room is) = rw is (record {
+  entry = keeps_books entryBook (w.pools j) (w.pools j) 0 refl omega;
+  exit = keeps_books exitBook (w.pools j) (w.pools j) 0 refl omega;
+})
+reset_fair {w} j I (resets-pool k new V room is) =
+    rw is (at_update (λ j b. Fair (w.pools j) b) w.pools k _ j changed (λ _. record {
+      entry = keeps_books entryBook (w.pools j) (w.pools j) 0 refl omega;
+      exit = keeps_books exitBook (w.pools j) (w.pools j) 0 refl omega;
+    }))
+  where
+    changed : Fair (w.pools k) (reset-pool (accruePool w.now (w.pools k)) new)
+    changed =
+        let B = accrue_books true w.now (w.pools k) (I.to-max k) (I.reserve k).cut in
+        record {
+          entry = keeps_books entryBook (w.pools k) (reset-pool (accruePool w.now (w.pools k)) new) 0 refl (omega B.0);
+          exit = keeps_books exitBook (w.pools k) (reset-pool (accruePool w.now (w.pools k)) new) 0 refl (omega B.1);
+        }
+
+-- Nothing else changes: no portfolio, stake or time, and only the one listing or pool.
+pub reset_apart : {w w' : World}
+    → Reset w w'
+    → (w'.portfolios ≡ w.portfolios)
+      × (w'.stakes ≡ w.stakes)
+      × (w'.now ≡ w.now)
+      × ((k : ℕ)
+        × ((j : ℕ) → eqb j k ≡ false → (w'.listings j ≡ w.listings j) × (w'.pools j ≡ w.pools j)))
+reset_apart (resets-listing k new V room is) = rw is (refl, refl, refl, (k, λ j other. rw other (refl, refl)))
+reset_apart (resets-pool k new V room is) = rw is (refl, refl, refl, (k, λ j other. rw other (refl, refl)))
+
+pub reset_shares : {w w' : World} (j : ℕ)
+    → Reset w w'
+    → ((w'.pools j).shares ≡ (w.pools j).shares)
+      × ((w'.pools j).lost ≡ (w.pools j).lost)
+      × (debtShares (w'.pools j) ≡ debtShares (w.pools j))
+reset_shares j (resets-listing k new V room is) = rw is (refl, refl, refl)
+reset_shares {w} j (resets-pool k new V room is) =
+    rw is (at_update
+      (λ j b. (b.shares ≡ (w.pools j).shares) × (b.lost ≡ (w.pools j).lost) × (debtShares b ≡ debtShares (w.pools j)))
+      w.pools k _ j (refl, refl, refl) (λ _. (refl, refl, refl)))
+
+-- A listing whose maintenance weight goes from 80 % to 50 %, and its only borrower, who has 100 of it and owes 60
+abbrev example-listing : ℕ → ℕ → Listing
+example-listing initial maintenance = record {
+  quote = record { formed = true; low = PRICE-ONE; high = PRICE-ONE; time = 0; settled = true };
+  maxPrice = PRICE-ONE;
+  maxAge = 60;
+  expiry = 660;
+  initial = initial;
+  maintenance = maintenance;
+  bonus = 500;
+  leastBonus = 100;
+  cap = 100;
+  total = 100;
+  vault = 100;
+}
+
+abbrev example-pool : Pool
+example-pool = record {
+  quote = record { formed = true; low = PRICE-ONE; high = PRICE-ONE; time = 0; settled = true };
+  maxPrice = PRICE-ONE;
+  maxAge = 60;
+  expiry = 660;
+  weight = BPS;
+  base = 0;
+  kink = 8000;
+  slope1 = 0;
+  slope2 = 0;
+  debtCap = 1000;
+  lossLimit = 10;
+  minDebt = 1;
+  cut = 0;
+  outflow = 1000;
+  window = 86400;
+  cash = 40;
+  performing = 60;
+  flagged = 0;
+  lost = 0;
+  reserve = 0;
+  index = ONE;
+  shares = 100;
+  lastTime = 0;
+  room = 1000;
+  vault = 40;
+}
+
+abbrev example-borrower : Portfolio
+example-borrower = record {
+  held = [ record { asset = 0; amount = 100 } ];
+  debts = [ record { asset = 0; amount = 60 } ];
+  flag = false;
+}
+
+abbrev example-world : Listing → World
+example-world l = record {
+  listings = λ _. l;
+  pools = λ _. example-pool;
+  portfolios = [ example-borrower ];
+  stakes = [];
+  now = 0;
+}
+
+-- So a change of settings can cost a borrower the collateral: valid before and after, and only then liquidatable.
+pub reset_can_liquidate :
+    (w w' : World)
+    × (p : Portfolio)
+    × (get_elem? w.portfolios 0 ≡ some p)
+    × ValidListing (w.listings 0)
+    × Reset w w'
+    × (healthy w p ≡ true)
+    × (liquidatable w p ≡ false)
+    × (liquidatable w' p ≡ true)
+unfolding healthy liquidatable fresh malformed loanBurden ceilDiv owedAt maintenanceCredit burden initialCredit strict lenient expired
+reset_can_liquidate =
+    let before = example-listing 7000 8000 in
+    let after = example-listing 4000 5000 in
+    (example-world before,
+      record (example-world before) { listings = update (λ _. before) 0 after },
+      example-borrower,
+      refl,
+      record { initial = omega; maintenance = omega; bonus = omega; least = omega; room = omega; price = omega; age = omega; expiry = omega; cap = omega },
+      resets-listing 0 after (record { initial = omega; maintenance = omega; bonus = omega; least = omega; room = omega; price = omega; age = omega; expiry = omega; cap = omega }) omega refl,
+      refl,
+      refl,
+      refl)
+
+pub reset_debt_cap : {w w' : World}
+    → ((j : ℕ) → debtShares (w.pools j) ≤ (w.pools j).debtCap)
+    → Reset w w'
+    → (j : ℕ)
+    → debtShares (w'.pools j) ≤ (w'.pools j).debtCap
+reset_debt_cap all (resets-listing k new V room is) j = rw is (all j)
+reset_debt_cap {w} all (resets-pool k new V room is) j =
+    rw is (at_update (λ j b. debtShares b ≤ b.debtCap) w.pools k _ j room (λ _. all j))
+
+itself : (n : ℕ) → eqb n n ≡ true
+itself n = grind_qf
+
+-- New settings let no more go in the window that has begun, whatever length they give it.
+pub reset_room : (now : ℕ) (b new : Pool)
+    → roomAt (reset-pool (accruePool now b) new) now ≤ roomAt (accruePool now b) now
+unfolding roomAt
+reset_room now b new =
+    rw (itself (now / new.window), itself (now / b.window)) omega
+
+-- And a lower limit holds at once.
+pub reset_within : (now : ℕ) (b new : Pool) → roomAt (reset-pool (accruePool now b) new) now ≤ new.outflow
+unfolding roomAt
+reset_within now b new = rw (itself (now / new.window)) omega

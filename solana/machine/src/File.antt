@@ -1,0 +1,36 @@
+-- The file that Solana loads a program from: ELF, for version 3 of SBPF.
+--
+-- This is trusted, together with `Loading`: that Solana's loader takes this file for that program.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from SolanaMachine.Loading use Program, code_start
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- The lowest byte comes first.
+abbrev pub number : (size n : ℕ) → List ℕ
+number zero _ = []
+number (suc size) n = n % 256 ∷ number size (n / 256)
+
+abbrev pub headers : ℕ
+headers = 64 + 2 * 56
+
+-- 64 bits, lowest byte first, for a machine of type 247, which starts at `code_start` and has two segments
+abbrev pub file_header : List ℕ
+file_header =
+    [ 0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+    ++ number 2 3 ++ number 2 247 ++ number 4 1
+    ++ number 8 code_start ++ number 8 64 ++ number 8 0
+    ++ number 4 3 ++ number 2 64 ++ number 2 56 ++ number 2 2 ++ number 2 64 ++ number 2 0 ++ number 2 0
+
+-- What it may be used for: 4 for reading, 1 for running
+abbrev pub segment : (purpose offset address size : ℕ) → List ℕ
+segment purpose offset address size =
+    number 4 1 ++ number 4 purpose ++ number 8 offset ++ number 8 address ++ number 8 address
+    ++ number 8 size ++ number 8 size ++ number 8 8
+
+abbrev pub file_of : Program → List ℕ
+file_of program =
+    let constants = length program.constants in
+    file_header ++ segment 4 headers 0 constants ++ segment 1 (headers + constants) code_start (length program.code)
+    ++ program.constants ++ program.code

@@ -1,0 +1,82 @@
+-- What stands for Rattle's three system calls that a Solana program makes.
+--
+-- A program talks to Solana by calls that Linux has too, so Rattle's own compiler can check it:
+--
+-- - `pread64(_, buffer, size, address)` copies bytes of the input or the heap to the buffer.
+-- - `pwrite64(_, bytes, size, address)` copies the bytes there.
+-- - `write(hash, words, size)` copies the words to the start of the heap, loads the first five of them into
+--   `r1` to `r5`, and makes the call of Solana's with this hash. What it answers, it writes in the heap.
+--
+-- Every one of them gives `size`. The program aborts if Solana's call doesn't succeed.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.object.types use symbol-Runtime as Runtime
+from RattleLanguage.Options use bind
+from RattleMini.Code use Code, nothing, ◌++◌
+from RattleMini.Control use routine_named
+from RattleMini.Item use Item, routine_item
+from RattleMini.Linker.Directory use same_item
+from Solana.Calls use abort_routine
+from Solana.Division use division, either, move
+use Solana.Isa as I
+from Solana.Isa use concat, leave, load_number, num, reg, system_call
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub heap : ℕ
+heap = 3 * 2 ^ 32
+
+abbrev pub moves : ℕ
+moves = 1128493560
+
+-- `sol_invoke_signed_c`, `sol_create_program_address`, `sol_try_find_program_address`,
+-- `sol_get_clock_sysvar` and `sol_get_sysvar`
+abbrev pub solana_calls : List ℕ
+solana_calls = [ 2720767109, 2474062396, 1213221432, 3580583913, 331461893 ]
+
+unfoldable pub reads : Code
+reads = concat [ move 6 3, move 1 2, move 2 4, system_call moves, move 0 6, leave ]
+
+unfoldable pub writes : Code
+writes = concat [ move 6 3, move 1 4, system_call moves, move 0 6, leave ]
+
+-- `r7` has the hash that is wanted, and `r6` the answer.
+unfoldable pub calls_one : List ℕ → Code
+calls_one [] = abort_routine
+calls_one (hash ∷ others) =
+    load_number 8 hash ++ either I.ne 7 (reg 8) (calls_one others)
+      (system_call hash ++ either I.ne 0 (num 0) abort_routine (concat [ move 0 6, leave ]))
+
+abbrev pub loads_words : (first count : ℕ) → Code
+loads_words _ zero = nothing
+loads_words first (suc count) =
+    I.load Bits64 (suc first) (I.over 8 (8 * first)) ++ loads_words (suc first) count
+
+unfoldable pub asks : Code
+asks =
+    concat [ move 6 3, move 7 1, load_number 1 heap, system_call moves, load_number 8 heap ]
+    ++ (loads_words 0 5 ++ calls_one solana_calls)
+
+abbrev pub routines : List (Runtime × Code)
+routines = [
+  (Runtime.Overflow, abort_routine),
+  (Runtime.Panic, abort_routine),
+  (Runtime.Wait, division),
+  (routine_named "pread64", reads),
+  (routine_named "pwrite64", writes),
+  (routine_named "write", asks)
+]
+
+abbrev pub found_among : Runtime → List (Runtime × Code) → Option Code
+found_among _ [] = none
+found_among wanted ((own, code) ∷ rest) =
+    elim (same_item (routine_item own) (routine_item wanted)) [
+      | true ↦ some code
+      | false ↦ found_among wanted rest
+    ]
+
+unfoldable pub routine_code : Runtime → Option Code
+routine_code wanted = found_among wanted routines

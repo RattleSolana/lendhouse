@@ -1,0 +1,93 @@
+//! Has the token program move tokens, and checks what it moved.
+
+use accounts::transfer::{settled, Transfer};
+use crate::calls::{pay, Payment};
+use crate::input::{number, Head, INPUT};
+
+ghost { use Rattle.accounts.specs as account_specs };
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌, ◌<◌, ℕ };
+ghost { from Rattle.onchain.specs.Calls use AllFine, IsAddress, Payable };
+ghost { from Rattle.onchain.specs.Paying use Settles, payment as payment_of, pays };
+ghost { from Rattle.onchain.specs.Shown use Based, shown, shown_payment };
+ghost { from Rattle.onchain.specs.Steps use Leads, same };
+ghost { from Rattle.onchain.specs.World use number as number_at };
+ghost { from Rattle.std.specs.System.Io use Own };
+ghost { from native.List use length };
+ghost { from std.List use map };
+
+const TOKEN_SIZE: u64 = 165;
+
+/// An account isn't there, or isn't what it should be.
+pub const WRONG_ACCOUNT: u64 = 251;
+
+/// The token account's balance
+fn balance(start: usize) -> Result<u64, u64>
+    requires { IsAddress start }
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures io {
+        AllFine io.new
+        × ((n : ℕ) → result ≡ Ok n
+          → Leads io.old io.new same
+            (λ _ s. (number_at s.world (start + 80) ≡ 165) × (n ≡ number_at s.world (start + 152))))
+    }
+{
+    if number(start + 80)? == TOKEN_SIZE { number(start + 152) } else { Err(WRONG_ACCOUNT) }
+}
+
+fn payment(heads: &[Head], tokens: usize, moved: Transfer) -> Result<Payment, u64>
+    requires { Based heads.now }
+    ensures {
+        (p : _) → result ≡ Ok p
+        → (shown_payment p ≡ payment_of (map shown heads.now) tokens (account_specs.move moved)) × Payable (shown_payment p)
+          × (moved.from < length heads.now) × (moved.to < length heads.now) × (moved.authority < length heads.now)
+    }
+{
+    let count = heads.len();
+    let (signs, asset, bump) = match moved.asset {
+        None => (false, INPUT, 0),
+        Some((place, bump)) => {
+            if place >= count {
+                return Err(WRONG_ACCOUNT);
+            }
+            (true, heads[place].place.start + 8, bump)
+        }
+    };
+    if tokens >= count || moved.from >= count || moved.to >= count || moved.authority >= count {
+        return Err(WRONG_ACCOUNT);
+    }
+    Ok(Payment {
+        tokens: heads[tokens].place,
+        from: heads[moved.from].place,
+        to: heads[moved.to].place,
+        authority: heads[moved.authority].place,
+        amount: moved.amount,
+        signs,
+        asset,
+        bump,
+    })
+}
+
+/// Has the token program do a `Transfer`, and checks both balances after it.
+pub fn transfer(heads: &[Head], tokens: usize, moved: Option<Transfer>) -> Result<(), u64>
+    requires { Based heads.now }
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures io {
+        AllFine io.new
+        × (result ≡ Ok tt
+          → Leads io.old io.new (pays (map shown heads.now) tokens (account_specs.maybe account_specs.move moved))
+            (λ answers s.
+              Settles (map shown heads.now) tokens (account_specs.maybe account_specs.move moved) s.world
+                (pays (map shown heads.now) tokens (account_specs.maybe account_specs.move moved) answers s).world))
+    }
+{
+    let Some(moved) = moved else {
+        return Ok(());
+    };
+    let payment = payment(heads, tokens, moved)?;
+    let (from, to) = (payment.from.start, payment.to.start);
+    let before = (balance(from)?, balance(to)?);
+    pay(&payment)?;
+    settled(moved, before, (balance(from)?, balance(to)?))
+}

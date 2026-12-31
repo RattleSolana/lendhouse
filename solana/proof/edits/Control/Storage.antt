@@ -1,0 +1,44 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== The machine itself keeps the return address and the caller's registers.
+    has_return_address = frame.is_laid_out.has_return_address;
+    saves_rbp = frame.is_laid_out.saves_rbp;
+    has_image = frame.is_laid_out.has_image;
+---- becomes
+==== 
+        let inside : (this.host.setting.stack.start + 4112 ≤ address)
+---- becomes
+        let inside : (this.host.setting.stack.start + 512 ≤ address)
+==== 
+                  grind_qf only
+                    (facts.is_inside, order.has_frame, order.has_plan, order.has_reserve))
+---- becomes
+                  let above : start + i + first_home < frame_pointer this =
+                    omega only (facts.is_inside, inside, sized, is_word) in
+                  grind_qf only (above, order.has_frame, order.has_plan))
+==== The temporaries are among the function's spare words.
+          (λ is. inr (inr (inl (
+              grind_qf only
+                (is, order.has_reserve, order.has_frame, order.has_plan, scope.has_top)))))
+---- becomes
+          (λ is. inr (inr (inr (grind_qf only (is, order.has_frame, order.has_plan)))))
+==== 
+          (omega only (this.is_entry.is_call.passes.is_aligned, order.has_frame, order.has_return,
+            order.has_plan))
+---- becomes
+          this.is_entry.is_call.passes.is_aligned
+==== 
+                              frame.is_laid_out.has_image (omega only facts.is_inside,
+---- becomes
+                              (omega only facts.is_inside,
+==== 
+                                  (omega only (facts.is_inside, order.has_frame, order.has_plan))
+                                  (inl (omega only (facts.is_inside, is_word)))
+---- becomes
+                                  (inl (omega only (facts.is_inside, is_word)))
+                                  (inl (omega only (facts.is_inside, is_word)))
+==== 
+from Solana.Frames use Home
+---- becomes
+from Solana.Frames use Home, first_home

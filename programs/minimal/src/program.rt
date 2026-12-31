@@ -1,0 +1,461 @@
+//! What each instruction does: from the accounts and the data it decides what the circle's account says next, and which
+//! tokens have to move for it. Calling the token program and writing the account is up to ../solana.
+
+use accounts::bytes::*;
+use accounts::token::{safe_vault, TOKEN_PROGRAM, TOKEN_SIZE};
+use accounts::transfer::Transfer;
+use accounts::view::View;
+use crate::codes;
+use crate::layout::*;
+use kernel::ledger::*;
+
+ghost { use Rattle.accounts.types as account_types };
+ghost { use Rattle.kernel.types as kernel_types };
+ghost { from solana.Bytes use field, piece };
+ghost { from solana.Chain use Derivation, Sealed, stored };
+ghost { from solana.Transfer use Genuine };
+ghost { from minimal.Accounts use Accepted, Creates, Moves };
+ghost { from minimal.Book use accrued-if as accrued_if, head-in as head_in, portfolio-of as portfolio_of, quote-in as quote_in, seat-in as seat_in, shown, u64 as number_at };
+ghost { from minimal.Shapes use Seated };
+ghost { from minimal.Writing use Rewrites };
+ghost { from lendhouse.Spec use update };
+ghost { from lendhouse.Standing use local-mark as local_mark };
+ghost { from native.List use get_elem?, length };
+ghost { from std.List use List, [], ◌∷◌ };
+ghost { from std.Bool use true };
+ghost { from std.Logic use ◌⊎◌ };
+ghost { from std.Option use none, some };
+
+/// Tokens that whoever asks pays in or gets, by the vault of the cash or that of the collateral
+#[derive(Clone, Copy)]
+pub enum Flow {
+    Stays,
+    In(bool, u64),
+    Out(bool, u64),
+}
+
+fn byte(data: &[u8], at: usize) -> usize
+    requires { at < length «data».now }
+    ensures { result ≡ field 1 at «data».now }
+{
+    data[at] as usize
+}
+
+/// The seat of this number, if there is one
+fn seat(raw: &[u8], place: usize) -> Result<Seat, u64>
+    requires { length raw.now ≡ 1384 }
+    ensures {
+        (s : types.layout-Seat)
+        → result ≡ Ok s
+        → (place < 16) × (place < (head_in raw.now).count)
+          × (specs.seat (seat_in raw.now place).who s ≡ seat_in raw.now place)
+    }
+{
+    let count = read_u64(raw, 112);
+    check(place < 16 && (place as u64) < count, codes::NO_SEAT)?;
+    Ok(read_seat(raw, place))
+}
+
+/// The seat of this number, if it is that of `who`
+fn own_seat(raw: &[u8], place: usize, who: &Key) -> Result<Seat, u64>
+    requires { length raw.now ≡ 1384 }
+    ensures {
+        (s : types.layout-Seat)
+        → result ≡ Ok s
+        → (place < 16) × (place < (head_in raw.now).count) × (specs.seat who.now s ≡ seat_in raw.now place)
+    }
+{
+    let seat = seat(raw, place)?;
+    check(holds_key(raw, seat_start(place), who), codes::NO_SEAT)?;
+    Ok(seat)
+}
+
+/// What a member holds and owes, as the kernel has it
+fn portfolio(seat: Seat) -> Portfolio
+    ensures { (who : List ℕ) → specs.portfolio result ≡ portfolio_of (specs.seat who seat) }
+{
+    let mut portfolio = EMPTY;
+    portfolio.held[0].amount = seat.held;
+    portfolio.debts[0].amount = seat.debt;
+    portfolio.flag = seat.flag;
+    portfolio
+}
+
+/// The seat with what the kernel left there
+fn changed(seat: Seat, after: &Portfolio) -> Seat
+    ensures {
+        (who : List ℕ)
+        → Seated (specs.portfolio after.now)
+        → (specs.portfolio after.now ≡ portfolio_of (specs.seat who result)) × (result.shares ≡ seat.shares)
+    }
+{
+    Seat { held: after.held[0].amount, debt: after.debts[0].amount, shares: seat.shares, flag: after.flag }
+}
+
+/// The places of a portfolio that this program leaves empty
+const NOTHING_HELD: Collateral = NO_COLLATERAL;
+const NOTHING_OWED: Loan = NO_LOAN;
+
+/// The seat with its prices, and with the pool as it is until now
+fn standing(raw: &[u8], listing: Listing, pool: Pool, seat: Seat, now: u64) -> Standing
+    requires { (length raw.now ≡ 1384) × specs.Sound pool }
+    ensures {
+        specs.Ready result
+        × ((who : List ℕ)
+          → specs.standing (specs.lone (quote_in 328 raw.now)) result
+            ≡ shown now (specs.listing (quote_in 304 raw.now) listing) (specs.pool (quote_in 328 raw.now) pool) (specs.seat who seat))
+    }
+{
+    let held = Collateral { weights: listing.weights, price: read_price(raw, COLLATERAL_QUOTE, listing.limits, now) };
+    let owed = Loan { pool, price: read_price(raw, CASH_QUOTE, pool.limits, now) };
+    Standing {
+        portfolio: portfolio(seat),
+        collateral: [
+            held, NOTHING_HELD, NOTHING_HELD, NOTHING_HELD, NOTHING_HELD, NOTHING_HELD, NOTHING_HELD, NOTHING_HELD,
+        ],
+        loans: [owed, NOTHING_OWED, NOTHING_OWED, NOTHING_OWED],
+    }
+}
+
+/// Stores what the kernel counts now, and one seat.
+fn save(raw: &mut [u8], total: u64, pool: &Pool, place: usize, seat: Seat)
+    requires { specs.Circle raw.old × (place < 16) }
+    ensures {
+        Rewrites raw.new (specs.saved total pool.now (head_in raw.old))
+          (update (seat_in raw.old) place (specs.seat (seat_in raw.old place).who seat))
+    }
+{
+    write_counts(raw, total, pool);
+    write_seat(raw, place, seat);
+}
+
+fn supply(raw: &mut [u8], who: &Key, now: u64, data: &[u8]) -> Result<Flow, u64>
+    requires { specs.Circle raw.old × (19 ≤ length «data».now) × (field 1 0 «data».now ≡ 4) }
+    ensures { (f : types.program-Flow) → result ≡ Ok f → specs.Did now «data».now who.now raw.old raw.new f }
+{
+    let place = byte(data, 1);
+    let seat = own_seat(raw, place, who)?;
+    let (listing, pool) = read_book(raw)?;
+    let (amount, least) = (read_u64(data, 3), read_u64(data, 11));
+    let (after, minted) = until_now(pool, true, now)?.supply(amount, least)?;
+    let shares = match seat.shares.checked_add(minted) {
+        Some(shares) => shares,
+        None => return Err(codes::STORED_STATE),
+    };
+    save(raw, listing.total, &after, place, Seat { shares, ..seat });
+    Ok(Flow::In(true, amount))
+}
+
+fn redeem(raw: &mut [u8], who: &Key, now: u64, data: &[u8]) -> Result<Flow, u64>
+    requires { specs.Circle raw.old × (19 ≤ length «data».now) × (field 1 0 «data».now ≡ 5) }
+    ensures { (f : types.program-Flow) → result ≡ Ok f → specs.Did now «data».now who.now raw.old raw.new f }
+{
+    let place = byte(data, 1);
+    let seat = own_seat(raw, place, who)?;
+    let (listing, pool) = read_book(raw)?;
+    let (shares, least) = (read_u64(data, 3), read_u64(data, 11));
+    let (after, atoms) = until_now(pool, true, now)?.redeem(seat.shares, shares, least)?;
+    save(raw, listing.total, &after, place, Seat { shares: seat.shares - shares, ..seat });
+    Ok(Flow::Out(true, atoms))
+}
+
+fn deposit(raw: &mut [u8], who: &Key, now: u64, data: &[u8]) -> Result<Flow, u64>
+    requires { specs.Circle raw.old × (19 ≤ length «data».now) × (field 1 0 «data».now ≡ 6) }
+    ensures { (f : types.program-Flow) → result ≡ Ok f → specs.Did now «data».now who.now raw.old raw.new f }
+{
+    let place = byte(data, 1);
+    let seat = own_seat(raw, place, who)?;
+    let (listing, pool) = read_book(raw)?;
+    let amount = read_u64(data, 3);
+    let mut portfolio = portfolio(seat);
+    let after = portfolio.deposit(listing, 0, 0, amount)?;
+    save(raw, after.total, &pool, place, changed(seat, &portfolio));
+    Ok(Flow::In(false, amount))
+}
+
+/// Only who owes something needs the interest until now, and prices that hold.
+fn withdraw(raw: &mut [u8], who: &Key, now: u64, data: &[u8]) -> Result<Flow, u64>
+    requires { specs.Circle raw.old × (19 ≤ length «data».now) × (field 1 0 «data».now ≡ 7) }
+    ensures { (f : types.program-Flow) → result ≡ Ok f → specs.Did now «data».now who.now raw.old raw.new f }
+{
+    let place = byte(data, 1);
+    let seat = own_seat(raw, place, who)?;
+    let (listing, pool) = read_book(raw)?;
+    let pool = until_now(pool, 0 < seat.debt, now)?;
+    let amount = read_u64(data, 3);
+    let mut standing = standing(raw, listing, pool, seat, now);
+    let after = standing.withdraw(listing, 0, amount)?;
+    save(raw, after.total, &pool, place, changed(seat, &standing.portfolio));
+    Ok(Flow::Out(false, amount))
+}
+
+/// The pool, with the interest until now if anybody asks
+fn until_now(pool: Pool, asked: bool, now: u64) -> Result<Pool, u64>
+    requires { specs.Sound pool }
+    ensures {
+        (new : kernel_types.ledger-Pool)
+        → result ≡ Ok new
+        → specs.Sound new × ((q : _) → specs.pool q new ≡ accrued_if asked now (specs.pool q pool))
+    }
+{
+    if asked { pool.accrue(now) } else { Ok(pool) }
+}
+
+fn borrow(raw: &mut [u8], who: &Key, now: u64, data: &[u8]) -> Result<Flow, u64>
+    requires { specs.Circle raw.old × (19 ≤ length «data».now) × (field 1 0 «data».now ≡ 8) }
+    ensures { (f : types.program-Flow) → result ≡ Ok f → specs.Did now «data».now who.now raw.old raw.new f }
+{
+    let place = byte(data, 1);
+    let seat = own_seat(raw, place, who)?;
+    let (listing, pool) = read_book(raw)?;
+    let amount = read_u64(data, 3);
+    let mut standing = standing(raw, listing, until_now(pool, true, now)?, seat, now);
+    standing.borrow(0, 0, amount)?;
+    save(raw, listing.total, &standing.loans[0].pool, place, changed(seat, &standing.portfolio));
+    Ok(Flow::Out(true, amount))
+}
+
+fn repay(raw: &mut [u8], who: &Key, now: u64, data: &[u8]) -> Result<Flow, u64>
+    requires { specs.Circle raw.old × (19 ≤ length «data».now) × (field 1 0 «data».now ≡ 9) }
+    ensures { (f : types.program-Flow) → result ≡ Ok f → specs.Did now «data».now who.now raw.old raw.new f }
+{
+    let place = byte(data, 1);
+    let seat = own_seat(raw, place, who)?;
+    let (listing, pool) = read_book(raw)?;
+    let mut portfolio = portfolio(seat);
+    let (after, cost) = portfolio.repay(until_now(pool, true, now)?, 0, read_u64(data, 3))?;
+    save(raw, listing.total, &after, place, changed(seat, &portfolio));
+    Ok(Flow::In(true, cost))
+}
+
+/// A member pays another's debt and gets collateral for it, in their own seat.
+fn liquidate(raw: &mut [u8], who: &Key, now: u64, data: &[u8]) -> Result<Flow, u64>
+    requires { specs.Circle raw.old × (19 ≤ length «data».now) × (field 1 0 «data».now ≡ 10) }
+    ensures { (f : types.program-Flow) → result ≡ Ok f → specs.Did now «data».now who.now raw.old raw.new f }
+{
+    let (place, other) = (byte(data, 1), byte(data, 2));
+    check(place != other, codes::NO_SEAT)?;
+    let mine = own_seat(raw, place, who)?;
+    let theirs = seat(raw, other)?;
+    let (listing, pool) = read_book(raw)?;
+    let (limit, least) = (read_u64(data, 3), read_u64(data, 11));
+    let mut standing = standing(raw, listing, until_now(pool, true, now)?, theirs, now);
+    let trade = standing.liquidate(listing, 0, 0, limit, least)?;
+    let mut portfolio = portfolio(mine);
+    let after = portfolio.deposit(trade.listing, 0, 0, trade.seized)?;
+    save(raw, after.total, &standing.loans[0].pool, other, changed(theirs, &standing.portfolio));
+    write_seat(raw, place, changed(mine, &portfolio));
+    Ok(Flow::In(true, trade.cost))
+}
+
+fn set_flag(standing: &mut Standing, to: bool) -> Result<(), u64>
+    requires { specs.Ready standing.old }
+    ensures {
+        (o : ℕ → specs.Outside)
+        → result ≡ Ok tt
+        → local_mark (specs.standing o standing.old) to ≡ some (specs.standing o standing.new)
+    }
+{
+    if to { standing.flag() } else { standing.unflag() }
+}
+
+/// Whoever signs may flag a member who is insolvent, or take the flag off one whose debt is covered again.
+fn mark(raw: &mut [u8], who: &Key, now: u64, data: &[u8]) -> Result<Flow, u64>
+    requires { specs.Circle raw.old × (19 ≤ length «data».now) × ((field 1 0 «data».now ≡ 11) ⊎ (field 1 0 «data».now ≡ 12)) }
+    ensures { (f : types.program-Flow) → result ≡ Ok f → specs.Did now «data».now who.now raw.old raw.new f }
+{
+    let place = byte(data, 1);
+    let seat = seat(raw, place)?;
+    let (listing, pool) = read_book(raw)?;
+    let mut standing = standing(raw, listing, until_now(pool, 0 < seat.debt, now)?, seat, now);
+    set_flag(&mut standing, byte(data, 0) == 11)?;
+    save(raw, listing.total, &standing.loans[0].pool, place, changed(seat, &standing.portfolio));
+    Ok(Flow::Stays)
+}
+
+/// New settings, for the collateral and the cash at once
+fn reset(raw: &mut [u8], who: &Key, now: u64, data: &[u8]) -> Result<Flow, u64>
+    requires { specs.Circle raw.old × (105 ≤ length «data».now) × (field 1 0 «data».now ≡ 1) }
+    ensures { (f : types.program-Flow) → result ≡ Ok f → specs.Did now «data».now who.now raw.old raw.new f }
+{
+    check(holds_key(raw, 8, who), codes::NOT_OWNER)?;
+    let (listing, pool) = read_book(raw)?;
+    let (new, terms) = (read_listing(data, 1), read_new_pool(data, 1, now));
+    let listing = listing.reset(new.weights, new.limits, new.cap)?;
+    let pool = pool.reset(now, terms.terms, terms.limits)?;
+    write_settings(raw, data);
+    write_counts(raw, listing.total, &pool);
+    Ok(Flow::Stays)
+}
+
+/// The owner says what the collateral and the cash are worth.
+fn price(raw: &mut [u8], who: &Key, now: u64, data: &[u8]) -> Result<Flow, u64>
+    requires { specs.Circle raw.old × (33 ≤ length «data».now) × (field 1 0 «data».now ≡ 2) }
+    ensures { (f : types.program-Flow) → result ≡ Ok f → specs.Did now «data».now who.now raw.old raw.new f }
+{
+    check(holds_key(raw, 8, who), codes::NOT_OWNER)?;
+    read_book(raw)?;
+    let (a, b, c, d) = (read_u64(data, 1), read_u64(data, 9), read_u64(data, 17), read_u64(data, 25));
+    check(sensible(a, b) && sensible(c, d), codes::SENSELESS_PRICE)?;
+    write_quotes(raw, a, b, c, d, now);
+    Ok(Flow::Stays)
+}
+
+/// The owner gives the next seat to somebody.
+fn join(raw: &mut [u8], who: &Key, now: u64, data: &[u8]) -> Result<Flow, u64>
+    requires { specs.Circle raw.old × (33 ≤ length «data».now) × (field 1 0 «data».now ≡ 3) }
+    ensures { (f : types.program-Flow) → result ≡ Ok f → specs.Did now «data».now who.now raw.old raw.new f }
+{
+    check(holds_key(raw, 8, who), codes::NOT_OWNER)?;
+    read_book(raw)?;
+    let count = read_u64(raw, 112);
+    check(count < SEATS, codes::FULL)?;
+    write_new_seat(raw, count as usize, &read_key(data, 1));
+    write_count(raw, count + 1);
+    Ok(Flow::Stays)
+}
+
+/// How long an instruction of this kind is. There are no others.
+fn long(kind: u8) -> usize
+    ensures {
+        ((kind ≡ 0) × (result ≡ 106)) ⊎ ((kind ≡ 1) × (result ≡ 105)) ⊎ ((kind ≡ 2) × (result ≡ 33)) ⊎ ((kind ≡ 3) × (result ≡ 33))
+        ⊎ ((3 < kind) × (kind < 13) × (result ≡ 19)) ⊎ (result ≡ 0)
+    }
+{
+    match kind {
+        0 => 106,
+        1 => 105,
+        2 | 3 => 33,
+        4..=12 => 19,
+        _ => 0,
+    }
+}
+
+/// Everything but the creation of a circle
+fn turn(raw: &mut [u8], who: &Key, now: u64, data: &[u8]) -> Result<Flow, u64>
+    requires { specs.Circle raw.old × (0 < length «data».now) }
+    ensures { (f : types.program-Flow) → result ≡ Ok f → specs.Did now «data».now who.now raw.old raw.new f }
+{
+    check(data.len() == long(data[0]), codes::INSTRUCTION)?;
+    match data[0] {
+        1 => reset(raw, who, now, data),
+        2 => price(raw, who, now, data),
+        3 => join(raw, who, now, data),
+        4 => supply(raw, who, now, data),
+        5 => redeem(raw, who, now, data),
+        6 => deposit(raw, who, now, data),
+        7 => withdraw(raw, who, now, data),
+        8 => borrow(raw, who, now, data),
+        9 => repay(raw, who, now, data),
+        10 => liquidate(raw, who, now, data),
+        11 | 12 => mark(raw, who, now, data),
+        _ => Err(codes::INSTRUCTION),
+    }
+}
+
+/// The transfer that a flow asks for, by the vault that the circle names
+fn transfer(book: &[u8], accounts: &[View], flow: Flow) -> Result<Option<Transfer>, u64>
+    requires { length book.now ≡ 1384 }
+    ensures {
+        (t : Option account_types.transfer-Transfer) (new : List ℕ)
+        → result ≡ Ok t
+        → Moves (specs.views accounts.now) (head_in book.now).bump (specs.effects t new) (specs.money (head_in book.now) flow)
+          × Genuine specs.TOKEN (specs.views accounts.now) 5 (specs.effects t new)
+    }
+{
+    let (cash, moved) = match flow {
+        Flow::Stays => return Ok(None),
+        Flow::In(cash, amount) => (cash, Transfer { from: 2, to: 3, authority: 1, asset: None, amount }),
+        Flow::Out(cash, amount) => (cash, Transfer { from: 3, to: 2, authority: 4, asset: Some((0, book[BUMP])), amount }),
+    };
+    check(accounts.len() == 6, codes::ACCOUNTS)?;
+    check(holds_key(book, if cash { CASH_VAULT } else { COLLATERAL_VAULT }, accounts[3].key), codes::WRONG_VAULT)?;
+    check(same_key(accounts[5].key, &TOKEN_PROGRAM), codes::WRONG_TOKEN_PROGRAM)?;
+    Ok(Some(moved))
+}
+
+/// Whether this is a token account that only `authority` can take from
+fn check_vault(vault: View, authority: &Key) -> Result<(), u64>
+    ensures {
+        result ≡ Ok tt
+        → Sealed specs.TOKEN (piece 0 32 vault.«data».now) authority.now (stored (specs.view vault))
+    }
+{
+    check(same_key(vault.owner, &TOKEN_PROGRAM) && vault.data.len() == TOKEN_SIZE, codes::WRONG_VAULT)?;
+    check(safe_vault(vault.data, authority), codes::UNSAFE_VAULT)
+}
+
+/// Starts a circle in an account that is new. `authority` is the program's address for this circle and the bump in `data`.
+fn create(
+    program: &Key,
+    authority: Option<Key>,
+    now: u64,
+    accounts: &[View],
+    data: &[u8],
+    raw: &mut [u8],
+) -> Result<(), u64>
+    requires { (2 ≤ length accounts.now) × (0 < length «data».now) × (field 1 0 «data».now ≡ 0) }
+    requires circle {
+        (v : account_types.view-View)
+        → get_elem? accounts.now 0 ≡ some v
+        → (v.owner.now ≡ program.now) × (length v.«data».now ≡ 1384) × (raw.old ≡ v.«data».now)
+    }
+    requires signed { (v : account_types.view-View) → get_elem? accounts.now 1 ≡ some v → v.signer ≡ true }
+    ensures {
+        (derive : Derivation)
+        → specs.Answers derive (specs.views accounts.now) «data».now authority
+        → result ≡ Ok tt
+        → Creates program.now specs.TOKEN derive (specs.views accounts.now) «data».now now (specs.effects None raw.new)
+    }
+{
+    check(accounts.len() >= 4, codes::ACCOUNTS)?;
+    check(data.len() == 106, codes::INSTRUCTION)?;
+    let (circle, collateral, cash) = (accounts[0], accounts[2], accounts[3]);
+    check(circle.signer, codes::NOT_SIGNED)?;
+    check(0 < circle.lamports && read_u64(raw, 0) == 0, codes::NOT_EMPTY)?;
+    let Some(authority) = authority else {
+        return Err(codes::UNSAFE_VAULT);
+    };
+    check(!same_key(collateral.key, cash.key), codes::WRONG_VAULT)?;
+    check_vault(collateral, &authority)?;
+    check_vault(cash, &authority)?;
+    let (listing, pool) = (read_listing(data, 1), read_new_pool(data, 1, now));
+    check(listing.valid() && pool.sound() && pool.valid(), codes::SETTINGS)?;
+    write_first(raw, accounts[1].key, collateral.key, cash.key, data[105]);
+    write_settings(raw, data);
+    write_counts(raw, 0, &pool);
+    write_quotes(raw, 0, 0, 0, 0, 0);
+    Ok(())
+}
+
+/// The whole program, short of Solana itself. `new` becomes what the circle's account is to say.
+pub fn run(
+    program: &Key,
+    authority: Option<Key>,
+    now: u64,
+    accounts: &[View],
+    data: &[u8],
+    new: &mut [u8],
+) -> Result<Option<Transfer>, u64>
+    requires { length new.old ≡ 1384 }
+    ensures {
+        (derive : Derivation) (t : Option account_types.transfer-Transfer)
+        → specs.Answers derive (specs.views accounts.now) «data».now authority
+        → result ≡ Ok t
+        → Accepted program.now specs.TOKEN derive (specs.views accounts.now) «data».now now (specs.effects t new.new)
+    }
+{
+    check(accounts.len() >= 2, codes::ACCOUNTS)?;
+    check(data.len() > 0, codes::INSTRUCTION)?;
+    let (circle, asker) = (accounts[0], accounts[1]);
+    check(same_key(circle.owner, program) && circle.data.len() == SIZE, codes::NO_CIRCLE)?;
+    check(asker.signer, codes::NOT_SIGNED)?;
+    write(new, 0, circle.data);
+    if data[0] == 0 {
+        create(program, authority, now, accounts, data, new)?;
+        return Ok(None);
+    }
+    check(read_u64(new, 0) == TAG, codes::NO_CIRCLE)?;
+    let flow = turn(new, asker.key, now, data)?;
+    transfer(circle.data, accounts, flow)
+}

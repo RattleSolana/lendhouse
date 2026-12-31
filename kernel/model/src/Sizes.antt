@@ -1,0 +1,165 @@
+-- Every portfolio has room for 8 kinds of collateral and 4 debts, no more and no less. So its tests add
+-- up at most 12 terms, and no sum reaches 2^128.
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌≤◌
+from native.List use get_elem?, length, set
+from native.Nat use le_trans, mul-le-mul_right
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Lists use some_injective
+from lendhouse.Numbers use U128MAX, div_small
+from lendhouse.Spec use
+    BPS, Entry, Op, PRICE-ONE, Portfolio, Quote, U64MAX, World, borrow, borrows, burden, ceilDiv, clearAll, cost,
+    debtPrice, deposit, deposits, donate-listing, donate-pool, emptyPortfolio, fresh, initialCredit, isEmpty,
+    lenientPrice, liquidates, loanBurden, loanCost, maintenanceCredit, mark, marks, open-portfolio, open-stake,
+    owedAt, proceeds, put, quote-listing, quote-pool, redeem, redeems, reflag, repay, repays, settle, step, strict,
+    strictPrice, sumOf, supplies, supply, sureCredit, tick, totalCost, wantsFlag, withdraw, withdraws, writeOff
+from lendhouse.Sums use Everywhere, everywhere_append, everywhere_set
+from lendhouse.Ops use bind_spec, guard_spec, liquidate_is, put_spec
+from lendhouse.Resets use reset_apart
+from lendhouse.Bounds use Live, MAX-DEBT, Sized, credit_fits, debt_fits, lenient_le, next, resets, start, sum_fits
+
+pub record Shaped (p : Portfolio) : Type 0 where
+  pub held : length p.held ≡ 8
+  pub debts : length p.debts ≡ 4
+
+pub length_set : {A : Type 0} (es : List A) (i : ℕ) (e : A) → length (set es i e) ≡ length es
+length_set [] i e = refl
+length_set (x ∷ es) zero e = refl
+length_set (x ∷ es) (suc i) e = ap suc (length_set es i e)
+
+length_put : (es : List Entry) (slot k a : ℕ) {es' : List Entry} → put es slot k a ≡ some es' → length es' ≡ length es
+length_put es slot k a h = let S = put_spec es slot k a h in rw S.now-is (length_set es slot _)
+
+length_clear : (es : List Entry) → length (clearAll es) ≡ length es
+length_clear [] = refl
+length_clear (e ∷ es) = ap suc (length_clear es)
+
+settle_shaped : (w : World) (i : ℕ) (p : Portfolio)
+    → Everywhere Shaped w.portfolios
+    → Shaped p
+    → Everywhere Shaped (settle w i p).portfolios
+unfolding settle writeOff reflag
+settle_shaped w i p all s = go (isEmpty p.held)
+  where
+    go : (c : Bool) → Everywhere Shaped (cond c (writeOff w i p) (reflag w i p (wantsFlag w p))).portfolios
+    go true =
+        everywhere_set Shaped w.portfolios i _ all (record { held = s.held; debts = length_clear p.debts ∙ s.debts })
+    go false = everywhere_set Shaped w.portfolios i _ all (record { held = s.held; debts = s.debts })
+
+step_shaped : (op : Op) {w w' : World}
+    → Everywhere Shaped w.portfolios
+    → step op w ≡ some w'
+    → Everywhere Shaped w'.portfolios
+unfolding step supply redeem deposit withdraw borrow repay mark reflag
+step_shaped open-portfolio {w} all h =
+    rw (sym (some_injective h))
+      (everywhere_append Shaped w.portfolios emptyPortfolio all (record { held = refl; debts = refl }))
+step_shaped (open-stake k) all h = rw (sym (some_injective h)) all
+step_shaped (supplies i a least) {w} all h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in rw (sym (some_injective (guard_spec _ s.2).1)) all
+step_shaped (redeems i a least) {w} all h =
+    let s = bind_spec (get_elem? w.stakes i) _ h in rw (sym (some_injective (guard_spec _ s.2).1)) all
+step_shaped (deposits i slot k a) {w} all h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let held = bind_spec (put p.0.held slot k a) _ p.2 in
+    let s = all i p.0 p.1 in
+    rw (sym (some_injective (guard_spec _ held.2).1))
+      (everywhere_set Shaped w.portfolios i _ all
+        (record { held = length_put p.0.held slot k a held.1 ∙ s.held; debts = s.debts }))
+step_shaped (borrows i slot k a) {w} all h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let debts = bind_spec (put p.0.debts slot k _) _ p.2 in
+    let s = all i p.0 p.1 in
+    rw (sym (some_injective (guard_spec _ debts.2).1))
+      (everywhere_set Shaped w.portfolios i _ all
+        (record { held = s.held; debts = length_put p.0.debts slot k _ debts.1 ∙ s.debts }))
+step_shaped (withdraws i slot a) {w} all h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    let s = all i p.0 p.1 in
+    rw (sym (some_injective (guard_spec _ e.2).1))
+      (everywhere_set Shaped w.portfolios i _ all
+        (record { held = length_set p.0.held slot _ ∙ s.held; debts = s.debts }))
+step_shaped (repays i slot limit) {w} all h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.debts slot) _ p.2 in
+    let s = all i p.0 p.1 in
+    rw (sym (some_injective (guard_spec _ e.2).1))
+      (everywhere_set Shaped w.portfolios i _ all
+        (record { held = s.held; debts = length_set p.0.debts slot _ ∙ s.debts }))
+step_shaped (liquidates i dslot cslot limit least) all h =
+    let L = liquidate_is i dslot cslot limit least h in
+    let s = all i L.p L.at-p in
+    rw L.result
+      (settle_shaped _ i _ all
+        (record { held = length_set L.p.held cslot _ ∙ s.held; debts = length_set L.p.debts dslot _ ∙ s.debts }))
+step_shaped (marks i fl) {w} all h =
+    let p = bind_spec (get_elem? w.portfolios i) _ h in
+    let s = all i p.0 p.1 in
+    rw (sym (some_injective (guard_spec _ p.2).1))
+      (everywhere_set Shaped w.portfolios i _ all (record { held = s.held; debts = s.debts }))
+step_shaped (quote-listing k q) all h = rw (sym (some_injective h)) all
+step_shaped (quote-pool k q) all h = rw (sym (some_injective h)) all
+step_shaped (donate-listing k a) all h = rw (sym (some_injective h)) all
+step_shaped (donate-pool k a) all h = rw (sym (some_injective h)) all
+step_shaped (tick t) all h = rw (sym (some_injective (guard_spec _ h).1)) all
+
+pub live_shaped : {w : World} → Live w → Everywhere Shaped w.portfolios
+live_shaped (start s v) = λ i p h. absurd (grind (s.portfolios, h))
+live_shaped (next op l h) = step_shaped op (live_shaped l) h
+live_shaped (resets l r) = rw (reset_apart r).0 (live_shaped l)
+
+strict_le : (q : Quote) (age now price limit : ℕ) → strict q age now price limit ≤ limit
+unfolding strict
+strict_le q age now price limit = go (fresh q age now)
+  where
+    go : (c : Bool) → cond c (min price limit) 0 ≤ limit
+    go true = omega
+    go false = omega
+
+-- What the tests of a portfolio add up. The products inside of the terms are in `Bounds`.
+pub tests_fit : {w : World} (p : Portfolio)
+    → Sized w
+    → Shaped p
+    → ((j : ℕ) (e : Entry) → get_elem? p.debts j ≡ some e → e.amount ≤ MAX-DEBT)
+    → ((j : ℕ) (e : Entry) → get_elem? p.held j ≡ some e → e.amount ≤ U64MAX)
+    → (burden w p ≤ U128MAX) × (loanBurden w p ≤ U128MAX) × (totalCost w p ≤ U128MAX)
+      × (initialCredit w p ≤ U128MAX)
+      × (sureCredit w p ≤ U128MAX)
+      × (maintenanceCredit w p ≤ U128MAX)
+      × (proceeds w p ≤ U128MAX)
+unfolding burden loanBurden totalCost initialCredit sureCredit maintenanceCredit proceeds ceilDiv
+tests_fit {w} p S s debts held =
+    (owed _ λ e d. part _ _ (omega d.3) omega, owed _ λ e d. part _ _ (omega d.4) omega, owed _ λ e d. omega d.1,
+      kept _ λ e d.
+        part _ _ (credit_fits e (strictPrice (w.listings e.asset) w.now) S d (strict_le _ _ _ _ _)).3 omega,
+      kept _ λ e d.
+        part _ _ (credit_fits e (strictPrice (w.listings e.asset) w.now) S d (strict_le _ _ _ _ _)).4 omega,
+      kept _ λ e d.
+        part _ _ (credit_fits e (lenientPrice (w.listings e.asset) w.now) S d (lenient_le _ _ _ _ _)).4 omega,
+      kept _ λ e d.
+        part _ _ (credit_fits e (lenientPrice (w.listings e.asset) w.now) S d (lenient_le _ _ _ _ _)).2 omega)
+  where
+    -- 2^115
+    most : ℕ
+    most = 41538374868278621028243970633760768
+
+    part : (x d : ℕ) → x ≤ U128MAX → BPS ≤ d → x / d ≤ most
+    part x d h least = div_small x d most (le_trans h (le_trans omega (mul-le-mul_right most least)))
+
+    owed : (f : Entry → ℕ)
+        → ((e : Entry)
+          → ((owedAt (w.pools e.asset).index e.amount + 1) * debtPrice (w.pools e.asset) w.now + PRICE-ONE ≤ U128MAX)
+            × (cost w e ≤ 39614081257132177591077601280)
+            × (loanCost w e ≤ 39614081257132177591077601280)
+            × (cost w e * (w.pools e.asset).weight + BPS ≤ U128MAX)
+            × (loanCost w e * (w.pools e.asset).weight + BPS ≤ U128MAX)
+          → f e ≤ most)
+        → sumOf f p.debts ≤ U128MAX
+    owed f each = omega (s.debts, sum_fits f most p.debts λ j e at. each e (debt_fits e S (debts j e at)))
+
+    kept : (f : Entry → ℕ) → ((e : Entry) → e.amount ≤ U64MAX → f e ≤ most) → sumOf f p.held ≤ U128MAX
+    kept f each = omega (s.held, sum_fits f most p.held λ j e at. each e (held j e at))

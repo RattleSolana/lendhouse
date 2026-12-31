@@ -1,0 +1,160 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== 
+from Rattle.assembler.specs.Instructions use
+    Bits64, Lea, Mem, Mov, MovAbs, Rax, Rbp, Register, Store
+---- becomes
+from Rattle.assembler.specs.Instructions use Bits64
+==== 
+from Rattle.assembler.specs.Machine use load, stored
+from SolanaMachine.Machine use Core, set_bytes, set_register
+---- becomes
+from Rattle.assembler.specs.Machine use load, negate, stored, wrap
+from SolanaMachine.Machine use Core, set_bytes, set_register
+==== 
+from RattleMiniProof.Machine.Commands.Steps use effective-below
+---- becomes
+==== 
+from RattleMiniProof.Machine.X64.Steps use step
+---- becomes
+from RattleMiniProof.Machine.Placed use first_of, past-join, rest_of
+from RattleMiniProof.Solana.Instructions use step_alu, step_alu_reg, step_load, step_number, step_store
+from RattleMiniProof.Solana.Running use same_core
+from RattleMiniProof.Solana.Station use has_set, set_twice
+use Solana.Isa as I
+from Solana.Isa use frame, under
+==== 
+  pub put_runs : {bytes : ℕ → ℕ} (r : Register) (it : Passed)
+      → IsAt this (put r it) from
+      → s.register Rbp ≡ frame_pointer this
+---- becomes
+  pub put_runs : {bytes : ℕ → ℕ} (r : ℕ) (it : Passed)
+      → r < 9
+      → IsAt this (put r it) from
+      → s.register 9 ≡ frame_pointer this
+==== 
+  put_runs r (a_number n) code _ _ _ rest = step (MovAbs r (n % 2 ^ 64)) code tt tt refl rest
+  put_runs r (address_at depth) code has_rbp _ inside rest =
+      let order = is_ordered this in
+      let is_there =
+        effective-below Rbp depth s
+          (omega only (has_rbp, inside, order.has_plan, order.has_frame, order.is_low)) in
+      step (Lea r _) code tt tt refl (rw (is_there, has_rbp) rest)
+  put_runs r (word_at depth) code has_rbp frame inside rest = assume_valid λ valid.
+      let order = is_ordered this in
+      let is_there =
+        effective-below Rbp depth s
+          (omega only (has_rbp, inside, order.has_plan, order.has_frame, order.is_low)) in
+      step (Mov r (Mem _)) code tt
+        (λ a low high.
+          let is_hidden = is_unreachable frame valid.well_formed a (
+            inl (inl (
+              omega only
+                (low, high, is_there, has_rbp, inside, order.has_plan, order.has_frame)))) in
+          grind_qf only is_hidden)
+        refl (rw (is_there, has_rbp) rest)
+---- becomes
+  put_runs r (a_number n) small code _ _ _ rest =
+      step_number r (n % 2 ^ 64) code (omega only small) (omega only) rest
+  put_runs r (address_at depth) small code has_pointer _ inside rest =
+      let order = is_ordered this in
+      let t = set_register r (s.register 9) s in
+      let is_there : wrap (t.register r + negate depth) ≡ frame_pointer this - depth =
+        ap (λ n. wrap (n + negate depth)) (has_set r (s.register 9) s)
+        ∙ omega only (has_pointer, inside, order.has_plan, order.has_frame, order.is_low) in
+      step_alu_reg I.mov r 9 (first_of code) (omega only small, omega) refl (
+        step_alu I.sub r depth (rest_of code) (omega only small) refl (
+          same_address (past-join _ _ from) (
+            same_core (sym (set_twice r (s.register 9) _ s) ∙ ap (λ n. set_register r n t) (sym is_there))
+              rest)))
+  put_runs r (word_at depth) small code has_pointer frame inside rest = assume_valid λ valid.
+      let order = is_ordered this in
+      let is_there : wrap (s.register 9 + (2 ^ 64 - depth)) ≡ frame_pointer this - depth =
+        omega only (has_pointer, inside, order.has_plan, order.has_frame, order.is_low) in
+      step_load Bits64 r (under I.frame depth) code (omega only small, omega)
+        (rw is_there λ a low high.
+          let is_hidden = is_unreachable frame valid.well_formed a (
+            inl (inl (omega only (low, high, inside, order.has_plan, order.has_frame)))) in
+          grind_qf only is_hidden)
+        (rw is_there rest)
+==== 
+      {frames : List Stack.Frame} {thread : Thread} (r : Register) (a : Operand) (it : Passed)
+      (value : Value)
+      → as_word
+---- becomes
+      {frames : List Stack.Frame} {thread : Thread} (r : ℕ) (a : Operand) (it : Passed)
+      (value : Value)
+      → r < 9
+      → as_word
+==== 
+      → s.register Rbp ≡ frame_pointer this
+      → IsFrame this scope locals h.memory s.bytes
+---- becomes
+      → s.register 9 ≡ frame_pointer this
+      → IsFrame this scope locals h.memory s.bytes
+==== 
+  puts_word r a it value found is_read code has_rbp frame rest = assume_valid λ valid.
+---- becomes
+  puts_word r a it value small found is_read code has_pointer frame rest = assume_valid λ valid.
+==== 
+      put_runs r it code has_rbp frame.is_laid_out inside (rest _ holds)
+---- becomes
+      put_runs r it small code has_pointer frame.is_laid_out inside (rest _ holds)
+==== 
+          (word_bytes (s.register Rax))
+      → (IsOf this.context.declarations value home.type → FitsWord value)
+---- becomes
+          (word_bytes (s.register 0))
+      → (IsOf this.context.declarations value home.type → FitsWord value)
+==== 
+              let new = stored 8 address (s.register Rax) s.bytes in
+---- becomes
+              let new = stored 8 address (s.register 0) s.bytes in
+==== 
+                  (stored 8 (frame_pointer this - home.depth) (s.register Rax) s.bytes))
+---- becomes
+                  (stored 8 (frame_pointer this - home.depth) (s.register 0) s.bytes))
+==== 
+          let is_there =
+            effective-below Rbp home.depth s
+              (omega only (ready.registers.rbp, facts.is_inside, order.is_low)) in
+          let next =
+            goes_on _ h (set_bytes 8 (frame_pointer this - home.depth) (s.register Rax) s) (record {
+              registers = record {
+                rsp = ready.registers.rsp;
+                rbp = ready.registers.rbp;
+                others = ready.registers.others;
+              };
+---- becomes
+          let is_there : wrap (s.register 9 + (2 ^ 64 - home.depth)) ≡ frame_pointer this - home.depth =
+            omega only (ready.registers.pointer, facts.is_inside, order.has_plan, order.has_frame,
+              order.is_low) in
+          let next =
+            goes_on _ h (set_bytes 8 (frame_pointer this - home.depth) (s.register 0) s) (record {
+              registers = record {
+                pointer = ready.registers.pointer;
+                calls = ready.registers.calls;
+              };
+==== 
+                step (Store Bits64 _ Rax) (rw is_room at at) tt
+                  (λ a low high.
+                    let is_hidden = is_unreachable ready.frame.is_laid_out well_formed a (
+                      inl (inl (
+                        omega only
+                          (low, high, is_there, ready.registers.rbp, facts.is_inside, is_room)))) in
+                    grind_qf only is_hidden)
+                  refl (rw (is_there, ready.registers.rbp) (rw is_room at next.from));
+---- becomes
+                step_store Bits64 (under I.frame home.depth) 0 (rw is_room at at) omega
+                  (rw is_there λ a low high.
+                    let is_hidden = is_unreachable ready.frame.is_laid_out well_formed a (
+                      inl (inl (omega only (low, high, facts.is_inside, is_room)))) in
+                    grind_qf only is_hidden)
+                  (rw is_there (rw is_room at next.from));
+==== 
+          (word_bytes (s.register Rax))
+      → FitsWord value
+---- becomes
+          (word_bytes (s.register 0))
+      → FitsWord value

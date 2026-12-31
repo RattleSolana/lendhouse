@@ -1,0 +1,229 @@
+-- Parts of this are Rattle's, from its bootstrap/proof/src/Machine/Commands/Moves.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- Copies of a few bytes at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Machine use byte_count, load as read, wrap
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-load
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleMini.Code use Code, nothing, ◌++◌
+from RattleMini.Words use Binary, Word, above, below, binary
+from RattleMiniProof.Machine.Commands.Written use Written, nothing_written, written_more
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, value
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of, size_of-nothing
+from RattleMiniProof.Machine.Words use value_is_word
+from RattleMiniProof.Solana.Evaluating use into_runs
+from RattleMiniProof.Solana.Instructions use address_at, base_of, step_load, step_store
+from RattleMiniProof.Solana.Operators use is_displacement
+from RattleMiniProof.Solana.Parts use frame_address_is
+from RattleMiniProof.Solana.Running use From, Goal, Linked, Runner, World, assume_valid, may_read, same_address
+from RattleMiniProof.Solana.Station use Changed, IsAt, Runs, Station, unchanged
+from RattleMiniProof.Solana.Steps use may_write
+use Solana.Isa as I
+from Solana.Isa use Address, Reg, over, under
+from Solana.Evaluate use displaced, displacement, frame_address, into
+from Solana.Store use further, locate, moves, widest
+from SolanaMachine.Machine use Core, set_bytes, set_register
+from native.Bool use eqb, leb, ltb
+from std.Bool use false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub same_place : (it : Address) (s t : Core)
+    → t.register (base_of it) ≡ s.register (base_of it)
+    → address_at it t ≡ address_at it s
+same_place (over r n) s t same = ap (λ m. wrap (m + n)) same
+same_place (under r n) s t same = ap (λ m. wrap (m + (2 ^ 64 - n))) same
+
+abbrev pub IsShort : Address → Type 0
+IsShort (over _ _) = Unit
+IsShort (under _ k) = k ≤ 2 ^ 15
+
+pub further_is : (it : Address) (more n : ℕ) (s : Core)
+    → IsShort it
+    → address_at it s ≡ n
+    → n + more < 2 ^ 64
+    → address_at (further it more) s ≡ n + more
+further_is (over r k) more n s _ is low = omega only (is, low)
+further_is (under r k) more n s short is low =
+    by_test (leb more k)
+      (λ within.
+        let inside : more ≤ k = grind_qf only within in rw within (omega only (is, low, inside, short)))
+      λ past_it.
+        let beyond : k < more = grind_qf only past_it in rw past_it (omega only (is, low, beyond, short))
+
+pub further_base : (it : Address) (more : ℕ) → base_of (further it more) ≡ base_of it
+further_base (over _ _) _ = refl
+further_base (under r k) more =
+    by_test (leb more k) (λ within. rw within refl) λ past_it. rw past_it refl
+
+pub width_range : (w : Width) → (0 < byte_count w) × (byte_count w ≤ 8)
+width_range Bits8 = omega
+width_range _ = omega
+
+widest_fits : (left : ℕ) → 0 < left → byte_count (widest left) ≤ left
+unfolding widest
+widest_fits left is_some =
+    by_test (ltb left 4)
+      (λ under_4. rw under_4 (
+        by_test (ltb left 2) (λ under_2. rw under_2 (omega only is_some))
+          λ from_2. rw from_2 (grind_qf only from_2)))
+      λ from_4. rw from_4 (
+        by_test (ltb left 8) (λ under_8. rw under_8 (grind_qf only from_4))
+          λ from_8. rw from_8 (grind_qf only from_8))
+
+-- ---- Where a word points
+
+short_frame : (word : Word) (it : Address) → frame_address word ≡ some it → IsShort it
+unfolding frame_address
+short_frame (below offset) it found =
+    let (test, same) = only_if_found (leb offset (2 ^ 15)) _ found in
+    subst IsShort same (grind_qf only test)
+short_frame (above offset) it found =
+    let (_, same) = only_if_found (ltb offset (2 ^ 15)) _ found in subst IsShort same tt
+short_frame (binary op (below offset) b) it found =
+    let (n, _, last) = bind_found (displacement op b) _ found in
+    let (test, same) = only_if_found (leb n offset && leb offset (2 ^ 15)) _ last in
+    let small : offset ≤ 2 ^ 15 = grind_qf only test in
+    subst IsShort same (omega only small)
+short_frame _ _ found = absurd (cc only found)
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) {w : World runner}
+    (station : Station runner w) (bytes : ℕ → ℕ) where
+  abbrev worth : Word → ℕ
+  worth = value station.frame bytes
+
+  displaced_is : (word : Word)
+      → CanCompute station.frame station.rights bytes word
+      → CanCompute station.frame station.rights bytes (displaced word).0
+        × (worth word ≡ wrap (worth (displaced word).0 + (displaced word).1))
+  unfolding displaced CanCompute value
+  displaced_is (binary op a b) can = by_kind (displacement op b) refl
+    where
+      by_kind : (found : Option ℕ) → displacement op b ≡ found
+          → CanCompute station.frame station.rights bytes (displaced (binary op a b)).0
+            × (worth (binary op a b)
+                ≡ wrap (worth (displaced (binary op a b)).0 + (displaced (binary op a b)).1))
+      by_kind (some n) is =
+          let (is_add, is_number, small) = is_displacement op b n is in
+          let is_sum : worth (binary op a b) ≡ wrap (worth a + wrap n) =
+            λ i. worth (binary (is_add i) a (is_number i)) in
+          rw is (can.0, omega only (is_sum, small))
+      by_kind none is =
+          rw is (can, omega only (value_is_word {rights = station.rights} {bytes = bytes} station.fits (binary op a b) can))
+  displaced_is word can =
+      (can, omega only (value_is_word {rights = station.rights} {bytes = bytes} station.fits word can))
+
+  pub locates : (r : Reg) (word : Word) (from : ℕ) (s : Core)
+      → (0 < r) × (r ≤ 8)
+      → CanCompute station.frame station.rights bytes word
+      → At linked.text (locate station.frame.places r word).0 from
+      → IsAt station.frame bytes s
+      → let it = locate station.frame.places r word in
+        ((base_of it.1 ≡ r) ⊎ (base_of it.1 ≡ 9))
+        × IsShort it.1
+        × Runs goal w it.0 from s λ t.
+            (address_at it.1 t ≡ worth word) × Changed station.frame.pointer 0 r s t
+  unfolding locate
+  locates r word from s inside can code at = by_frame (frame_address word) refl
+    where
+      by_frame : (found : Option Address) → frame_address word ≡ found
+          → let it = locate station.frame.places r word in
+            ((base_of it.1 ≡ r) ⊎ (base_of it.1 ≡ 9))
+            × IsShort it.1
+        × Runs goal w it.0 from s λ t.
+                (address_at it.1 t ≡ worth word) × Changed station.frame.pointer 0 r s t
+      by_frame (some it) is =
+          let (is_there, base) = frame_address_is station bytes word it s is can at.pointer in
+          rw is (inr base, short_frame word it is, λ rest. same_address (omega only size_of-nothing) (rest s (is_there, unchanged)))
+      by_frame none is =
+          let (can_it, is_sum) = displaced_is word can in
+          rw is (inl refl, tt, λ rest.
+            into_runs goal station bytes (displaced word).0 can_it r 0 from s inside (rw is at code) at
+              λ t (has, changed). rest t (ap (λ n. wrap (n + (displaced word).1)) has ∙ sym is_sum, changed))
+
+-- ---- Moves
+
+-- Every register but `r0` is as before.
+abbrev pub SameBut : (s t : Core) → Type 0
+SameBut s t = (r : ℕ) → 0 < r → t.register r ≡ s.register r
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) (w : World runner)
+    (first : Core) (to from : Address) (target source size : ℕ) where
+  pub record Copied (done : ℕ) (t : Core) : Type 0 where
+    pub same : SameBut first t
+    pub calls : t.calls ≡ first.calls
+    pub whole : Written target 0 done (λ i. first.bytes (source + i) % 256) first.bytes t.bytes
+
+  -- An address that a base register other than `r0` gives
+  abbrev pub Finds : Address → (start : ℕ) → Type 0
+  Finds it start = (0 < base_of it) × (base_of it < 16) × IsShort it × (address_at it first ≡ start)
+
+  mod _ (can_write : AllIn (may_write w) target size) (can_read : AllIn (may_read w) source size)
+      (is_low : (target + size < 2 ^ 64) × (source + size < 2 ^ 64))
+      (finds_target : Finds to target) (finds_source : Finds from source)
+      (reads_first : (target ≤ source) ⊎ (source + size ≤ target)) where
+    finds : (it : Address) (start done : ℕ) (t : Core)
+        → Finds it start → SameBut first t → start + done < 2 ^ 64
+        → address_at (further it done) t ≡ start + done
+    finds it start done t is same low =
+        further_is it done start t is.2 (same_place it first t (same (base_of it) is.0) ∙ is.3) low
+
+    run_rest : (fuel done left at : ℕ) (s : Core)
+        → (done + left ≡ size) × (left ≤ fuel)
+        → At linked.text (moves to from fuel done left) at
+        → Copied done s
+        → Runs goal w (moves to from fuel done left) at s (Copied size)
+    unfolding moves
+    run_rest _ _ zero _ s counts _ copied rest =
+        same_address (omega only size_of-nothing)
+          (rest s (subst (λ n. Copied n s) (omega only counts) copied))
+    run_rest zero _ (suc _) _ _ counts _ _ _ = absurd (omega only counts)
+    run_rest (suc fuel) done (suc less) at s counts code copied rest =
+        let width = widest (suc less) in
+        let more = byte_count width in
+        let fits : (0 < more) × (more ≤ suc less) =
+          ((width_range width).0, widest_fits (suc less) (omega only)) in
+        let is_from = finds from source done s finds_source copied.same (omega only (is_low, counts)) in
+        let word = read more (address_at (further from done) s) s.bytes in
+        let t = set_register 0 word s in
+        let same_t : SameBut first t = λ r positive.
+          let not0 : eqb r 0 ≡ false = grind_qf only positive in rw not0 (copied.same r positive) in
+        let is_to = finds to target done t finds_target same_t (omega only (is_low, counts)) in
+        let c1 = rest_of code in
+        step_load width 0 (further from done) (first_of code)
+          (omega, omega only (further_base from done, finds_source))
+          (rw is_from λ a above below. can_read a (omega only above) (omega only (below, fits, counts))) (
+          step_store width (further to done) 0 (first_of c1)
+            (omega only (further_base to done, finds_target), omega)
+            (rw is_to λ a above below. can_write a (omega only above) (omega only (below, fits, counts))) (
+            rw is_to (
+              run_rest fuel (done + more) (suc less - more) _ _ (omega only (fits, counts)) (rest_of c1)
+                (record {
+                  same = same_t;
+                  calls = copied.calls;
+                  whole = written_more copied.whole done more word _ _ (omega only) λ i inside.
+                      ap (λ a. word_bytes (read more a s.bytes) i) is_from
+                      ∙ word_bytes-load more (source + done) i s.bytes inside
+                      ∙ ap (λ n. n % 256)
+                          (copied.whole.keeps (source + done + i)
+                              (omega only (reads_first, inside, fits, counts))
+                            ∙ ap first.bytes {x = source + done + i} {y = source + (done + i)}
+                                (omega only));
+                })
+                λ u done_all. same_address (past-join _ _ at ∙ past-join _ _ _) (rest u done_all))))
+
+    pub run_moves : (at : ℕ)
+        → At linked.text (moves to from size 0 size) at
+        → Runs goal w (moves to from size 0 size) at first (Copied size)
+    run_moves at code =
+        run_rest size 0 size at first (omega only) code
+          (record {
+            same = λ _ _. refl;
+            calls = refl;
+            whole = nothing_written target 0 0 _ first.bytes (omega only);
+          })

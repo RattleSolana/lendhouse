@@ -1,0 +1,226 @@
+//! Calls of other programs, with any accounts, bytes and signers. `specs/Calls.antt` has what is sent.
+
+use crate::calls::flags;
+use crate::input::Place;
+use crate::SHORT;
+use std::os::linux;
+
+ghost { use Rattle.onchain.specs.Calls as spec };
+ghost { from Prim.Native.Nat use ◌≤◌, ◌^◌ };
+ghost { from Rattle.onchain.specs.Calls use AllFine, INVOKE as INVOKE_HASH, Placed, info_words, joined, word as word_of };
+ghost { from Rattle.onchain.specs.Naming use Adds, shown_call, shown_named, shown_seeds, so_far };
+ghost { from Rattle.onchain.specs.Shown use shown_place };
+ghost { from Rattle.onchain.specs.Steps use Always, Leads, asking };
+ghost { from Rattle.std.specs.System.Io use Own };
+ghost { from native.List use length };
+ghost { from std.List use [], ◌∷◌, map };
+
+const SPACE: usize = 0x3_0000_0000;
+const INVOKE: u32 = 2720767109;
+const ROOM: usize = 1024;
+/// A call has more to send than there is room for.
+pub const TOO_LONG: u64 = 250;
+
+/// An account for the called program, and whether it may write it and whether it signs
+#[derive(Clone, Copy)]
+pub struct Named {
+    pub place: Place,
+    pub writable: bool,
+    pub signer: bool,
+}
+
+/// What is sent, as far as it is put together
+#[derive(Clone, Copy)]
+struct Message {
+    bytes: [u8; ROOM],
+    size: usize,
+}
+
+fn push(m: &mut Message, part: &[u8]) -> Result<(), u64>
+    requires { m.old.size ≤ 1024 }
+    ensures { m.new.size ≤ 1024 }
+    ensures ok { result ≡ Ok tt → Adds m.old m.new [ part.now ] }
+{
+    let at = m.size;
+    if part.len() > ROOM - at {
+        return Err(TOO_LONG);
+    }
+    let mut i = 0;
+    while i < part.len() {
+        m.bytes[at + i] = part[i];
+        i += 1;
+    }
+    m.size = at + part.len();
+    Ok(())
+}
+
+fn word(m: &mut Message, n: usize) -> Result<(), u64>
+    requires { m.old.size ≤ 1024 }
+    ensures { m.new.size ≤ 1024 }
+    ensures ok { result ≡ Ok tt → Adds m.old m.new [ word_of n ] }
+{
+    push(m, &(n as u64).to_le_bytes())
+}
+
+/// An account as the caller has it
+fn info(m: &mut Message, p: &Place) -> Result<(), u64>
+    requires { m.old.size ≤ 1024 }
+    requires { Placed (shown_place p.now) }
+    ensures { m.new.size ≤ 1024 }
+    ensures ok { result ≡ Ok tt → Adds m.old m.new (info_words (shown_place p.now)) }
+{
+    word(m, p.start + 8)?;
+    word(m, p.start + 72)?;
+    word(m, p.long)?;
+    word(m, p.start + 88)?;
+    word(m, p.start + 40)?;
+    word(m, 0)?;
+    push(m, &flags(p.signer, p.writable, p.runs))
+}
+
+fn infos(m: &mut Message, accounts: &[Named]) -> Result<(), u64>
+    requires { m.old.size ≤ 1024 }
+    requires { spec.AllPlaced (map shown_named accounts.now) }
+    ensures { m.new.size ≤ 1024 }
+    ensures ok { result ≡ Ok tt → Adds m.old m.new (spec.infos (map shown_named accounts.now)) }
+{
+    let mut i = 0;
+    while i < accounts.len() {
+        info(m, &accounts[i].place)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// The accounts as the called program names them
+fn metas(m: &mut Message, accounts: &[Named]) -> Result<(), u64>
+    requires { m.old.size ≤ 1024 }
+    requires { spec.AllPlaced (map shown_named accounts.now) }
+    ensures { m.new.size ≤ 1024 }
+    ensures ok { result ≡ Ok tt → Adds m.old m.new (spec.metas (map shown_named accounts.now)) }
+{
+    let mut i = 0;
+    while i < accounts.len() {
+        let account = &accounts[i];
+        word(m, account.place.start + 8)?;
+        push(m, &flags(account.writable, account.signer, false))?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn signs(m: &mut Message, at: usize, each: usize, signers: usize) -> Result<(), u64>
+    requires { m.old.size ≤ 1024 }
+    requires { (at ≤ 2 ^ 40) × (each ≤ 16) × (signers ≤ 16) }
+    ensures { m.new.size ≤ 1024 }
+    ensures ok { result ≡ Ok tt → Adds m.old m.new (spec.signer_words at each signers) }
+{
+    let mut i = 0;
+    let mut next = at;
+    while i < signers {
+        word(m, next)?;
+        word(m, each)?;
+        next += 16 * each;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Where each seed will stand, the first at this address, and how long it is
+fn places(m: &mut Message, at: usize, seeds: &[&[u8]]) -> Result<(), u64>
+    requires { m.old.size ≤ 1024 }
+    requires { (at ≤ 2 ^ 40) × (length seeds.now ≤ 64) × spec.AreShort (shown_seeds seeds.now) }
+    ensures { m.new.size ≤ 1024 }
+    ensures ok { result ≡ Ok tt → Adds m.old m.new (spec.seed_words at (shown_seeds seeds.now)) }
+{
+    let mut i = 0;
+    let mut next = at;
+    while i < seeds.len() {
+        let seed = seeds[i];
+        word(m, next)?;
+        word(m, seed.len())?;
+        next += seed.len();
+        i += 1;
+    }
+    Ok(())
+}
+
+fn all(m: &mut Message, seeds: &[&[u8]]) -> Result<(), u64>
+    requires { m.old.size ≤ 1024 }
+    ensures { m.new.size ≤ 1024 }
+    ensures ok { result ≡ Ok tt → Adds m.old m.new (shown_seeds seeds.now) }
+{
+    let mut i = 0;
+    while i < seeds.len() {
+        push(m, seeds[i])?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// The arguments and the instruction
+fn first(m: &mut Message, program: &Place, accounts: usize, bytes: usize, signers: usize, seeds: usize) -> Result<(), u64>
+    requires { m.old.size ≤ 1024 }
+    requires { program.now.start ≤ 2 ^ 62 }
+    requires { (accounts ≤ 16) × (signers ≤ 16) × (seeds ≤ 64) }
+    ensures { m.new.size ≤ 1024 }
+    ensures ok {
+        result ≡ Ok tt
+        → Adds m.old m.new (spec.first_words (shown_place program.now) accounts bytes signers seeds)
+    }
+{
+    let metas_at = SPACE + 136 + 56 * accounts;
+    let signers_at = metas_at + 16 * accounts;
+    let bytes_at = signers_at + 16 * signers + 16 * seeds;
+    word(m, SPACE + 40)?;
+    word(m, SPACE + 80)?;
+    word(m, accounts + 1)?;
+    word(m, signers_at)?;
+    word(m, signers)?;
+    word(m, program.start + 8)?;
+    word(m, metas_at)?;
+    word(m, accounts)?;
+    word(m, bytes_at)?;
+    word(m, bytes)
+}
+
+fn gather(program: &Place, accounts: &[Named], bytes: &[u8], signers: usize, each: usize, seeds: &[&[u8]])
+    -> Result<Message, u64>
+    requires { spec.Callable (shown_call program.now accounts.now bytes.now signers each seeds.now) }
+    ensures {
+        (m : _) → result ≡ Ok m
+        → (m.size ≤ 1024)
+          × (so_far m ≡ joined (spec.call_words (shown_call program.now accounts.now bytes.now signers each seeds.now)))
+    }
+{
+    let seeds_at = SPACE + 136 + 56 * accounts.len() + 16 * accounts.len() + 16 * signers;
+    let mut m = Message { bytes: [0; ROOM], size: 0 };
+    first(&mut m, program, accounts.len(), bytes.len(), signers, seeds.len())?;
+    infos(&mut m, accounts)?;
+    info(&mut m, program)?;
+    metas(&mut m, accounts)?;
+    signs(&mut m, seeds_at, each, signers)?;
+    places(&mut m, seeds_at + 16 * seeds.len() + bytes.len(), seeds)?;
+    push(&mut m, bytes)?;
+    all(&mut m, seeds)?;
+    Ok(m)
+}
+
+/// Has a program run these bytes on these accounts. This one signs for `signers` of its addresses, each with `each`
+/// seeds. If it fails, then this doesn't return.
+pub fn invoke(program: &Place, accounts: &[Named], bytes: &[u8], signers: usize, each: usize, seeds: &[&[u8]])
+    -> Result<(), u64>
+    requires { spec.Callable (shown_call program.now accounts.now bytes.now signers each seeds.now) }
+    requires io { AllFine io.old }
+    always io { Own AllFine io.log }
+    ensures io {
+        AllFine io.new
+        × (result ≡ Ok tt
+          → Leads io.old io.new
+            (asking INVOKE_HASH (spec.call_words (shown_call program.now accounts.now bytes.now signers each seeds.now)))
+            Always)
+    }
+{
+    let m = gather(program, accounts, bytes, signers, each, seeds)?;
+    if linux::write(INVOKE, &m.bytes[..m.size]) == m.size as isize { Ok(()) } else { Err(SHORT) }
+}

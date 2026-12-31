@@ -1,0 +1,102 @@
+-- The transfers, and both balances after each
+from Rattle.onchain.specs.Input use there
+from RattleGenerated.Prelude use ThisTarget
+mod Paying ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+use Rattle.onchain.crate.needs
+from Rattle.onchain.specs.Facts use ok_same
+from Rattle.onchain.specs.Paying use Settles, payment as payment_of, pays
+use Rattle.accounts.specs as account_specs
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.onchain.specs.Shown use shown, shown_payment, shown_there
+from Rattle.onchain.specs.Calls use INVOKE, IsAddress, Payable, Payment, invoke_words
+from Rattle.onchain.specs.Steps use Leads, asking
+from Rattle.onchain.specs.Stories use at_rest, so, then
+from Rattle.onchain.specs.World use INPUT, State
+from RattleGenerated.Prelude use Ok, inl, inr
+from solana.Transfer use Move
+from lendhouse.Lists use get_inside
+from native.List use length, length-map
+from std.Bool use Bool, false, true
+from std.List use map
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub paying-payment-returns {𝓁} : needs.paying-payment-returns-goal {𝓁}
+paying-payment-returns known p is =
+    let hs = known.args.heads.now in
+    let based = known.requires in
+    let tokens = shown_there hs _ _ known.element-heads.is in
+    let from = shown_there hs _ _ known.element-heads-2.is in
+    let to = shown_there hs _ _ known.element-heads-3.is in
+    let authority = shown_there hs _ _ known.element-heads-4.is in
+    let place : ℕ → ℕ = λ i. (there (map shown hs) i).place.start + 8 in
+    let wanted : Move = account_specs.move known.args.moved in
+    let (signs, asset, bump, asset_there) :
+        (known.match-asset.value-field-0 ≡ elim wanted.asset [ none ↦ false | some _ ↦ true ])
+        × (known.match-asset.value-field-1 ≡ elim wanted.asset [ none ↦ INPUT | some (asset, _) ↦ place asset ])
+        × (known.match-asset.value-field-2 ≡ elim wanted.asset [ none ↦ 0 | some (_, bump) ↦ bump ])
+        × IsAddress known.match-asset.value-field-1 =
+      elim known.match-asset.branch [
+        | inl way ↦
+          rw (way.value-field-0-is, way.value-field-1-is, way.value-field-2-is, way.in-None.is) (refl, refl, refl, (omega, omega))
+        | inr way ↦
+          let at = shown_there hs _ _ way.element-heads.is in
+          let (above, below, _) = based _ _ way.element-heads.is in
+          rw (way.value-field-0-is, way.value-field-1-is, way.value-field-2-is, way.in-Some.is)
+            (refl, ap (λ h. h.place.start + 8) (sym at), refl, (omega only above, omega only below))
+      ] in
+    subst (λ p. (shown_payment p ≡ payment_of (map shown hs) known.args.tokens wanted) × Payable (shown_payment p) × (known.args.moved.from < length hs) × (known.args.moved.to < length hs) × (known.args.moved.authority < length hs)) (ok_same is)
+      ((λ i. record {
+          tokens = (sym tokens i).place;
+          from = (sym from i).place;
+          to = (sym to i).place;
+          authority = (sym authority i).place;
+          amount = known.args.moved.amount;
+          signs = signs i;
+          asset = asset i;
+          bump = bump i;
+        }),
+        record {
+          tokens = based _ _ known.element-heads.is;
+          from = based _ _ known.element-heads-2.is;
+          to = based _ _ known.element-heads-3.is;
+          authority = based _ _ known.element-heads-4.is;
+          amount = known.ranges.moved-amount;
+          asset = asset_there;
+          bump = known.ranges-bump.bump;
+        },
+        get_inside hs _ _ known.element-heads-2.is, get_inside hs _ _ known.element-heads-3.is, get_inside hs _ _ known.element-heads-4.is)
+
+pub paying-transfer-returns {𝓁} : needs.paying-transfer-returns-goal {𝓁}
+paying-transfer-returns known =
+    let hs = map shown known.args.heads.now in
+    let (is_payment, _, from_in, to_in, by_in) = known.payment-payment.ensures.value _ known.in_ok-payment.is in
+    let long : length hs ≡ length known.args.heads.now = length-map known.args.heads.now shown in
+    let went =
+      then
+        (then
+          (then
+            (then (known.balance.ensures.io.1 _ known.in_ok-balance.is) (known.balance-2.ensures.io.1 _ known.in_ok-balance-2.is))
+            known.pay.ensures.io.1)
+          (known.balance-3.ensures.io.1 _ known.in_ok-balance-3.is))
+        (known.balance-4.ensures.io.1 _ known.in_ok-balance-4.is) in
+    record {
+      plain = tt;
+      io = (known.balance-4.ensures.io.0, λ fine.
+        let (took, brought) = known.settled.ensures.value fine in
+        let amount : known.in_ok-payment.field-0.amount ≡ known.in-Some.field-0.amount = ap (λ (p : Payment). p.amount) is_payment in
+        rw known.in-Some.is
+          (subst
+            (λ (p : Payment).
+              Leads known.io.old known.balance-4.io (asking INVOKE (invoke_words p))
+                (λ answers s. (known.in-Some.field-0.from < length hs) × (known.in-Some.field-0.to < length hs) × (known.in-Some.field-0.authority < length hs) × Rattle.onchain.specs.Paying.Settled s.world (asking INVOKE (invoke_words p) answers s).world p))
+            is_payment
+            (so went λ answers s told.
+              let ((((from, to), _), from'), to') = told in
+              (omega only (from_in, long), omega only (to_in, long), omega only (by_in, long), record {
+                tokens = (from.0, to.0, from'.0, to'.0);
+                took = omega only (took, from.1, from'.1, amount);
+                brought = omega only (brought, to.1, to'.1, amount);
+              }))));
+    }

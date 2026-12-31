@@ -1,0 +1,126 @@
+-- Bytes in the machine's memory, as lists and as what is written over them
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use InFrame, Start, no_slots
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Options use all
+from RattleLanguage.Value use Provenance
+from RattleMemory.Memory use Memory
+from RattleMiniProof.Host use Host
+from RattleMiniProof.Platform.Buffers use with_bytes
+from RattleMiniProof.Solana.Running use Linked
+from RattleMiniProof.Whole.Formed use ArePlaced
+from RattleThreads.Kernel use bytes_in
+from SolanaMachine.Machine use outside, written
+from SolanaMachine.Story use byte_of
+from native.Bool use ltb
+from native.List use length
+from std.Bool use false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, ◌∙◌, ◌≡◌
+
+pub bytes_in_length : (bytes : ℕ → ℕ) (start size : ℕ) → length (bytes_in bytes start size) ≡ size
+bytes_in_length _ _ zero = refl
+bytes_in_length bytes start (suc size) = ap suc (bytes_in_length bytes (suc start) size)
+
+pub byte_in : (bytes : ℕ → ℕ) (start size index : ℕ)
+    → index < size
+    → byte_of (bytes_in bytes start size) index ≡ bytes (start + index)
+byte_in _ _ zero _ never = absurd (omega only never)
+byte_in bytes start (suc _) zero _ = ap bytes (omega only)
+byte_in bytes start (suc size) (suc index) inside =
+    byte_in bytes (suc start) size index (omega only inside) ∙ ap bytes (omega only)
+
+pub are_small : (bytes : ℕ → ℕ) (start size : ℕ)
+    → ((address : ℕ) → bytes address < 256)
+    → all (λ n. ltb n 256) (bytes_in bytes start size) ≡ true
+are_small _ _ zero _ = refl
+are_small bytes start (suc size) each =
+    let first : ltb (bytes start) 256 ≡ true = grind_qf only (each start) in
+    ap₂ ◌&&◌ first (are_small bytes (suc start) size each)
+
+pub same_written : (to size count : ℕ) (new other bytes : ℕ → ℕ)
+    → count ≡ size
+    → ((index : ℕ) → index < size → new index ≡ other index)
+    → written to size new bytes ≡ written to count other bytes
+same_written to size count new other bytes same each i address = at_each address i
+  where
+    at_each : (address : ℕ) → written to size new bytes address ≡ written to count other bytes address
+    at_each address =
+        by_test (in_range (range to size) address)
+          (λ inside. rw (same, inside) (each (address - to) (grind_qf only inside)))
+          λ elsewhere. rw (same, elsewhere) refl
+
+pub is_low_size : (to size : ℕ) → (0 < size * 1 → to + size * 1 ≤ outside) → size < 2 ^ 63
+is_low_size _ zero _ = omega
+is_low_size _ (suc _) low = omega only (low (omega only))
+
+pub unchanged : (to size address : ℕ) (new bytes : ℕ → ℕ)
+    → (0 < size → to + size ≤ outside)
+    → outside ≤ address
+    → written to size new bytes address ≡ bytes address
+unchanged to size address new bytes low above =
+    let elsewhere : in_range (range to size) address ≡ false = not_there size low in
+    rw elsewhere refl
+  where
+    not_there : (size : ℕ) → (0 < size → to + size ≤ outside) → in_range (range to size) address ≡ false
+    not_there zero _ = grind_qf only above
+    not_there (suc more) low = let ends = low (omega only) in grind_qf only (ends, above)
+
+pub stack_is_low : {linked : Linked} (host : Host linked) → end_of host.setting.stack ≤ outside
+stack_is_low host = rw host.has_stack (omega only)
+
+pub below_it : (to size address : ℕ) (new bytes : ℕ → ℕ)
+    → outside ≤ to
+    → address < outside
+    → written to size new bytes address ≡ bytes address
+below_it to size address new bytes high below =
+    let elsewhere : in_range (range to size) address ≡ false = grind_qf only (high, below) in
+    rw elsewhere refl
+
+pub over_it : (to size address : ℕ) (new bytes other : ℕ → ℕ)
+    → bytes address ≡ other address
+    → written to size new bytes address ≡ written to size new other address
+over_it to size address new bytes other same = rw same refl
+
+pub each_small : (list : List ℕ) → all (λ n. ltb n 256) list ≡ true → (i : ℕ) → byte_of list i < 256
+each_small [] _ _ = omega
+each_small (_ ∷ _) each zero = grind_qf only each
+each_small (_ ∷ rest) each (suc i) = each_small rest (grind_qf only each) i
+
+pub written_is_small : (to size : ℕ) (new bytes : ℕ → ℕ)
+    → ((address : ℕ) → bytes address < 256)
+    → ((i : ℕ) → new i < 256)
+    → (address : ℕ) → written to size new bytes address < 256
+written_is_small to size new bytes old_small new_small address =
+    by_test (in_range (range to size) address) (λ inside. rw inside (new_small (address - to)))
+      λ elsewhere. rw elsewhere (old_small address)
+
+-- MIR's memory holds as well with other bytes outside.
+mod _ (setting : Setting) (memory : Memory) (bytes new : ℕ → ℕ) (formed : IsWellFormed setting memory bytes)
+    (placed : ArePlaced setting memory) (stack : end_of setting.stack ≤ outside)
+    (same : (address : ℕ) → address < outside → new address ≡ bytes address) where
+  pub still_formed : ((address : ℕ) → new address < 256)
+      → ((address n : ℕ) → setting.image.bytes address ≡ some n → address < outside)
+      → IsWellFormed setting memory new
+  still_formed are_bytes image_is_low =
+      with_bytes setting memory bytes new formed are_bytes λ address n has.
+        same address (image_is_low address n has) ∙ formed.has_image address n has
+
+  pub still_in_frame : {start : Start setting} {Describes : Provenance → Type 0}
+      → InFrame start Describes no_slots memory bytes
+      → InFrame start Describes no_slots memory new
+  still_in_frame frame = record {
+    agree = λ id block address found has.
+        let low = (placed.each id block found).3 (grind_qf only has) in
+        rw (same address (grind_qf only (has, low))) (frame.agree id block address found has);
+    grows = frame.grows;
+    blocks = frame.blocks;
+    are_new = frame.are_new;
+    keeps_callers = λ address above is_callers.
+        same address (grind_qf only (is_callers, stack)) ∙ frame.keeps_callers address above is_callers;
+  }

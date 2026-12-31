@@ -1,0 +1,558 @@
+-- Property 2 of docs/kernel.md §12: who took something out is healthy, and what that
+-- implies.
+from Prim.Native.Nat use min, zero-le, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from native.Nat use
+    add-mul, div-mul-le_self, le-div_iff_mul-le, le_refl, mul-le-mul, mul-le-mul_left,
+    mul-le-mul_right, mul_assoc, mul_comm
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+from lendhouse.Lists use some_injective
+from lendhouse.Spec use
+    anyFresh, lastLow, lastProceeds, lossPrice, short,
+    BPS, Entry, Listing, ONE, PRICE-BOUND, PRICE-ONE, Pool, Portfolio, Quote, U64MAX, World, accrue, allOf, borrow,
+    burden, ceilDiv, cost, covered, debtPrice, eachOwed, expired, fresh, healthy, initialCredit, insolvent,
+    isEmpty, LOSS, lastPrice, leave, lend, lenient, lenientPrice, liquidatable, loanBurden, loanCost, maintenanceCredit, malformed, mayLeave,
+    mayLiquidate, only, owed-by, owedAt, proceeds, put, setPortfolio, strict, strictPrice, sumOf, sureCredit,
+    takeOut, totalCost, value, wholeBurden, wholeCost, wholeTotal, withdraw, withinLimit
+from lendhouse.Sums use get_set_same
+from lendhouse.Arith use ceilDiv_bounds, ceilDiv_mono, div_mono, sumOf_mono
+from lendhouse.Ops use bind_spec, guard_spec, nothing_costs, owed_none
+
+-- What the program checks of a listing and of a pool when it is made (§3).
+pub record ValidListing (l : Listing) : Type 0 where
+  pub initial : (0 < l.initial) × (l.initial < l.maintenance)
+  pub maintenance : l.maintenance ≤ 9500
+  pub bonus : l.bonus ≤ 2000
+  pub least : l.leastBonus ≤ l.bonus
+  pub room : l.maintenance * (BPS + l.bonus) ≤ BPS * BPS
+  pub price : (0 < l.maxPrice) × (l.maxPrice < PRICE-BOUND)
+  pub age : (0 < l.maxAge) × (l.maxAge ≤ 604800)
+  pub expiry : (l.maxAge + 600 ≤ l.expiry) × (l.expiry ≤ 2592000)
+  pub cap : l.cap ≤ U64MAX
+
+pub record ValidPool (b : Pool) : Type 0 where
+  pub weight : (BPS ≤ b.weight) × (b.weight ≤ 50000)
+  pub price : (0 < b.maxPrice) × (b.maxPrice < PRICE-BOUND)
+  pub age : (0 < b.maxAge) × (b.maxAge ≤ 604800)
+  pub expiry : (b.maxAge + 600 ≤ b.expiry) × (b.expiry ≤ 2592000)
+  pub kink : (0 < b.kink) × (b.kink < BPS)
+  pub rate : b.base + b.slope1 + b.slope2 ≤ 100000
+  pub cap : b.debtCap ≤ 72057594037927936
+  pub loss : b.lossLimit ≤ b.debtCap
+  pub least : (0 < b.minDebt) × (b.minDebt ≤ b.debtCap)
+  pub cut : b.cut ≤ 5000
+  pub flow : (0 < b.outflow) × (0 < b.window)
+
+pub record Valid (w : World) : Type 0 where
+  pub listing : (k : ℕ) → ValidListing (w.listings k)
+  pub pool : (k : ℕ) → ValidPool (w.pools k)
+
+-- After an operation
+
+abbrev pub HealthyAt : World → ℕ → Type 0
+HealthyAt w i =
+    (p : Portfolio)
+    × (get_elem? w.portfolios i ≡ some p)
+    × ((isEmpty p.debts ≡ true) ⊎ (healthy w p ≡ true))
+
+may_leave_healthy : (w : World) (p : Portfolio)
+    → mayLeave w p ≡ true
+    → (isEmpty p.debts ≡ true) ⊎ (healthy w p ≡ true)
+unfolding mayLeave
+may_leave_healthy w p h = go (isEmpty p.debts) refl
+  where
+    go : (c : Bool) → isEmpty p.debts ≡ c → (isEmpty p.debts ≡ true) ⊎ (healthy w p ≡ true)
+    go true e = inl e
+    go false e = inr grind
+
+healthy_set : (w : World) (i : ℕ) (p q : Portfolio) → healthy (setPortfolio w i q) p ≡ healthy w p
+unfolding healthy loanBurden initialCredit
+healthy_set w i p q = refl
+
+leaves : (w : World) (i : ℕ) (p p' : Portfolio)
+    → get_elem? w.portfolios i ≡ some p
+    → mayLeave w p' ≡ true
+    → HealthyAt (setPortfolio w i p') i
+leaves w i p p' at ok =
+    (p', get_set_same w.portfolios i p p' at, elim (may_leave_healthy w p' ok) [
+      | inl e ↦ inl e
+      | inr e ↦ inr (healthy_set w i p' p' ∙ e)
+    ])
+
+pub borrow_healthy : (i slot k a : ℕ) {w w' : World}
+    → borrow w i slot k a ≡ some w'
+    → HealthyAt w' i
+unfolding borrow
+borrow_healthy i slot k a {w = w0} h =
+    let p = bind_spec (get_elem? w0.portfolios i) _ h in
+    let w : World = accrue (λ j. owed-by p.0 j || only k j) w0 in
+    let s : ℕ = ceilDiv (a * ONE) (w.pools k).index in
+    let debts = bind_spec (put p.0.debts slot k s) _ p.2 in
+    let g = guard_spec _ debts.2 in
+    rw (sym (some_injective g.1))
+      (leaves (lend w k a s) i p.0 (record p.0 { debts = debts.0 }) p.1 grind_qf)
+
+pub withdraw_healthy : (i slot a : ℕ) {w w' : World}
+    → withdraw w i slot a ≡ some w'
+    → HealthyAt w' i
+unfolding withdraw
+withdraw_healthy i slot a {w = w0} h =
+    let p = bind_spec (get_elem? w0.portfolios i) _ h in
+    let e = bind_spec (get_elem? p.0.held slot) _ p.2 in
+    let g = guard_spec _ e.2 in
+    let w : World = accrue (owed-by p.0) w0 in
+    rw (sym (some_injective g.1))
+      (leaves (takeOut w e.0 a) i p.0
+        (record p.0 { held = leave p.0.held slot e.0 (e.0.amount - a) }) p.1 grind_qf)
+
+-- What the three tests have to do with each other
+
+pub fresh_not_expired : (q : Quote) (maxAge expiry now : ℕ)
+    → maxAge ≤ expiry
+    → fresh q maxAge now ≡ true
+    → expired q expiry now ≡ false
+unfolding fresh expired
+fresh_not_expired q maxAge expiry now le h = grind
+
+pub strict_le_lenient : (q : Quote) (maxAge expiry now price limit : ℕ)
+    → maxAge ≤ expiry
+    → strict q maxAge now price limit ≤ lenient q expiry now price limit
+unfolding strict lenient
+strict_le_lenient q maxAge expiry now price limit le = go (fresh q maxAge now) refl
+  where
+    go : (c : Bool)
+        → fresh q maxAge now ≡ c
+        → cond c (min price limit) 0 ≤ cond (expired q expiry now) 0 (min price limit)
+    go true h = rw (fresh_not_expired q maxAge expiry now le h) (le_refl _)
+    go false h = zero-le
+
+pub listing_prices : {l : Listing} → ValidListing l → (now : ℕ) → strictPrice l now ≤ lenientPrice l now
+listing_prices {l} V now =
+    strict_le_lenient l.quote l.maxAge l.expiry now l.quote.low l.maxPrice (omega V.expiry)
+
+pub fresh_lenient : {l : Listing}
+    → ValidListing l
+    → (now : ℕ)
+    → fresh l.quote l.maxAge now ≡ true
+    → lenientPrice l now ≡ strictPrice l now
+unfolding strict lenient
+fresh_lenient {l} V now h =
+    rw (h, fresh_not_expired l.quote l.maxAge l.expiry now (omega V.expiry) h) refl
+
+pub initial_le_maintenance : {w : World}
+    → Valid w
+    → (p : Portfolio)
+    → initialCredit w p ≤ maintenanceCredit w p
+unfolding initialCredit maintenanceCredit
+initial_le_maintenance {w} V p =
+    sumOf_mono _ _ p.held
+      λ e.
+        let l : Listing = w.listings e.asset in
+        div_mono BPS
+          (mul-le-mul (div_mono PRICE-ONE (mul-le-mul_left e.amount (listing_prices (V.listing e.asset) w.now)))
+            (omega (V.listing e.asset).initial))
+
+pub cost_le_loan : (w : World) (e : Entry) → cost w e ≤ loanCost w e
+cost_le_loan w e = go (eqb e.amount 0) refl
+  where
+    more : (n x y : ℕ) → x ≤ y → n * x ≤ (n + 1) * y
+    more n x y h = omega (mul-le-mul_left n h, add-mul n 1 y)
+
+    b : Pool
+    b = w.pools e.asset
+
+    n : ℕ
+    n = owedAt b.index e.amount
+
+    go : (c : Bool)
+        → eqb e.amount 0 ≡ c
+        → ceilDiv (n * debtPrice b w.now) PRICE-ONE
+          ≤ cond c 0 (ceilDiv ((n + 1) * debtPrice b w.now) PRICE-ONE)
+    go true h =
+        let z : n ≡ 0 = owed_none b.index e.amount grind_qf in
+        omega (nothing_costs n (debtPrice b w.now) z)
+    go false h =
+        ceilDiv_mono PRICE-ONE (omega (more n (debtPrice b w.now) (debtPrice b w.now) (le_refl (debtPrice b w.now))))
+
+-- What a debt counts for is at most its whole price, and that price if it is fresh and within its limit.
+pub debt_le_last : (b : Pool) (now : ℕ) → debtPrice b now ≤ lastPrice b.quote b.maxPrice
+unfolding lenient expired malformed lastPrice
+debt_le_last b now =
+    go (not b.quote.formed || eqb b.quote.low 0 || ltb b.quote.high b.quote.low || leb PRICE-BOUND b.quote.high) (ltb now b.quote.time)
+      (ltb b.expiry (now - b.quote.time)) refl
+  where
+    go : (bad early late : Bool)
+        → (not b.quote.formed || eqb b.quote.low 0 || ltb b.quote.high b.quote.low || leb PRICE-BOUND b.quote.high)
+          ≡ bad
+        → cond ((bad || early) || late) 0 (min b.quote.high b.maxPrice) ≤ cond bad 0 (min b.quote.high (LOSS * b.maxPrice))
+    go true early late h = zero-le
+    go false true late h = zero-le
+    go false false true h = zero-le
+    go false false false h = omega
+
+pub last_is_debt : (b : Pool) (now : ℕ)
+    → fresh b.quote b.maxAge now ≡ true
+    → b.maxAge ≤ b.expiry
+    → withinLimit b ≡ true
+    → lastPrice b.quote b.maxPrice ≡ debtPrice b now
+unfolding lenient lastPrice fresh malformed
+last_is_debt b now h le within =
+    let sound : (not b.quote.formed || eqb b.quote.low 0 || ltb b.quote.high b.quote.low || leb PRICE-BOUND b.quote.high) ≡ false = grind h in
+    let least : min b.quote.high b.maxPrice ≡ b.quote.high = grind_qf within in
+    let more : min b.quote.high (LOSS * b.maxPrice) ≡ b.quote.high = omega (sym least) in
+    rw (sound, more, fresh_not_expired b.quote b.maxAge b.expiry now le h, least) refl
+
+-- However much a price lies, a debt never costs more than this where a loss is counted.
+pub whole_capped : (w : World) (e : Entry)
+    → wholeCost w e
+      ≤ ceilDiv (owedAt (w.pools e.asset).index e.amount * (LOSS * (w.pools e.asset).maxPrice)) PRICE-ONE
+unfolding lastPrice
+whole_capped w e =
+    let b : Pool = w.pools e.asset in
+    ceilDiv_mono PRICE-ONE (mul-le-mul_left (owedAt b.index e.amount)
+      (most (not b.quote.formed || eqb b.quote.low 0 || ltb b.quote.high b.quote.low || leb PRICE-BOUND b.quote.high) b))
+  where
+    most : (bad : Bool) (b : Pool) → cond bad 0 (min b.quote.high (LOSS * b.maxPrice)) ≤ LOSS * b.maxPrice
+    most true b = zero-le
+    most false b = omega
+
+pub cost_le_whole : (w : World) (e : Entry) → cost w e ≤ wholeCost w e
+cost_le_whole w e =
+    let b : Pool = w.pools e.asset in
+    ceilDiv_mono PRICE-ONE (mul-le-mul_left (owedAt b.index e.amount) (debt_le_last b w.now))
+
+pub burden_le_whole : (w : World) (p : Portfolio) → burden w p ≤ wholeBurden w p
+unfolding burden wholeBurden
+burden_le_whole w p =
+    sumOf_mono _ _ p.debts
+      λ e. ceilDiv_mono BPS (mul-le-mul_right (w.pools e.asset).weight (cost_le_whole w e))
+
+pub total_le_whole : (w : World) (p : Portfolio) → totalCost w p ≤ wholeTotal w p
+unfolding totalCost wholeTotal
+total_le_whole w p = sumOf_mono _ _ p.debts (cost_le_whole w)
+
+-- Within the limits, at fresh prices, a debt costs what it counts for.
+abbrev pub ordinary : World → Entry → Bool
+ordinary w e =
+    let b : Pool = w.pools e.asset in
+    eqb e.amount 0 || (fresh b.quote b.maxAge w.now && withinLimit b)
+
+pub ordinary_cost : {w : World} → Valid w → (e : Entry) → ordinary w e ≡ true → wholeCost w e ≡ cost w e
+ordinary_cost {w} V e h = go (eqb e.amount 0) refl h
+  where
+    b : Pool
+    b = w.pools e.asset
+
+    go : (c : Bool)
+        → eqb e.amount 0 ≡ c
+        → c || (fresh b.quote b.maxAge w.now && withinLimit b) ≡ true
+        → wholeCost w e ≡ cost w e
+    go true z k =
+        let none : owedAt b.index e.amount ≡ 0 = owed_none b.index e.amount grind_qf in
+        nothing_costs _ (lastPrice b.quote b.maxPrice) none ∙ sym (nothing_costs _ (debtPrice b w.now) none)
+    go false z k = rw (last_is_debt b w.now grind (omega (V.pool e.asset).expiry) grind) refl
+
+pub sum_ordinary : {w : World}
+    → Valid w
+    → (g : ℕ → Entry → ℕ)
+    → (es : List Entry)
+    → allOf (ordinary w) es ≡ true
+    → sumOf (λ e. g (wholeCost w e) e) es ≡ sumOf (λ e. g (cost w e) e) es
+sum_ordinary V g [] h = refl
+sum_ordinary {w} V g (e ∷ es) h =
+    rw (ordinary_cost V e grind, sum_ordinary V g es grind) refl
+
+pub whole_burden_is : {w : World}
+    → Valid w
+    → (p : Portfolio)
+    → eachOwed w (λ b. fresh b.quote b.maxAge w.now && withinLimit b) p ≡ true
+    → wholeBurden w p ≡ burden w p
+unfolding wholeBurden burden
+whole_burden_is {w} V p h = sum_ordinary V (λ c e. ceilDiv (c * (w.pools e.asset).weight) BPS) p.debts h
+
+pub burden_le_loan : (w : World) (p : Portfolio) → burden w p ≤ loanBurden w p
+unfolding burden loanBurden
+burden_le_loan w p =
+    sumOf_mono _ _ p.debts
+      λ e. ceilDiv_mono BPS (mul-le-mul_right (w.pools e.asset).weight (cost_le_loan w e))
+
+pub sure_le_maintenance : {w : World} → Valid w → (p : Portfolio) → sureCredit w p ≤ maintenanceCredit w p
+unfolding sureCredit maintenanceCredit
+sure_le_maintenance {w} V p =
+    sumOf_mono _ _ p.held
+      λ e.
+        let l : Listing = w.listings e.asset in
+        div_mono BPS
+          (mul-le-mul_right l.maintenance
+            (div_mono PRICE-ONE (mul-le-mul_left e.amount (listing_prices (V.listing e.asset) w.now))))
+
+initial_le_sure : {w : World} → Valid w → (p : Portfolio) → initialCredit w p ≤ sureCredit w p
+unfolding initialCredit sureCredit
+initial_le_sure {w} V p =
+    sumOf_mono _ _ p.held
+      λ e.
+        let l : Listing = w.listings e.asset in
+        div_mono BPS
+          (mul-le-mul_left (value (strictPrice l w.now) e.amount) (omega (V.listing e.asset).initial))
+
+all_weaker : (f g : Entry → Bool)
+    → ((e : Entry) → f e ≡ true → g e ≡ true)
+    → (es : List Entry)
+    → allOf f es ≡ true
+    → allOf g es ≡ true
+all_weaker f g sub [] h = refl
+all_weaker f g sub (e ∷ es) h =
+    rw (sub e grind, all_weaker f g sub es grind) refl
+
+-- A healthy portfolio is covered,
+pub healthy_covered : {w : World}
+    → Valid w
+    → (p : Portfolio)
+    → healthy w p ≡ true
+    → covered w p ≡ true
+unfolding healthy covered
+healthy_covered {w} V p h =
+    let below : loanBurden w p < initialCredit w p = grind_qf in
+    let enough : leb (wholeBurden w p) (sureCredit w p) ≡ true =
+      grind_qf (whole_burden_is V p grind, burden_le_loan w p, initial_le_sure V p, below)
+    in
+    let all-fresh : eachOwed w (λ b. fresh b.quote b.maxAge w.now) p ≡ true =
+      all_weaker strong weak each p.debts grind
+    in
+    rw (all-fresh, enough) refl
+  where
+    strong : Entry → Bool
+    strong e =
+        let b : Pool = w.pools e.asset in
+        eqb e.amount 0 || (fresh b.quote b.maxAge w.now && withinLimit b)
+
+    weak : Entry → Bool
+    weak e = let b : Pool = w.pools e.asset in eqb e.amount 0 || fresh b.quote b.maxAge w.now
+
+    each : (e : Entry) → strong e ≡ true → weak e ≡ true
+    each e h = grind
+
+-- and a covered one can't be liquidated, with a flag or without.
+pub covered_not_liquidatable : {w : World}
+    → Valid w
+    → (p : Portfolio)
+    → covered w p ≡ true
+    → liquidatable w p ≡ false
+unfolding covered liquidatable
+covered_not_liquidatable {w} V p h =
+    let enough : wholeBurden w p ≤ sureCredit w p = grind_qf in
+    grind_qf (enough, burden_le_whole w p, sure_le_maintenance V p)
+
+pub covered_is_safe : {w : World}
+    → Valid w
+    → (p : Portfolio)
+    → covered w p ≡ true
+    → mayLiquidate w p ≡ false
+unfolding mayLiquidate
+covered_is_safe {w} V p h = rw (covered_not_liquidatable V p h, h) (no-flag p.flag)
+  where
+    no-flag : (c : Bool) → c && false ≡ false
+    no-flag true = refl
+    no-flag false = refl
+
+-- Whatever the prices are, a flag may go, or the portfolio may be liquidated. `flag_ends` in Liquidation says
+-- when somebody can.
+pub flag_goes_or_liquidates : (w : World) (p : Portfolio)
+    → p.flag ≡ true
+    → (covered w p ≡ true) ⊎ (mayLiquidate w p ≡ true)
+unfolding mayLiquidate
+flag_goes_or_liquidates w p h = go (covered w p) refl
+  where
+    either : (c : Bool) → c || true ≡ true
+    either true = refl
+    either false = refl
+
+    or-else : (a f c : Bool) → f ≡ true → c ≡ false → a || (f && not c) ≡ true
+    or-else a f c h e = rw (h, e) (either a)
+
+    go : (c : Bool) → covered w p ≡ c → (covered w p ≡ true) ⊎ (mayLiquidate w p ≡ true)
+    go true e = inl e
+    go false e = inr (or-else (liquidatable w p) p.flag (covered w p) h e)
+
+-- A healthy portfolio can't be liquidated at the same time and prices.
+pub healthy_not_liquidatable : {w : World}
+    → Valid w
+    → (p : Portfolio)
+    → healthy w p ≡ true
+    → liquidatable w p ≡ false
+unfolding healthy liquidatable
+healthy_not_liquidatable {w} V p h =
+    let below : loanBurden w p < initialCredit w p = grind_qf in
+    grind_qf (burden_le_loan w p, initial_le_maintenance V p, below)
+
+pub maintenance_le_proceeds : {w : World}
+    → Valid w
+    → (p : Portfolio)
+    → maintenanceCredit w p ≤ proceeds w p
+unfolding maintenanceCredit proceeds
+maintenance_le_proceeds {w} V p =
+    sumOf_mono _ _ p.held
+      λ e.
+        let l : Listing = w.listings e.asset in
+        discount (value (lenientPrice l w.now) e.amount) l.maintenance l.bonus
+          (V.listing e.asset).room
+  where
+    discount : (v m n : ℕ) → m * (BPS + n) ≤ BPS * BPS → v * m / BPS ≤ v * BPS / (BPS + n)
+    discount v m n h =
+        let q : ℕ = v * m / BPS in
+        let a : q * BPS * (BPS + n) ≤ v * m * (BPS + n) =
+          mul-le-mul_right (BPS + n) (div-mul-le_self (v * m) BPS)
+        in
+        let b : v * (m * (BPS + n)) ≤ v * (BPS * BPS) = mul-le-mul_left v h in
+        (le-div_iff_mul-le {k = BPS + n} {x = q} {y = v * BPS} omega).1
+          (omega (a, b, mul_assoc v m (BPS + n), mul_assoc q BPS (BPS + n),
+            mul_comm BPS (BPS + n), mul_assoc q (BPS + n) BPS))
+
+pub cost_le_burden : {w : World} → Valid w → (p : Portfolio) → totalCost w p ≤ burden w p
+unfolding totalCost burden
+cost_le_burden {w} V p =
+    sumOf_mono _ _ p.debts
+      λ e. heavier (cost w e) (w.pools e.asset).weight (V.pool e.asset).weight.0
+  where
+    heavier : (c m : ℕ) → BPS ≤ m → c ≤ ceilDiv (c * m) BPS
+    heavier c m h = omega (mul-le-mul_left c h, (ceilDiv_bounds (c * m) BPS omega).0)
+
+-- What is insolvent can be liquidated, if the debts are at fresh prices within their limits. Otherwise a flag is all that
+-- there may be.
+pub insolvent_liquidatable : {w : World}
+    → Valid w
+    → (p : Portfolio)
+    → eachOwed w (λ b. fresh b.quote b.maxAge w.now && withinLimit b) p ≡ true
+    → insolvent w p ≡ true
+    → liquidatable w p ≡ true
+unfolding insolvent liquidatable wholeTotal totalCost
+insolvent_liquidatable {w} V p within h =
+    let below : proceeds w p < wholeTotal w p = grind_qf in
+    let same : wholeTotal w p ≡ totalCost w p = sum_ordinary V (λ c e. c) p.debts within in
+    grind_qf (cost_le_burden V p, maintenance_le_proceeds V p, below, same)
+
+pub whole_le_burden : {w : World} → Valid w → (p : Portfolio) → wholeTotal w p ≤ wholeBurden w p
+unfolding wholeTotal wholeBurden
+whole_le_burden {w} V p =
+    sumOf_mono _ _ p.debts
+      λ e. heavier (wholeCost w e) (w.pools e.asset).weight (V.pool e.asset).weight.0
+  where
+    heavier : (c m : ℕ) → BPS ≤ m → c ≤ ceilDiv (c * m) BPS
+    heavier c m h = omega (mul-le-mul_left c h, (ceilDiv_bounds (c * m) BPS omega).0)
+
+-- A portfolio whose flag may go would get none.
+pub covered_not_insolvent : {w : World}
+    → Valid w
+    → (p : Portfolio)
+    → covered w p ≡ true
+    → insolvent w p ≡ false
+unfolding covered insolvent
+covered_not_insolvent {w} V p h =
+    let enough : wholeBurden w p ≤ sureCredit w p = grind_qf in
+    grind_qf (enough, whole_le_burden V p, sure_le_maintenance V p, maintenance_le_proceeds V p)
+
+-- Nor would it be flagged again: whoever can be flagged is insolvent by the stricter measure that a liquidation goes by.
+lenient_le_last : {l : Listing} (live : Bool) (now : ℕ) → lenientPrice l now ≤ lossPrice live l now
+unfolding lenient lastLow expired malformed
+lenient_le_last {l} live now = pick (live && not (fresh l.quote l.maxAge now))
+  where
+    m : Bool
+    m = not l.quote.formed || eqb l.quote.low 0 || ltb l.quote.high l.quote.low || leb PRICE-BOUND l.quote.high
+
+    go : (m t e : Bool)
+        → cond ((m || t) || e) 0 (min l.quote.low l.maxPrice) ≤ cond m 0 (min l.quote.low (LOSS * l.maxPrice))
+    go true t e = omega
+    go false true e = omega
+    go false false true = omega
+    go false false false = omega
+
+    pick : (c : Bool) → lenientPrice l now ≤ cond c (lenientPrice l now) (lastLow l.quote l.maxPrice)
+    pick true = le_refl _
+    pick false = go m (ltb now l.quote.time) (ltb l.expiry (now - l.quote.time))
+
+proceeds_le_last : (w : World) (p : Portfolio) → proceeds w p ≤ lastProceeds w p
+unfolding proceeds lastProceeds
+proceeds_le_last w p =
+    sumOf_mono _ _ p.held
+      λ e.
+        let l : Listing = w.listings e.asset in
+        div_mono (BPS + l.bonus)
+          (mul-le-mul_right BPS
+            (div_mono PRICE-ONE (mul-le-mul_left e.amount (lenient_le_last {l = l} (anyFresh w p) w.now))))
+
+pub short_insolvent : (w : World) (p : Portfolio) → short w p ≡ true → insolvent w p ≡ true
+unfolding short insolvent
+short_insolvent w p h = grind_qf (h, proceeds_le_last w p)
+
+-- With fresh prices, and those of the debts within their limits, a portfolio is covered or can be liquidated, whether or
+-- not it has a flag.
+pub covered_or_liquidatable : {w : World}
+    → Valid w
+    → (p : Portfolio)
+    → allOf (λ e. eqb e.amount 0 || fresh (w.listings e.asset).quote (w.listings e.asset).maxAge w.now) p.held ≡ true
+    → eachOwed w (λ b. fresh b.quote b.maxAge w.now && withinLimit b) p ≡ true
+    → (covered w p ≡ true) ⊎ (liquidatable w p ≡ true)
+unfolding covered liquidatable sureCredit maintenanceCredit
+covered_or_liquidatable {w} V p held owed = decide (leb (burden w p) (sureCredit w p)) refl
+  where
+    sure : Entry → ℕ
+    sure e =
+        value (strictPrice (w.listings e.asset) w.now) e.amount
+          * (w.listings e.asset).maintenance
+          / BPS
+
+    lent : Entry → ℕ
+    lent e =
+        value (lenientPrice (w.listings e.asset) w.now) e.amount
+          * (w.listings e.asset).maintenance
+          / BPS
+
+    nothing : (x m n : ℕ) → n ≡ 0 → n * x / PRICE-ONE * m / BPS ≡ 0
+    nothing x m n z =
+        let a : n * x ≡ 0 = rw z omega in
+        let b : n * x / PRICE-ONE ≡ 0 = rw a omega in
+        let c : n * x / PRICE-ONE * m ≡ 0 = rw b omega in
+        rw c omega
+
+    one : (e : Entry)
+        → eqb e.amount 0
+            || fresh (w.listings e.asset).quote (w.listings e.asset).maxAge w.now
+          ≡ true
+        → sure e ≡ lent e
+    one e h = go (eqb e.amount 0) refl h
+      where
+        go : (c : Bool)
+            → eqb e.amount 0 ≡ c
+            → c || fresh (w.listings e.asset).quote (w.listings e.asset).maxAge w.now ≡ true
+            → sure e ≡ lent e
+        go true z k = nothing _ _ e.amount grind_qf ∙ sym (nothing _ _ e.amount grind_qf)
+        go false z k =
+            ap
+              (λ x. value x e.amount * (w.listings e.asset).maintenance / BPS)
+              (sym (fresh_lenient (V.listing e.asset) w.now k))
+
+    same : (es : List Entry)
+        → allOf
+            (λ e. eqb e.amount 0
+              || fresh (w.listings e.asset).quote (w.listings e.asset).maxAge w.now) es
+          ≡ true
+        → sumOf sure es ≡ sumOf lent es
+    same [] h = refl
+    same (e ∷ es) h = omega (one e grind, same es grind)
+
+    eased : eachOwed w (λ b. fresh b.quote b.maxAge w.now) p ≡ true
+    eased =
+        all_weaker (ordinary w) (λ e. eqb e.amount 0 || fresh (w.pools e.asset).quote (w.pools e.asset).maxAge w.now)
+          (λ e h. grind) p.debts owed
+
+    decide : (c : Bool)
+        → leb (burden w p) (sureCredit w p) ≡ c
+        → (covered w p ≡ true) ⊎ (liquidatable w p ≡ true)
+    decide true h = inl (rw (eased, whole_burden_is V p owed, h) refl)
+    decide false h = inr (let s = same p.held held in grind_qf (h, s))

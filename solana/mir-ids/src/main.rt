@@ -1,0 +1,36 @@
+//! Prints the id of `main`, and then a line for each crate with the ids of its items.
+
+#![targets("x86_64-linux")]
+
+use base::{IdVec, ItemId};
+use codegen::Unit;
+use limits::CompilationConfig;
+use object::Rope;
+use std::io::Read;
+
+/// As in Rattle's `cli::mir_file`
+type MirFile = ((CompilationConfig, ItemId), (IdVec<(), Unit>, Rope));
+
+#[unconfined]
+fn main() -> u8 {
+    let mut input = Vec::new();
+    if std::io::stdin().read_to_end(&mut input).is_err() {
+        return 1;
+    }
+    let Ok(file) = encoding::from_bytes::<MirFile>(input.as_slice()) else {
+        return 2;
+    };
+    let ((_, main), (crates, _)) = file;
+    println!("{}", main.to_bits());
+    for unit in crates.as_slice() {
+        let mut line = String::new();
+        for it in unit.functions() {
+            line.push_str(&format!("{} ", it.id().to_bits()));
+        }
+        for it in unit.declarations() {
+            line.push_str(&format!("{} ", it.id().to_bits()));
+        }
+        println!("{line}");
+    }
+    0
+}

@@ -1,0 +1,132 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== 
+from Rattle.assembler.specs.Instructions use Rsp
+
+---- becomes
+
+==== 
+    pub has_reserve : this.host.setting.stack.start + 4112 ≤ stack_pointer this
+---- becomes
+    pub has_reserve : this.host.setting.stack.start + 512 ≤ stack_pointer this
+==== Nothing lies between a frame and its caller's.
+    pub has_return : frame_pointer this + 16 ≤ arguments_top
+---- becomes
+    pub has_return : frame_pointer this ≤ arguments_top
+==== 
+    pub is_low : frame_pointer this + 16 < 2 ^ 47
+---- becomes
+    pub is_low : frame_pointer this < 2 ^ 47
+==== 
+      let bounds : (this.host.setting.stack.start + 4112 + this.plan.size + 8
+            ≤ (entry_core this).register Rsp)
+          × ((entry_core this).register Rsp + 8 ≤ arguments_top)
+          × (arguments_top ≤ end_of this.host.setting.stack) =
+        (omega only (passed.has_limit, this.has_room), omega,
+          omega only passed.has_result_place.is_above) in
+      let mapped =
+        this.is_valid.is_mapped ((entry_core this).register Rsp) (grind_qf only bounds) in
+---- becomes
+      let start = ap (λ (it : Range). it.start) this.host.has_stack in
+      let size = ap (λ (it : Range). it.size) this.host.has_stack in
+      let bounds : (this.host.setting.stack.start + 512 + this.plan.size ≤ frame_pointer this)
+          × (frame_pointer this ≤ arguments_top)
+          × (arguments_top ≤ end_of this.host.setting.stack) =
+        (omega only (start, this.has_room, passed.has_reserve), omega,
+          omega only passed.has_result_place.is_above) in
+      let is_low : arguments_top < 2 ^ 47 = omega only (bounds, start, size) in
+==== 
+    thread = omega only this.is_entry.is_call.passes.has_thread_pointer;
+---- becomes
+    thread = omega only;
+==== 
+from RattleLanguage.Bytes use end_of
+
+---- becomes
+from RattleLanguage.Bytes use Range, end_of
+
+==== 
+          → address < frame_pointer this + 16
+          → new address ≡ bytes address)
+      → IsLaidOut
+---- becomes
+          → address < frame_pointer this
+          → new address ≡ bytes address)
+      → IsLaidOut
+==== 
+        has_return_address =
+            same_load 8 _ new bytes (λ a low high. same a (omega only low) (omega only high))
+            ∙ frame.has_return_address;
+        saves_rbp =
+            same_load 8 _ new bytes (λ a low high. same a (omega only low) (omega only high))
+            ∙ frame.saves_rbp;
+        has_image =
+            same_load 8 _ new bytes
+              (λ a low high. same a (omega only (low, is_deep)) (omega only (high, is_deep)))
+            ∙ frame.has_image;
+---- becomes
+==== 
+        is_low = omega only (bounds, mapped);
+---- becomes
+        is_low = omega only (bounds, is_low);
+==== 
+    Activation, Described, HasValue, Heap, IsFrame, IsLaidOut, Scope, encoding_in, entry_core,
+---- becomes
+    Activation, Described, HasValue, Heap, IsFrame, IsLaidOut, Scope, encoding_in,
+==== The temporaries are in the frame, so what is readable has to be beside them.
+      pub frame_is_readable :
+          stack_pointer this ≤ start
+---- becomes
+      pub frame_is_readable :
+          (start + count + first_home ≤ frame_pointer this)
+            ⊎ (frame_pointer this ≤ start + temporaries_depth)
+==== 
+      frame_is_readable above is_ours a low high =
+          let is_hidden : is_private this.host.setting h.memory a ≡ true =
+            rw same_memory (is_unreachable a (is_ours a low high)) in
+          let is_not : is_temporary this a ≡ false =
+            grind_qf only (above, low, (is_ordered this).has_reserve) in
+---- becomes
+      frame_is_readable beside is_ours a low high =
+          let order = is_ordered this in
+          let is_hidden : is_private this.host.setting h.memory a ≡ true =
+            rw same_memory (is_unreachable a (is_ours a low high)) in
+          let is_not : is_temporary this a ≡ false =
+            grind_qf only (beside, low, high, order.has_plan, order.has_frame) in
+==== 
+      pub frame_is_writable :
+          stack_pointer this ≤ start
+---- becomes
+      pub frame_is_writable :
+          (start + count + first_home ≤ frame_pointer this)
+            ⊎ (frame_pointer this ≤ start + temporaries_depth)
+==== 
+      frame_is_writable above aside is_ours a low high =
+          let is_hidden : is_private this.host.setting h.memory a ≡ true =
+            rw same_memory (is_unreachable a (is_ours a low high)) in
+          let is_not : is_temporary this a ≡ false =
+            grind_qf only (above, low, (is_ordered this).has_reserve) in
+---- becomes
+      frame_is_writable beside aside is_ours a low high =
+          let order = is_ordered this in
+          let is_hidden : is_private this.host.setting h.memory a ≡ true =
+            rw same_memory (is_unreachable a (is_ours a low high)) in
+          let is_not : is_temporary this a ≡ false =
+            grind_qf only (beside, low, high, order.has_plan, order.has_frame) in
+==== 
+          let order = is_ordered this in
+          frame_is_readable h same_memory _ _
+            (omega only (facts.is_inside, order.has_frame, order.has_plan))
+---- becomes
+          frame_is_readable h same_memory _ _ (inl (omega only facts.is_inside))
+==== 
+          let order = is_ordered this in
+          frame_is_writable h same_memory _ _
+            (omega only (facts.is_inside, order.has_frame, order.has_plan))
+---- becomes
+          frame_is_writable h same_memory _ _ (inl (omega only facts.is_inside))
+==== 
+from Solana.Frames use Home, first_home, result_depth
+---- becomes
+from Solana.Frames use Home, first_home, result_depth, temporaries_depth

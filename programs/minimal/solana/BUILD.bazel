@@ -1,0 +1,26 @@
+load("@rattle//bazel:proofs.bzl", "rattle_logic")
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_logic(
+    name = "logic",
+    # each after those that it uses
+    libraries = {
+        "//kernel/model": "lendhouse",
+        "//solana/accounts/model": "solana",
+        "//programs/minimal/model": "minimal",
+    },
+)
+
+# The lending circle, as a program for Solana. solana/prove.sh makes the program and its proof.
+rattle_binary(
+    name = "minimal_solana",
+    const_eval = True,
+    logic = ":logic",
+    deps = [
+        "//programs/minimal",
+        "//solana/accounts",
+        "//solana/heapless",
+        "//solana/onchain",
+        "@rattle//library/std",
+    ],
+)

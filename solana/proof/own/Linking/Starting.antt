@@ -1,0 +1,240 @@
+-- Parts of this are Rattle's, from its bootstrap/proof/src/Theorem/Backed.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- The program's first instructions call `main`, and from there on its functions' own proofs hold.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.assembler.specs.Loaded use HasText
+from Rattle.assembler.specs.Machine use wrap
+from RattleDenotation.Operations use call
+from RattleFunction.Agreement use Agree, lies_on, own_part
+from RattleFunction.Frames use call_frame
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use function, program_in
+from RattleInstances.Program use enter
+from RattleLanguage.Bytes use range
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use FunctionId, StaticId, Ty, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use BlockId
+from RattleLemmas.Lists use flat_map
+from RattleMemory.Memory use Block, is_stack
+from RattleMini.Item use function_item
+from RattleMini.Program use main_callee
+from RattleMini.Source use Source
+from RattleMiniProof.Functions use simulates
+from RattleMiniProof.Host use Describes, Host, runner_of
+from RattleMiniProof.Linking.Beginning use agrees, at_first, none_is_own
+from RattleMiniProof.Linking.Hosted use has_function, host, in_memory
+from RattleMiniProof.Linking.Pieces use IsLinked, Pieces, bytes_from, bytes_in
+from RattleMiniProof.Linking.Placed use program
+from RattleMiniProof.Machine.Placed use At, first_of, has_size, past, rest_of
+from RattleMiniProof.Sequential.Function use CallSite, Implements, IsEntry, routine_of
+from RattleMiniProof.Sequential.Simulation use IsAt, Reaches, State, arrives
+from RattleMiniProof.Solana.Calling use step_call
+from RattleMiniProof.Solana.Instructions use step_number
+from RattleMiniProof.Solana.Running use From, Goal, Linked, Registers, Runner, World, core_of, state_of, the_processor
+from RattleTrees.Tree use pure
+from Solana.Control use compiled
+from Solana.Linker use Layout, code_start, image_start, places, start
+use Solana.Isa as I
+from SolanaMachine.Loading use Program, text_of
+from SolanaMachine.Loading use Starts
+from SolanaMachine.Machine use Core, Saved, entered, set_register
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_or, get_or-append, length, length-append
+from native.Bool use ltb
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (source : Source) (ids : List StaticId) (layout : Layout) (pieces : Pieces)
+    (linked : IsLinked source ids layout pieces)
+    (is_for_x86 : source.declarations.target ≡ x86_64) where
+  abbrev pub the_program : Program
+  the_program = program source ids layout pieces linked
+
+  abbrev pub text : Linked
+  text = in_memory source ids layout pieces linked is_for_x86
+
+  abbrev the_host : Host text
+  the_host = host source ids layout pieces linked is_for_x86
+
+  abbrev pub the_runner : Runner text
+  the_runner = runner_of the_host
+
+  -- ---- The first instructions
+
+  start_is_there : At text.text linked.start_code code_start
+  start_is_there =
+      let first = flat_map bytes_in pieces.start in
+      let later = bytes_from pieces.functions in
+      let size : length first ≡ 48 =
+        ap length linked.start_bytes ∙ has_size linked.start_code linked.start_is_valid ∙ linked.start_size in
+      record {
+        is_valid = linked.start_is_valid;
+        has_text = subst (HasText text.text code_start) linked.start_bytes (record {
+          in_user_space = omega only size;
+          byte = λ i inside.
+              let is_high : ltb (code_start + i) code_start ≡ false = grind_qf only in
+              let index : code_start + i - code_start ≡ i = omega in
+              rw (is_high, index) (
+                get_elem?-eq-get_or the_program.code 0 {n = i} (omega only (inside, length-append first later))
+                ∙ ap some (get_or-append first later 0 i inside));
+        });
+      }
+
+  abbrev pub frame : ℕ
+  frame = 0x2_0003_fff0
+
+  pub record IsStarted : Type 0 where
+    pub offset : ℕ
+    pub is_placed : places layout (function_item (main_callee source)) ≡ some offset
+    pub code :
+        At text.text
+          (I.concat [ I.load_number 9 frame, I.load_number 8 (image_start + offset), I.call_reg 8, I.leave ])
+          code_start
+
+  is_started : IsStarted
+  unfolding start
+  is_started =
+      let (offset, placed, more) =
+        bind_found (places layout (function_item (main_callee source))) _ linked.has_start in
+      let (_, same) = only_if_found _ _ more in
+      record {
+        offset = offset;
+        is_placed = placed;
+        code = subst (λ code. At text.text code code_start) (sym same) start_is_there;
+      }
+
+  -- ---- The call of `main`
+
+  abbrev pub main_site : CallSite
+  main_site = record {
+    callee = main_callee source;
+    arguments = [];
+    result_type = scalar (Ty.int u8);
+    way = 1;
+    callers = [ pure ];
+  }
+
+  abbrev pub Now : Type 0
+  Now = State (the_processor the_runner)
+
+  mod _ (first : Core) (starts : Starts the_program first) where
+    -- As MIR's machine has entered `main`, before the code has run
+    abbrev pub world : World the_runner
+    world = record {
+      thread =
+          resumed (enter (program_in the_runner.setting) (call (main_callee source) [] (scalar (Ty.int u8))))
+            [ pure ];
+      memory = (at_first source ids layout pieces linked is_for_x86).memory;
+      frames = [ call_frame ];
+      touched = [];
+      tables = tt;
+    }
+
+    pub record HasBegun (now : Now) : Type 0 where
+      pub is_entry : IsEntry (the_processor the_runner) the_runner.setting main_site now
+      pub last : Saved
+      pub is_called : now.cpu.registers.calls ≡ [ last ]
+      pub leaves : At text.text I.leave last.back
+
+    abbrev goal : Goal the_runner
+    goal = record { Holds = HasBegun; steps = 0; instructions = 0 }
+
+    is_free : (top size : ℕ) (id : BlockId) (block : Block)
+        → own_part the_runner.setting world.memory id ≡ some block
+        → lies_on (range top size) block.addresses ≡ true
+    is_free top size id block found =
+        let (own, there, more) = bind_found (get_elem? world.memory id) _ found in
+        let none : is_stack own.kind ≡ false =
+          none_is_own source ids layout pieces linked is_for_x86 first starts id own there in
+        let some_is = (only_if_found _ _ more).0 in
+        let is_one : is_stack own.kind ≡ true = grind_qf only some_is in
+        absurd (false≢true (sym none ∙ is_one))
+
+    begins : (offset : ℕ) (last : Saved) (s : Core)
+        → places layout (function_item (main_callee source)) ≡ some offset
+        → s.register 9 ≡ frame
+        → s.calls ≡ [ last ]
+        → s.bytes ≡ first.bytes
+        → At text.text I.leave last.back
+        → From goal world (image_start + offset) s
+    unfolding host
+    begins offset last s placed pointer called same leaves = record {
+      reaches = λ registers steps instructions shows _.
+          let r9 : wrap (registers.register 9) ≡ frame = (λ i. shows.register i 9) ∙ pointer in
+          arrives (record {
+            is_entry = record {
+              has_entered = refl;
+              is_call = record {
+                is_at =
+                    the_host.entry (routine_of main_site) _ (image_start + offset) refl (offset, placed, refl)
+                    ∙ ap some (sym shows.is_at);
+                in_sync = subst⁻¹ (λ bytes. Agree (Describes image_start (places layout)) world.memory bytes) same
+                    (agrees source ids layout pieces linked is_for_x86 first starts);
+                passes = record {
+                  has_arguments = tt;
+                  has_result_place = record {
+                    is_above = omega only r9;
+                    each = λ address never. absurd (grind_qf only never);
+                  };
+                  has_reserve = omega only r9;
+                  is_aligned = omega only r9;
+                  was_called = (last, [], shows.calls ∙ called);
+                };
+                stack_is_free = is_free _ _;
+              };
+              has_frame = refl;
+            };
+            last = last;
+            is_called = shows.calls ∙ called;
+            leaves = leaves;
+          });
+    }
+
+    pub starts_main : From goal world code_start first
+    unfolding host
+    starts_main =
+        let it = is_started in
+        let is_low = the_host.places_fit _ _ it.is_placed in
+        let second = rest_of it.code in
+        let third = rest_of second in
+        let fourth = rest_of third in
+        let caller = set_register 8 (image_start + it.offset) (set_register 9 frame first) in
+        let last : Saved = record {
+          register = caller.register;
+          back =
+              past (I.call_reg 8)
+                (past (I.load_number 8 (image_start + it.offset)) (past (I.load_number 9 frame) code_start));
+        } in
+        step_number 9 frame (first_of it.code) omega omega (
+          step_number 8 (image_start + it.offset) (first_of second) omega (omega only is_low) (
+            step_call 8 (first_of third) omega
+              (the_host.is_aligned (routine_of main_site) _ it.offset refl it.is_placed)
+              (begins it.offset last _ it.is_placed refl (ap (λ calls. last ∷ calls) starts.no_calls) refl (
+                first_of fourth))))
+
+  pub implements : (f : FunctionId)
+      → Implements (the_processor the_runner) the_runner.setting f
+  unfolding host
+  implements _ site start _ is_entry =
+      let (offset, by_words, found) = was_entered site _ is_entry.is_call.is_at in
+      simulates the_host site start offset by_words found
+        (has_function source ids layout pieces linked is_for_x86 site.callee offset found) is_entry
+    where
+      was_entered : (site : CallSite) (address : ℕ)
+          → the_runner.setting.image.entry (routine_of site) ≡ some address
+          → (offset : ℕ) × (site.way ≡ 1) × (places layout (function_item site.callee) ≡ some offset)
+      was_entered site address = by_way site.way
+        where
+          by_way : (way : ℕ)
+              → the_runner.setting.image.entry (function site.callee site.result_type way) ≡ some address
+              → (offset : ℕ) × (way ≡ 1) × (places layout (function_item site.callee) ≡ some offset)
+          by_way (suc zero) found =
+              let (offset, placed, _) = bind_found (places layout (function_item site.callee)) _ found in
+              (offset, refl, placed)
+          by_way zero never = absurd (cc only never)
+          by_way (suc (suc _)) never = absurd (cc only never)

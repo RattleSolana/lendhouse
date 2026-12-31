@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Lists what is in a file of MIR, for Rattle's `listing`, which writes only what it is asked for.
+rattle_binary(
+    name = "mir_ids",
+    proved = False,
+    deps = [
+        "@rattle//compiler/backend/codegen",
+        "@rattle//compiler/backend/object",
+        "@rattle//compiler/base",
+        "@rattle//compiler/encoding",
+        "@rattle//compiler/limits",
+        "@rattle//library/std",
+    ],
+)

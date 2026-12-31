@@ -1,0 +1,78 @@
+-- What `stamp` does: every call that it makes, in order.
+--
+-- That Solana puts the clock where `ask` says, and that its last 8 bytes are the time, isn't proved: it is how Solana
+-- describes this call. The same goes for the layout of the input.
+
+from Prim.Native.Nat use ℕ
+pub from Rattle.std.specs.System.Io use Own, all_calls
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use request
+from RattleIntegers.Integer use pos
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, get_or
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- Solana's input, and the place for the clock
+abbrev pub INPUT : ℕ
+INPUT = 0x400000000
+
+abbrev pub CLOCK : ℕ
+CLOCK = 0x300000028
+
+abbrev pub at : ℕ → List ℕ → ℕ
+at index bytes = elim (get_elem? bytes index) [ some it ↦ it | none ↦ 0 ]
+
+-- Solana's input starts with the number of accounts (8). Then the first one has whether it repeats an earlier
+-- one (1, and 255 for no), whether it signs (1), can be written (1) and runs (1), a gap (4), its key (32), its
+-- owner (32), its lamports (8) and the length of its data (8), of which this looks at the lowest byte.
+abbrev pub may_stamp : (head : List ℕ) → Bool
+may_stamp head =
+    not (eqb (at 0 head) 0) && (eqb (at 8 head) 255 && (not (eqb (at 10 head) 0) && leb 8 (at 88 head)))
+
+-- The words of the call: where the clock goes, and four that it doesn't have
+abbrev pub ask : List ℕ
+ask = [
+    0x28, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0
+  ]
+
+abbrev pub ReadsInput : Exchange → Type 0
+ReadsInput call = call.request ≡ request "pread64" [ 0, 96, INPUT ] []
+
+abbrev pub AsksForClock : Exchange → Type 0
+AsksForClock call = call.request ≡ request "write" [ 3580583913, 40 ] [ ask ]
+
+abbrev pub ReadsClock : Exchange → Type 0
+ReadsClock call = call.request ≡ request "pread64" [ 0, 40, CLOCK ] []
+
+-- What a call gave
+abbrev pub got : Exchange → List ℕ
+got call = get_or call.received 0 []
+
+-- It writes the clock's last 8 bytes, which are the time, to the account's data.
+abbrev pub Stamps : (clock : Exchange) → Exchange → Type 0
+Stamps clock call = call.request ≡ request "pwrite64" [ 0, 8, 0x400000060 ] [ drop 32 (got clock) ]
+
+-- It asks for the clock only if there is an account that it may write.
+abbrev pub Allows : Exchange → Type 0
+Allows call = may_stamp (got call) ≡ true
+
+abbrev pub Stamping : List Exchange → Type 0
+Stamping [] = Unit {0}
+Stamping [ first ] = ReadsInput first
+Stamping [ first, second ] = ReadsInput first × Allows first × AsksForClock second
+Stamping [ first, second, third ] = ReadsInput first × Allows first × AsksForClock second × ReadsClock third
+Stamping [ first, second, third, fourth ] =
+    ReadsInput first × Allows first × AsksForClock second × ReadsClock third × Stamps third fourth
+Stamping _ = ⊥
+
+-- Only a status of 0 lets Solana keep what was written, and then all of it was done.
+abbrev pub AllDone : List Exchange → Type 0
+AllDone [ _, _, _, fourth ] = fourth.result ≡ pos 8
+AllDone _ = ⊥
+
+abbrev pub Exits : (status : ℕ) → List Exchange → Type 0
+Exits status calls = status ≡ 0 → AllDone calls

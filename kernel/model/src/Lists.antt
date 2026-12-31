@@ -1,0 +1,147 @@
+-- Places in lists
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from native.List use get_elem?, length, set
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌≡◌
+
+pub some_injective : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+some_injective h = grind_qf
+
+pub get_append : {A : Type 0} (xs : List A) (y : A) (i : ℕ) (a : A)
+    → get_elem? (xs ++ [ y ]) i ≡ some a
+    → (get_elem? xs i ≡ some a) ⊎ ((i ≡ length xs) × (y ≡ a))
+get_append [] y zero a h = inr (refl, grind_qf h)
+get_append [] y (suc i) a h = absurd grind
+get_append (x ∷ xs) y zero a h = inl h
+get_append (x ∷ xs) y (suc i) a h = elim (get_append xs y i a h) [
+  | inl g ↦ inl g
+  | inr g ↦ inr (ap suc g.0, g.1)
+]
+
+pub get_left : {A : Type 0} (xs : List A) (y : A) (i : ℕ) (a : A)
+    → get_elem? xs i ≡ some a
+    → get_elem? (xs ++ [ y ]) i ≡ some a
+get_left [] y i a h = absurd grind
+get_left (x ∷ xs) y zero a h = h
+get_left (x ∷ xs) y (suc i) a h = get_left xs y i a h
+
+pub get_last : {A : Type 0} (xs : List A) (y : A) → get_elem? (xs ++ [ y ]) (length xs) ≡ some y
+get_last [] y = refl
+get_last (x ∷ xs) y = get_last xs y
+
+pub get_inside : {A : Type 0} (xs : List A) (i : ℕ) (a : A) → get_elem? xs i ≡ some a → i < length xs
+get_inside [] i a h = absurd grind
+get_inside (x ∷ xs) zero a h = omega
+get_inside (x ∷ xs) (suc i) a h = omega (get_inside xs i a h)
+
+pub get_there : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (a : A) × (get_elem? xs i ≡ some a)
+get_there [] i h = absurd (omega h)
+get_there (x ∷ xs) zero h = (x, refl)
+get_there (x ∷ xs) (suc i) h = get_there xs i (omega h)
+
+pub map_last : {A B : Type 0} (f : A → B) (xs : List A) (y : A) → map f (xs ++ [ y ]) ≡ map f xs ++ [ f y ]
+map_last f [] y = refl
+map_last f (x ∷ xs) y = ap (λ l. f x ∷ l) (map_last f xs y)
+
+pub get_set : {A : Type 0} (xs : List A) (i j : ℕ) (a x : A)
+    → get_elem? (set xs i a) j ≡ some x
+    → ((j ≡ i) × (x ≡ a)) ⊎ ((j ≡ i → ⊥) × (get_elem? xs j ≡ some x))
+get_set [] i j a x h = absurd grind
+get_set (y ∷ xs) zero zero a x h = inl (refl, sym (some_injective h))
+get_set (y ∷ xs) zero (suc j) a x h = inr (grind, h)
+get_set (y ∷ xs) (suc i) zero a x h = inr (grind, h)
+get_set (y ∷ xs) (suc i) (suc j) a x h = elim (get_set xs i j a x h) [
+  | inl (same, is) ↦ inl (ap suc same, is)
+  | inr (other, is) ↦ inr (λ same. other grind, is)
+]
+
+pub get_set_other : {A : Type 0} (xs : List A) (i j : ℕ) (a : A)
+    → (j ≡ i → ⊥)
+    → get_elem? (set xs i a) j ≡ get_elem? xs j
+get_set_other [] i j a other = refl
+get_set_other (y ∷ xs) zero zero a other = absurd (other refl)
+get_set_other (y ∷ xs) zero (suc j) a other = refl
+get_set_other (y ∷ xs) (suc i) zero a other = refl
+get_set_other (y ∷ xs) (suc i) (suc j) a other = get_set_other xs i j a (λ e. other (ap suc e))
+
+pub map_back : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (b : B)
+    → get_elem? (map f xs) i ≡ some b
+    → (a : A) × (get_elem? xs i ≡ some a) × (f a ≡ b)
+map_back f [] i b h = absurd grind
+map_back f (x ∷ xs) zero b h = (x, refl, some_injective h)
+map_back f (x ∷ xs) (suc i) b h = map_back f xs i b h
+
+pub map_there : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (a : A)
+    → get_elem? xs i ≡ some a
+    → get_elem? (map f xs) i ≡ some (f a)
+map_there f [] i a h = absurd grind
+map_there f (x ∷ xs) zero a h = rw (some_injective h) refl
+map_there f (x ∷ xs) (suc i) a h = map_there f xs i a h
+
+-- A loop that replaces the elements of `old` one by one by those of `new` has this after `i` turns.
+abbrev pub replaced : {A : Type 0} → List A → List A → ℕ → List A
+replaced new old zero = old
+replaced [] old (suc i) = []
+replaced (x ∷ xs) [] (suc i) = []
+replaced (x ∷ xs) (y ∷ ys) (suc i) = x ∷ replaced xs ys i
+
+pub replaced_here : {A : Type 0} (new old : List A) (i : ℕ) (x : A)
+    → length new ≡ length old
+    → get_elem? old i ≡ some x
+    → get_elem? (replaced new old i) i ≡ some x
+replaced_here new old zero x same h = h
+replaced_here [] [] (suc i) x same h = absurd grind
+replaced_here [] (y ∷ ys) (suc i) x same h = absurd grind
+replaced_here (a ∷ bs) [] (suc i) x same h = absurd grind
+replaced_here (a ∷ bs) (y ∷ ys) (suc i) x same h = grind_qf (replaced_here bs ys i x (omega same) grind)
+
+pub replaced_next : {A : Type 0} (new old : List A) (i : ℕ) (x : A)
+    → length new ≡ length old
+    → get_elem? new i ≡ some x
+    → set (replaced new old i) i x ≡ replaced new old (suc i)
+replaced_next [] old i x same h = absurd grind
+replaced_next (a ∷ bs) [] i x same h = absurd grind
+replaced_next (a ∷ bs) (y ∷ ys) zero x same h = grind
+replaced_next (a ∷ bs) (y ∷ ys) (suc i) x same h = grind_qf (replaced_next bs ys i x (omega same) grind)
+
+-- Where the loop leaves an element, for it is right already
+pub replaced_skip : {A : Type 0} (new old : List A) (i : ℕ)
+    → length new ≡ length old
+    → i < length old
+    → get_elem? new i ≡ get_elem? old i
+    → replaced new old i ≡ replaced new old (suc i)
+replaced_skip [] [] i same less h = absurd grind
+replaced_skip [] (y ∷ ys) i same less h = absurd grind
+replaced_skip (a ∷ bs) [] i same less h = absurd grind
+replaced_skip (a ∷ bs) (y ∷ ys) zero same less h = grind
+replaced_skip (a ∷ bs) (y ∷ ys) (suc i) same less h =
+    ap (λ zs. a ∷ zs) (replaced_skip bs ys i (omega same) grind grind)
+
+pub replaced_done : {A : Type 0} (new old : List A) (i : ℕ)
+    → length new ≡ length old
+    → length old ≤ i
+    → replaced new old i ≡ new
+replaced_done [] [] zero same le = refl
+replaced_done [] [] (suc i) same le = refl
+replaced_done [] (y ∷ ys) i same le = absurd grind
+replaced_done (a ∷ bs) [] i same le = absurd grind
+replaced_done (a ∷ bs) (y ∷ ys) zero same le = absurd grind
+replaced_done (a ∷ bs) (y ∷ ys) (suc i) same le = ap (λ zs. a ∷ zs) (replaced_done bs ys i (omega same) grind)
+
+pub replaced_back : {A : Type 0} (new old : List A) (i : ℕ) (x : A)
+    → length new ≡ length old
+    → get_elem? (replaced new old i) i ≡ some x
+    → get_elem? old i ≡ some x
+replaced_back new old zero x same h = h
+replaced_back [] old (suc i) x same h = absurd grind
+replaced_back (a ∷ bs) [] (suc i) x same h = absurd grind
+replaced_back (a ∷ bs) (y ∷ ys) (suc i) x same h = replaced_back bs ys i x (omega same) h
+
+pub get_map : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (b : B)
+    → get_elem? (map f xs) i ≡ some b
+    → (x : A) × (get_elem? xs i ≡ some x) × (f x ≡ b)
+get_map f [] i b h = absurd grind
+get_map f (y ∷ ys) zero b h = (y, refl, some_injective h)
+get_map f (y ∷ ys) (suc i) b h = get_map f ys i b h

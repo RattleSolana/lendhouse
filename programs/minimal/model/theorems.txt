@@ -1,0 +1,13 @@
+# The theorems about the lending circle, a program around the kernel. `C` is for the kernel's contract, which it
+# keeps, `T` for its tokens and accounts, and `S` for what a transaction of Solana needs of it.
+# tools/theorems.py pins the statements in pins.sha256 of this package.
+C minimal.Calls.turn_calls
+C minimal.Faithful.circle_faithful
+C minimal.Faithful.every_circle
+C minimal.Faithful.circle_kept
+T minimal.Tokens.turn_counted
+T minimal.Signing.circle_stands
+T minimal.Signing.circles_apart
+S minimal.Signing.fills
+S minimal.Signing.once
+S minimal.Signing.fair

@@ -1,0 +1,84 @@
+-- What is known of the calls so far, after each of them
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use Appends, AreFilled, Gave, request
+from Rattle.stamp.specs use
+    Allows, AllDone, AsksForClock, INPUT, CLOCK, ReadsClock, ReadsInput, Stamping, Stamps, ask, got, may_stamp
+from RattleIntegers.Integer use pos, ℤ
+from RattleLinuxSignatures.Signatures use named
+from RattleSpecs.SystemCalls use IsAnswer
+from native.List use drop, get_or, length, length-drop, take, take_of_length-le
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A buffer that was filled to its end is what the call gave.
+filled : (given new : List ℕ) (count : ℕ)
+    → take (length given) new ≡ given
+    → count ≤ length given
+    → length new ≡ count
+    → given ≡ new
+filled given new count starts enough full = sym starts ∙ take_of_length-le new (omega only (enough, full))
+
+pub record Read (address size : ℕ) (new : List ℕ) (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_read : call.request ≡ request "pread64" [ 0, size, address ] []
+  pub gave : got call ≡ new
+  pub is_next : before ++ [ call ] ≡ after
+
+pub was_read : {address size : ℕ} {old new : List ℕ} {before after : List Exchange} {result : ℤ}
+    → (it : Appends (request "pread64" [ 0, size, address ] []) before after) × Gave it.call [ (old, new) ] result
+    → result ≡ pos size
+    → length new ≡ size
+    → Read address size new before after
+was_read {size = size} {new = new} (it, (same, ((_, starts), _))) all full =
+    let answer = subst (IsAnswer (named "pread64") it.call) (sym same ∙ all) it.is_call.1 in
+    record {
+      call = it.call;
+      is_read = it.is_call.0;
+      gave = filled (got it.call) new size starts answer.0 full;
+      is_next = it.is_next;
+    }
+
+pub whole : {time clock : List ℕ} → time ≡ drop 32 clock → length clock ≡ 40 → length time ≡ 8
+whole {clock = clock} is_time full = ap length is_time ∙ length-drop 32 clock ∙ ap (λ size. size - 32) full
+
+mod _ {head : List ℕ} {one : List Exchange} (first : Read INPUT 96 head [] one) (may : may_stamp head ≡ true) where
+  allowed : Allows first.call
+  allowed = ap may_stamp first.gave ∙ may
+
+  pub may_ask : (now : List Exchange) → Appends (request "write" [ 3580583913, 40 ] [ ask ]) one now → Stamping now
+  may_ask now it =
+      subst Stamping (ap (λ (calls : List Exchange). calls ++ [ it.call ]) first.is_next ∙ it.is_next)
+        (first.is_read, allowed, it.is_call.0)
+
+  mod _ {two : List Exchange} (second : Appends (request "write" [ 3580583913, 40 ] [ ask ]) one two) where
+    are_two : [ first.call, second.call ] ≡ two
+    are_two = ap (λ (calls : List Exchange). calls ++ [ second.call ]) first.is_next ∙ second.is_next
+
+    pub may_read : (now : List Exchange)
+        → Appends (request "pread64" [ 0, 40, CLOCK ] []) two now
+        → Stamping now
+    may_read now it =
+        subst Stamping (ap (λ (calls : List Exchange). calls ++ [ it.call ]) are_two ∙ it.is_next)
+          (first.is_read, allowed, second.is_call.0, it.is_call.0)
+
+    mod _ {clock time : List ℕ} {three : List Exchange} (third : Read CLOCK 40 clock two three)
+        (is_time : time ≡ drop 32 clock) (is_whole : length time ≡ 8) where
+      are_three : [ first.call, second.call, third.call ] ≡ three
+      are_three = ap (λ (calls : List Exchange). calls ++ [ third.call ]) are_two ∙ third.is_next
+
+      pub may_write : (now : List Exchange)
+          → Appends (request "pwrite64" [ 0, length time, 0x400000060 ] [ time ]) three now
+          → Stamping now
+      may_write now it =
+          subst Stamping (ap (λ (calls : List Exchange). calls ++ [ it.call ]) are_three ∙ it.is_next)
+            (first.is_read, allowed, second.is_call.0, third.is_read,
+              it.is_call.0 ∙ λ i. request "pwrite64" [ 0, is_whole i, 0x400000060 ] [ (is_time ∙ ap (drop 32) (sym third.gave)) i ])
+
+      pub all_done : {four : List Exchange} {result : ℤ}
+          → (it : Appends (request "pwrite64" [ 0, length time, 0x400000060 ] [ time ]) three four) × Gave it.call [] result
+          → result ≡ pos 8
+          → AllDone four
+      all_done (it, (same, _)) all =
+          subst AllDone (ap (λ (calls : List Exchange). calls ++ [ it.call ]) are_three ∙ it.is_next) (sym same ∙ all)

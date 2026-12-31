@@ -1,0 +1,308 @@
+-- Each operator's code computes it.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8
+from Rattle.assembler.specs.Loaded use sign_extend
+from Rattle.assembler.specs.Machine use bit, flip_sign, invert, is_negative, signed_shr, wrap
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleMini.Code use Code, invalid, nothing, size_of, ◌++◌
+from RattleMini.Words use
+    Binary, Unary, Word, add, and, divide, is_below, is_equal, is_less, multiply, multiply_high,
+    number, or, remainder, shift_left, shift_right, shift_right_signed, sign_extend_from, subtract,
+    xor, zero_extend
+from RattleMiniProof.Machine.Meaning use CanApply, apply, apply_unary
+from RattleMiniProof.Machine.Placed use 
+    At, first_of, moved_to, not_invalid, past, past-join, rest_of, size_of-join, size_of-nothing
+from RattleMiniProof.Solana.Instructions use
+    IsReg, alu_of, jump_size_is, operand_of, plain_size, step_alu, step_alu_reg, step_if, step_jump, step_mov32, test_for
+from RattleMiniProof.Solana.Running use From, Goal, Linked, Runner, World, same_address, same_core
+from RattleMiniProof.Solana.Station use has_set, keeps, set_twice
+use Solana.Isa as I
+from Solana.Isa use Reg
+from Solana.Evaluate use
+    direct, displacement, on_registers, plain, set_if, shifts, small_number, test_of, unary_code,
+    with_number
+use SolanaMachine.Machine as M
+from SolanaMachine.Machine use Core, alu_word, is_division, set_register
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Small numbers
+
+pub is_small_number :
+    (word : Word) (n : ℕ) → small_number word ≡ some n → (word ≡ number n) × (n < 2 ^ 31)
+unfolding small_number
+is_small_number (number m) n found =
+    let (small, same) = only_if_found (ltb m (2 ^ 31)) _ found in
+    let is : m ≡ n = same in
+    (ap number is, grind_qf only (small, is))
+is_small_number _ _ found = absurd (cc only found)
+
+pub is_displacement : (op : Binary) (b : Word) (n : ℕ)
+    → displacement op b ≡ some n
+    → (op ≡ add) × (b ≡ number n) × (n < 2 ^ 15)
+unfolding displacement
+is_displacement add b n found =
+    let (m, is_number, last) = bind_found (small_number b) _ found in
+    let (small, same) = only_if_found (ltb m (2 ^ 15)) _ last in
+    let is : m ≡ n = same in
+    (refl, (is_small_number b m is_number).0 ∙ ap number is, grind_qf only (small, is))
+is_displacement _ _ _ found = absurd (cc only found)
+
+-- ---- Operators that are one instruction
+
+plain_is : (op : Binary) (it : I.Op) (a b : ℕ)
+    → plain op ≡ some it
+    → (alu_word (alu_of it) a b ≡ apply op a b) × (is_division (alu_of it) ≡ false)
+unfolding plain
+plain_is add _ _ _ found = rw (← some-injective _ _ found) (refl, refl)
+plain_is subtract _ _ _ found = rw (← some-injective _ _ found) (refl, refl)
+plain_is multiply _ _ _ found = rw (← some-injective _ _ found) (refl, refl)
+plain_is and _ _ _ found = rw (← some-injective _ _ found) (refl, refl)
+plain_is or _ _ _ found = rw (← some-injective _ _ found) (refl, refl)
+plain_is xor _ _ _ found = rw (← some-injective _ _ found) (refl, refl)
+plain_is shift_left _ _ _ found = rw (← some-injective _ _ found) (refl, refl)
+plain_is shift_right _ _ _ found = rw (← some-injective _ _ found) (refl, refl)
+plain_is shift_right_signed _ _ _ found = rw (← some-injective _ _ found) (refl, refl)
+plain_is _ _ _ _ found = absurd (cc only found)
+
+-- The first test holds if the result isn't zero, and the second one if it is.
+pub test_is_right : (op : Binary) (it : I.Test × I.Test) (a b : ℕ)
+    → test_of op ≡ some it
+    → (apply op a b ≡ bit (M.holds (test_for it.0) a b))
+      × (M.holds (test_for it.1) a b ≡ eqb (apply op a b) 0)
+unfolding test_of
+test_is_right is_equal _ a b found = rw (← some-injective _ _ found) (refl, grind_qf)
+test_is_right is_below _ a b found = rw (← some-injective _ _ found) (refl, grind_qf)
+test_is_right is_less _ a b found = rw (← some-injective _ _ found) (refl, grind_qf)
+test_is_right _ _ _ _ found = absurd (cc only found)
+
+-- ---- Extending
+
+-- Shifting to the top and back keeps the low bits, and copies the highest of them.
+extends : (n : ℕ)
+    → (signed_shr (wrap (n * 2 ^ 56)) 56 ≡ sign_extend 8 n)
+      × (signed_shr (wrap (n * 2 ^ 48)) 48 ≡ sign_extend 16 n)
+      × (signed_shr (wrap (n * 2 ^ 32)) 32 ≡ sign_extend 32 n)
+unfolding signed_shr sign_extend
+extends n = (grind_qf only, grind_qf only, grind_qf only)
+
+is_word_already : (n : ℕ) → n < 2 ^ 64 → sign_extend 64 n ≡ n
+unfolding sign_extend
+is_word_already _ small = grind_qf only small
+
+the_same : (r other : ℕ) (s : Core) → cond (eqb other r) (s.register r) (s.register other) ≡ s.register other
+the_same r other s =
+    by_test (eqb other r)
+      (λ is. rw is (ap s.register (grind_qf only is)))
+      λ is. rw is refl
+
+set_same : (r : ℕ) (s : Core) → set_register r (s.register r) s ≡ s
+set_same r s i = record s { register = λ other. the_same r other s i }
+
+-- ---- Running them
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) {w : World runner} {pc : ℕ}
+    (s : Core) where
+  -- The code only sets the register.
+  abbrev pub SetsTo : Code → (r n : ℕ) → Type 0
+  SetsTo code r n =
+      At linked.text code pc → From goal w (past code pc) (set_register r n s) → From goal w pc s
+
+  -- Two of these in a row, on one register
+  sets_twice : (first second : Code) (r m n : ℕ)
+      → At linked.text (first ++ second) pc
+      → (From goal w (past first pc) (set_register r m s) → From goal w pc s)
+      → (From goal w (past second (past first pc)) (set_register r n (set_register r m s))
+          → From goal w (past first pc) (set_register r m s))
+      → From goal w (past (first ++ second) pc) (set_register r n s)
+      → From goal w pc s
+  sets_twice first second r m n _ one two rest =
+      one (two (same_core (sym (set_twice r m n s)) (same_address (past-join first second pc) rest)))
+
+  set_if_runs : (test : I.Test) (r : Reg) (b : I.Operand)
+      → r < 16
+      → IsReg b
+      → SetsTo (set_if test r b) r (bit (M.holds (test_for test) (s.register r) (operand_of b s)))
+  unfolding set_if
+  set_if_runs test r b small fits at rest =
+      let j = I.jump_if test r b (2 * I.jump_size) in
+      let zero_it = I.alu I.mov r 0 in
+      let over = I.jump I.jump_size in
+      let one_it = I.alu I.mov r 1 in
+      let one = rest_of at in
+      let two = rest_of one in
+      let three = rest_of two in
+      let sizes : size_of (set_if test r b)
+          ≡ size_of j + size_of zero_it + size_of over + size_of one_it =
+        omega only (size_of-join j (zero_it ++ (over ++ one_it)),
+          size_of-join zero_it (over ++ one_it), size_of-join over one_it) in
+      let known : (size_of zero_it ≡ 8) × (size_of over ≡ 8) × (size_of one_it ≡ 8) =
+        (plain_size I.mov r 0 (first_of one), jump_size_is I.jump_size (first_of two),
+          plain_size I.mov r 1 three) in
+      step_if test r b (2 * I.jump_size) (past over (past zero_it (past j pc))) (first_of at)
+        (small, fits) (omega only known)
+        (λ holds.
+          step_alu I.mov r 1 three small refl
+            (same_address (omega only sizes) (rw holds at rest)))
+        λ fails.
+          step_alu I.mov r 0 (first_of one) small refl (
+            step_jump I.jump_size (past (set_if test r b) pc) (first_of two)
+              (omega only (known, sizes)) (rw fails at rest))
+
+  shifts_run : (way : I.Op) (r bits n : ℕ)
+      → r < 16
+      → bits < 2 ^ 31
+      → is_division (alu_of way) ≡ false
+      → alu_word (alu_of way) (wrap (s.register r * 2 ^ (bits % 64))) bits ≡ n
+      → SetsTo (shifts way r bits) r n
+  shifts_run way r bits n small _ plain is at rest =
+      let first = wrap (s.register r * 2 ^ (bits % 64)) in
+      sets_twice _ _ r first n at (step_alu I.lsh r bits (first_of at) small refl)
+        (λ later. step_alu way r bits (rest_of at) small (rw plain refl)
+          (same_core
+            (ap (λ m. set_register r m (set_register r first s))
+              (sym is ∙ ap (λ m. alu_word (alu_of way) m bits) (sym (has_set r first s))))
+            later))
+        rest
+
+  leaves_it : (r n : ℕ) → s.register r ≡ n → SetsTo nothing r n
+  leaves_it r n same _ rest =
+      same_core (ap (λ m. set_register r m s) (sym same) ∙ set_same r s)
+        (same_address (omega only size_of-nothing) rest)
+
+  pub unary_runs : (op : Unary) (r : Reg)
+      → r < 16
+      → s.register r < 2 ^ 64
+      → SetsTo (unary_code op r) r (apply_unary op (s.register r))
+  unfolding unary_code
+  unary_runs (zero_extend Bits8) r small _ at rest =
+      step_alu I.and r 0xFF at small refl
+        (same_core (ap (λ n. set_register r n s) (sym (bit_and-two-pow-sub-one 8 _))) rest)
+  unary_runs (zero_extend Bits16) r small _ at rest =
+      step_alu I.and r 0xFFFF at small refl
+        (same_core (ap (λ n. set_register r n s) (sym (bit_and-two-pow-sub-one 16 _))) rest)
+  unary_runs (zero_extend Bits32) r small _ at rest = step_mov32 r r at (small, small) rest
+  unary_runs (zero_extend Bits64) r _ is_word at rest =
+      leaves_it r _ (omega only is_word) at rest
+  unary_runs (sign_extend_from Bits8) r small _ at rest =
+      shifts_run I.arsh r 56 _ small omega refl (extends (s.register r)).0 at rest
+  unary_runs (sign_extend_from Bits16) r small _ at rest =
+      shifts_run I.arsh r 48 _ small omega refl (extends (s.register r)).1 at rest
+  unary_runs (sign_extend_from Bits32) r small _ at rest =
+      shifts_run I.arsh r 32 _ small omega refl (extends (s.register r)).2 at rest
+  unary_runs (sign_extend_from Bits64) r _ is_word at rest =
+      leaves_it r _ (sym (is_word_already _ is_word)) at rest
+  unary_runs _ _ _ _ at _ = absurd (not_invalid at)
+
+  -- ---- With a number
+
+  abbrev Applies : Binary → (r n : ℕ) → Code → Type 0
+  Applies op r n code = SetsTo code r (apply op (s.register r) n)
+
+  as_said : (r m n : ℕ) → m ≡ n → From goal w pc (set_register r n s) → From goal w pc (set_register r m s)
+  as_said r _ _ same = same_core (ap (λ k. set_register r k s) (sym same))
+
+  twice : (n : ℕ) → n % 64 % 64 ≡ n % 64
+  twice _ = omega only
+
+  plainly : (op : Binary) (r n : ℕ) (code : Code)
+      → r < 16
+      → elim (plain op) [
+          | some it ↦ some (I.alu it r n)
+          | none ↦ bind (test_of op) λ it. some (set_if it.0 r (I.num n))
+        ] ≡ some code
+      → Applies op r n code
+  plainly op r n code small found = by_plain (plain op) refl
+    where
+      by_test_of : plain op ≡ none → Applies op r n code
+      by_test_of not_plain =
+          let (it, is_test, same) = bind_found (test_of op) _ (rw not_plain at found) in
+          let right = test_is_right op it (s.register r) n is_test in
+          subst (Applies op r n) (some-injective _ _ same) λ at rest.
+            set_if_runs it.0 r (I.num n) small tt at
+              (same_core (ap (λ k. set_register r k s) right.0) rest)
+
+      by_plain : (which : Option I.Op) → plain op ≡ which → Applies op r n code
+      by_plain (some it) is_plain =
+          let (same_word, not_division) = plain_is op it (s.register r) n is_plain in
+          subst (Applies op r n) (some-injective _ _ (rw is_plain at found)) λ at rest.
+            step_alu it r n at small (rw not_division refl)
+              (same_core (ap (λ k. set_register r k s) (sym same_word)) rest)
+      by_plain none is_plain = by_test_of is_plain
+
+  pub with_number_runs : (op : Binary) (r n : ℕ) (code : Code)
+      → r < 16
+      → with_number op r n ≡ some code
+      → Applies op r n code
+  unfolding with_number
+  with_number_runs shift_left r n _ small found =
+      subst (Applies shift_left r n) (some-injective _ _ found) λ at rest.
+        step_alu I.lsh r (n % 64) at small refl
+          (same_core (ap (λ k. set_register r (wrap (s.register r * 2 ^ k)) s) (sym (twice n))) rest)
+  with_number_runs shift_right r n _ small found =
+      subst (Applies shift_right r n) (some-injective _ _ found) λ at rest.
+        step_alu I.rsh r (n % 64) at small refl
+          (same_core (ap (λ k. set_register r (s.register r / 2 ^ k) s) (sym (twice n))) rest)
+  with_number_runs shift_right_signed r n _ small found =
+      subst (Applies shift_right_signed r n) (some-injective _ _ found) λ at rest.
+        step_alu I.arsh r (n % 64) at small refl
+          (same_core (ap (λ k. set_register r (signed_shr (s.register r) k) s) (sym (twice n))) rest)
+  with_number_runs divide _ zero _ _ found = absurd (cc only found)
+  with_number_runs divide r (suc n) _ small found =
+      subst (Applies divide r (suc n)) (some-injective _ _ found) λ at rest.
+        step_alu I.div r (suc n) at small grind_qf rest
+  with_number_runs remainder _ zero _ _ found = absurd (cc only found)
+  with_number_runs remainder r (suc n) _ small found =
+      subst (Applies remainder r (suc n)) (some-injective _ _ found) λ at rest.
+        step_alu I.rem r (suc n) at small grind_qf rest
+  with_number_runs add r n code small found = plainly add r n code small found
+  with_number_runs subtract r n code small found = plainly subtract r n code small found
+  with_number_runs multiply r n code small found = plainly multiply r n code small found
+  with_number_runs multiply_high r n code small found = plainly multiply_high r n code small found
+  with_number_runs and r n code small found = plainly and r n code small found
+  with_number_runs or r n code small found = plainly or r n code small found
+  with_number_runs xor r n code small found = plainly xor r n code small found
+  with_number_runs is_equal r n code small found = plainly is_equal r n code small found
+  with_number_runs is_below r n code small found = plainly is_below r n code small found
+  with_number_runs is_less r n code small found = plainly is_less r n code small found
+
+  -- ---- On two registers
+
+  pub by_registers : (op : Binary) (a b : Reg)
+      → (a < 16) × (b < 16)
+      → SetsTo
+          (elim (plain op) [
+            | some it ↦ I.alu_reg it a b
+            | none ↦ elim (test_of op) [ some it ↦ set_if it.0 a (I.reg b) | none ↦ invalid ]
+          ])
+          a (apply op (s.register a) (s.register b))
+  by_registers op a b small at rest = by_plain (plain op) refl at rest
+    where
+      Works : Code → Type 0
+      Works code = SetsTo code a (apply op (s.register a) (s.register b))
+
+      by_test_of : (which : Option (I.Test × I.Test)) → test_of op ≡ which
+          → Works (elim which [ some it ↦ set_if it.0 a (I.reg b) | none ↦ invalid ])
+      by_test_of (some it) is_test at rest =
+          let right = test_is_right op it (s.register a) (s.register b) is_test in
+          set_if_runs it.0 a (I.reg b) small.0 small.1 at
+            (same_core (ap (λ k. set_register a k s) right.0) rest)
+      by_test_of none _ at _ = absurd (not_invalid at)
+
+      by_plain : (which : Option I.Op) → plain op ≡ which
+          → Works
+              (elim which [
+                | some it ↦ I.alu_reg it a b
+                | none ↦ elim (test_of op) [ some it ↦ set_if it.0 a (I.reg b) | none ↦ invalid ]
+              ])
+      by_plain (some it) is_plain at rest =
+          let (same_word, not_division) = plain_is op it (s.register a) (s.register b) is_plain in
+          step_alu_reg it a b at small (rw not_division refl)
+            (same_core (ap (λ k. set_register a k s) (sym same_word)) rest)
+      by_plain none _ at rest = by_test_of (test_of op) refl at rest

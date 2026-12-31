@@ -1,0 +1,74 @@
+-- Which system calls a program may make, for its proof to hold on Solana's machine.
+--
+-- Rattle's own check lets a program ask Linux to read or write at any offset. Here that is an address, so it
+-- has to be outside the program's own memory. The compiler's theorem needs a program whose calls are all
+-- careful, which its own contract has to say.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.assembler.specs.Machine use load
+from RattleDenotation.Platform use Event, SystemRequest, calls_in, replied
+from RattleLanguage.Options use all
+from RattleLinux.SystemCalls use same_name
+from SolanaMachine.Machine use
+    clock_hash, create_hash, find_hash, info_size, invoke_hash, outside, sysvar_hash
+from SolanaMachine.Story use byte_of
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- A word of what is sent, which goes to the start of the heap
+abbrev pub word_in : List ℕ → (index : ℕ) → ℕ
+word_in sent index = load 8 index (byte_of sent)
+
+-- The account is among what is sent, and what it points to is outside.
+abbrev pub info_is_careful : (sent : List ℕ) (size place : ℕ) → Bool
+info_is_careful sent size place =
+    let index = place - outside in
+    leb outside place && (leb (index + info_size) size
+      && (leb outside (word_in sent (index + 8))
+        && (leb (outside + 8) (word_in sent (index + 24)) && leb outside (word_in sent (index + 32)))))
+
+abbrev pub infos_are_careful : (sent : List ℕ) (size place count : ℕ) → Bool
+infos_are_careful _ _ _ zero = true
+infos_are_careful sent size place (suc count) =
+    info_is_careful sent size place && infos_are_careful sent size (place + info_size) count
+
+abbrev pub ask_is_careful : (hash size : ℕ) (sent : List ℕ) → Bool
+ask_is_careful hash size sent =
+    leb 40 size && cond (eqb hash invoke_hash)
+      (infos_are_careful sent size (word_in sent 8) (word_in sent 16))
+      (cond (eqb hash create_hash) (leb outside (word_in sent 24))
+        (cond (eqb hash find_hash) (leb outside (word_in sent 24) && leb outside (word_in sent 32))
+          (cond (eqb hash clock_hash) (leb outside (word_in sent 0))
+            (cond (eqb hash sysvar_hash) (leb outside (word_in sent 8)) false))))
+
+abbrev pub is_outside : (arguments : List ℕ) → Bool
+is_outside (_ ∷ _ ∷ address ∷ _) = leb outside address
+is_outside _ = false
+
+abbrev pub asks_carefully : (arguments : List ℕ) (sent : List (List ℕ)) → Bool
+asks_carefully (hash ∷ size ∷ _) (words ∷ _) = ask_is_careful hash size words
+asks_carefully _ _ = false
+
+abbrev pub request_is_careful : SystemRequest → Bool
+request_is_careful it =
+    cond (same_name it.name "pread64") (is_outside it.arguments)
+      (cond (same_name it.name "pwrite64") (is_outside it.arguments)
+        (cond (same_name it.name "write") (asks_carefully it.arguments it.sent) false))
+
+-- A contract speaks of the calls that have completed, so this does too.
+abbrev pub event_is_careful : Event → Bool
+event_is_careful (replied _ it) = request_is_careful it.request
+event_is_careful _ = true
+
+abbrev pub is_careful : List Event → Bool
+is_careful = all event_is_careful
+
+-- A contract sees only the calls, and that is enough.
+pub careful_calls : (trace : List Event) → is_careful (calls_in trace) ≡ is_careful trace
+careful_calls [] = refl
+careful_calls (Event.requested _ _ ∷ rest) = careful_calls rest
+careful_calls (Event.replied _ _ ∷ rest) = rw (careful_calls rest) refl
+careful_calls (Event.map_refused _ ∷ rest) = careful_calls rest
+careful_calls (Event.spawn_refused _ ∷ rest) = careful_calls rest

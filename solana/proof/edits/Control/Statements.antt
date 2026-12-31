@@ -1,0 +1,107 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== Atomics, floats and Rattle's own routines aren't compiled here, and aborts go to a routine.
+from RattleMini.Control use bits_of, branch, intrinsic_code, is_one_of, special, trap_for
+from Solana.Control use before, begin_storage, run_arms, run_body, run_statement, simply
+---- becomes
+from RattleMini.Control use bits_of, is_one_of, trap_for
+from Solana.Control use before, begin_storage, run_arms, run_body, run_statement, simply, split, unlike
+from RattleMiniProof.Control.Asking use unlike_runs
+==== 
+from RattleMiniProof.Control.Atomics use IsAtomic, atomic_runs
+---- becomes
+==== 
+from RattleMiniProof.Control.Floats use float_runs
+---- becomes
+==== 
+from RattleMiniProof.Control.Routines use IsRoutine, routine_runs
+---- becomes
+==== 
+from RattleMiniProof.Machine.X64.Steps use step_jump
+---- becomes
+from RattleMiniProof.Solana.Instructions use step_jump
+==== 
+  which_intrinsic :
+…
+  simply_runs : (scope : Scope this) (statement : Statement) (other : Unit {0} → Option Code)
+      → ((code : Code) → other tt ≡ some code → IsRunBy this scope statement code)
+      → IsRunBy this scope statement
+          (simply this.host.places this.context this.plan this.site.result_type statement other)
+  unfolding simply
+  simply_runs scope statement other runs =
+---- becomes
+  simply_runs : (scope : Scope this) (statement : Statement)
+      → IsRunBy this scope statement
+          (simply this.host.places this.context this.plan this.site.result_type statement)
+  unfolding simply
+  simply_runs scope statement =
+==== 
+            | none ↦ or_invalid (other tt)
+---- becomes
+            | none ↦ or_invalid (unlike this.host.places this.context this.plan this.site.result_type statement)
+==== 
+      by_command none _ = λ goal locals h from s rest code.
+          let (own, same) = valid_code (other tt) code in
+          subst⁻¹ (λ found. IsRunBy this scope statement (or_invalid found)) same (runs own same)
+            goal locals h from s rest code
+---- becomes
+      by_command none _ = unlike_runs this scope statement
+==== 
+        run_go_to ready _ code λ address _ is_at.
+          has_aborted
+---- becomes
+        run_go_to ready overflow (routine_item Runtime.Overflow) refl code λ address _ is_at.
+          has_aborted
+==== 
+    traps user_abort rest code = along (node-bind _ rest) (
+        at_root _ (
+          run_go_to ready _ code
+---- becomes
+    traps user_abort rest code = along (node-bind _ rest) (
+        at_root _ (
+          run_go_to ready panic (routine_item Runtime.Panic) refl code
+==== 
+    traps kind rest code = along (node-bind _ rest) (
+        at_root _ (
+          run_go_to ready _ code
+---- becomes
+    traps kind rest code = along (node-bind _ rest) (
+        at_root _ (
+          run_go_to ready overflow (routine_item Runtime.Overflow) refl code
+==== 
+          (branch this.host.places this.context this.plan this.site.result_type test
+            (body_code this here body (
+---- becomes
+          (split this.host.places this.context this.plan this.site.result_type test
+            (body_code this here body (
+==== 
+  unfolding branch
+---- becomes
+  unfolding split
+==== 
+              (omega only (sizes, here.is_low)) can
+---- becomes
+              can
+==== 
+                step_jump (position - target) (here.end - target) (given_code _ _ code.is_at)
+                  (λ sized. omega only (sized, ends)) (omega only here.is_low)
+---- becomes
+                step_jump (position - target) (here.end - target) (given_code _ _ code.is_at)
+                  (omega only ends)
+==== 
+                    branch this.host.places this.context this.plan this.site.result_type test.low
+---- becomes
+                    split this.host.places this.context this.plan this.site.result_type test.low
+==== 
+        straight here from position (assign target rvalue) _ (
+          simply_runs this here.scope (assign target rvalue) _ λ code found.
+            let (home, is_home, is_code) = bind_found (this.plan.home target) _ found in
+            special_runs this here.scope target home rvalue code is_home is_code)
+---- becomes
+        straight here from position (assign target rvalue) _
+          (simply_runs this here.scope (assign target rvalue))
+==== 
+          (simply_runs this here.scope statement _ λ _ never. absurd (cc only never))
+---- becomes
+          (simply_runs this here.scope statement)

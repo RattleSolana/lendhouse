@@ -1,0 +1,12 @@
+-- Bounds of products and quotients, against 128 bits
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌, ◌≤◌
+from native.Nat use div-le_of_le-mul, le_trans, mul-le-mul_left, mul-le-mul_right
+
+abbrev pub U128MAX : ℕ
+U128MAX = 340282366920938463463374607431768211455
+
+pub prod : {a b x y : ℕ} → a ≤ x → b ≤ y → a * b ≤ x * y
+prod {a} {b} {x} {y} h k = le_trans (mul-le-mul_right b h) (mul-le-mul_left x k)
+
+pub div_small : (x d m : ℕ) → x ≤ d * m → x / d ≤ m
+div_small x d m h = div-le_of_le-mul d h

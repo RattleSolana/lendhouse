@@ -1,0 +1,511 @@
+-- The loops of `ledger.rs` over a standing's debts and collateral
+from RattleGenerated.Prelude use ThisTarget
+mod Sums ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kernel.specs as specs
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.kernel.crate.invariants use brings, counted, over-debts, over-held, weighs
+from Rattle.kernel.crate.needs use
+    ledger-impl-Standing-burden-cost-requires-goal, ledger-impl-Standing-burden-loop-i-preserved-goal,
+    ledger-impl-Standing-burden-overflow_add-sum-goal,
+    ledger-impl-Standing-burden-overflow_add-sum-then-shares-ne0-goal,
+    ledger-impl-Standing-burden-weighted-requires-goal, ledger-impl-Standing-costs-cost-requires-goal,
+    ledger-impl-Standing-costs-loop-i-preserved-goal, ledger-impl-Standing-costs-overflow_add-costs-goal,
+    ledger-impl-Standing-last_proceeds-loop-i-preserved-goal, ledger-impl-Standing-last_proceeds-overflow_add-proceeds-2-goal,
+    ledger-impl-Standing-proceeds-loop-i-preserved-goal, ledger-impl-Standing-proceeds-overflow_add-proceeds-2-goal,
+    ledger-impl-Standing-proceeds-returns-clause-small-goal,
+    ledger-impl-Standing-credit-loop-i-preserved-goal,
+    ledger-impl-Standing-credit-overflow_add-credit-goal
+from Rattle.kernel.types use ledger-Standing, ledger-Collateral, ledger-Entry, ledger-Loan
+from Rattle.kernel.specs.Facts use loan_at, loan_back
+from RattleGenerated.Prelude use Some
+from lendhouse.Lists use get_map
+from lendhouse.Code use sum_next
+from lendhouse.Local use Collateral, Loan, shown-term, sure-value, whole-term
+from lendhouse.Spec use BPS, PRICE-BOUND, PRICE-ONE, U64MAX, ceilDiv, owedAt, value
+from lendhouse.Widths use
+    MOST-OWED, MOST-WEIGHED, MOST-WORTH, cost_width, credit_width, owed_width, proceeds_width, sound_width,
+    sum_width, value_width, weighted_width
+from lendhouse.Lists use map_there
+from lendhouse.Numbers use div_small
+from native.Bool use eqb
+from native.Nat use mul-le-mul_right
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The loans of a standing, by their places
+
+-- Terms of the sums, which fit
+
+cost_small : (spare s price : ℕ) (l : ledger-Loan)
+    → spare ≤ 1
+    → s < 2 ^ 64
+    → specs.Sound l.pool
+    → price < PRICE-BOUND
+    → (owedAt l.pool.index s + spare ≤ 2 ^ 71)
+      × (ceilDiv ((owedAt l.pool.index s + spare) * price) PRICE-ONE ≤ MOST-WORTH)
+cost_small spare s price l one fits sound high =
+    let owed : _ = sound_width l.pool.index s sound.index.1 (omega fits) in
+    let few : owedAt l.pool.index s + spare ≤ MOST-OWED = omega (owed, one) in
+    (omega few, (cost_width _ price few high).1)
+
+whole_term_small : (o : specs.Outside) (s : ℕ) (l : ledger-Loan)
+    → s < 2 ^ 64
+    → specs.Sound l.pool
+    → l.price.last < PRICE-BOUND
+    → whole-term s (specs.loan o l) ≤ MOST-WORTH
+whole_term_small o s l fits sound last = pick (eqb s 0) (cost_small 0 s l.price.last l omega fits sound last).1
+  where
+    pick : {x : ℕ} (c : Bool) → x ≤ MOST-WORTH → cond c 0 x ≤ MOST-WORTH
+    pick true h = omega
+    pick false h = h
+
+-- The price that a debt weighs by
+abbrev priced : Bool → ledger-Loan → ℕ
+priced whole l = cond whole l.price.last l.price.high
+
+priced_small : (whole : Bool) (l : ledger-Loan)
+    → l.price.high < PRICE-BOUND
+    → l.price.last < PRICE-BOUND
+    → priced whole l < PRICE-BOUND
+priced_small true l high last = last
+priced_small false l high last = high
+
+weighs_as : (o : specs.Outside) (whole : Bool) (spare s : ℕ) (l : ledger-Loan)
+    → weighs whole spare s (specs.loan o l)
+      ≡ cond (eqb s 0) 0
+        (ceilDiv (ceilDiv ((owedAt l.pool.index s + spare) * priced whole l) PRICE-ONE * l.pool.terms.weight) BPS)
+weighs_as o true spare s l = refl
+weighs_as o false spare s l = refl
+
+weighs_small : (o : specs.Outside) (whole : Bool) (spare s : ℕ) (l : ledger-Loan)
+    → spare ≤ 1
+    → s < 2 ^ 64
+    → specs.Sound l.pool
+    → l.price.high < PRICE-BOUND
+    → l.price.last < PRICE-BOUND
+    → l.pool.terms.weight < 2 ^ 16
+    → weighs whole spare s (specs.loan o l) ≤ MOST-WEIGHED
+weighs_small o whole spare s l one fits sound high last weight =
+    subst (λ n. n ≤ MOST-WEIGHED) (sym (weighs_as o whole spare s l))
+      (pick (eqb s 0)
+        (weighted_width _ l.pool.terms.weight
+          (cost_small spare s (priced whole l) l one fits sound (priced_small whole l high last)).1 (omega weight)).1)
+  where
+    pick : {x : ℕ} (c : Bool) → x ≤ MOST-WEIGHED → cond c 0 x ≤ MOST-WEIGHED
+    pick true h = omega
+    pick false h = h
+
+sure_small : (a : ℕ) (c : ledger-Collateral) → a < 2 ^ 64 → c.price.low < 2 ^ 64 → sure-value a (specs.collateral c) ≤ MOST-WORTH
+sure_small a c fits low = pick c.price.fresh (value_width c.price.low a (omega low) (omega fits)).1
+  where
+    pick : {x : ℕ} (f : Bool) → x ≤ MOST-WORTH → cond f x 0 ≤ MOST-WORTH
+    pick true h = h
+    pick false h = omega
+
+-- What a loop has summed up over the debts stays small, if each term does.
+pub debts_small : (g : ℕ → Loan → ℕ) (most : ℕ) (a : ledger-Standing) (i sum : ℕ)
+    → ((o : specs.Outside) (j : ℕ) (e : ledger-Entry) (l : ledger-Loan)
+      → get_elem? a.portfolio.debts j ≡ Some e
+      → get_elem? a.loans j ≡ Some l
+      → g e.amount (specs.loan o l) ≤ most)
+    → over-debts g a i sum
+    → sum ≤ i * most
+debts_small g most a i sum each now =
+    rw (now (λ _. specs.nothing))
+      (sum_width g most (map specs.entry a.portfolio.debts) (specs.loans (λ _. specs.nothing) a.loans) (λ j x c at-e at-l.
+        let (e, there, is) = get_map specs.entry a.portfolio.debts j x at-e in
+        let (l, here, same) = loan_back (λ _. specs.nothing) a.loans j c at-l in
+        rw (sym is, sym same) (each specs.nothing j e l there here)) i)
+
+pub held_small : (g : ℕ → Collateral → ℕ) (most : ℕ) (a : ledger-Standing) (i sum : ℕ)
+    → ((j : ℕ) (e : ledger-Entry) (c : ledger-Collateral)
+      → get_elem? a.portfolio.held j ≡ Some e
+      → get_elem? a.collateral j ≡ Some c
+      → g e.amount (specs.collateral c) ≤ most)
+    → over-held g a i sum
+    → sum ≤ i * most
+held_small g most a i sum each now =
+    rw now
+      (sum_width g most (map specs.entry a.portfolio.held) (map specs.collateral a.collateral) (λ j x c at-e at-c.
+        let (e, there, is) = get_map specs.entry a.portfolio.held j x at-e in
+        let (l, here, same) = get_map specs.collateral a.collateral j c at-c in
+        rw (sym is, sym same) (each j e l there here)) i)
+
+pub turn : (i : ℕ) → suc i ≡ i + 1
+turn i = omega
+
+-- One turn of such a loop
+pub debts_next : (g : ℕ → Loan → ℕ) (a : ledger-Standing) (i sum t : ℕ) (e : ledger-Entry) (l : ledger-Loan)
+    → over-debts g a i sum
+    → get_elem? a.portfolio.debts i ≡ Some e
+    → get_elem? a.loans i ≡ Some l
+    → ((o : specs.Outside) → t ≡ sum + g e.amount (specs.loan o l))
+    → over-debts g a (i + 1) t
+debts_next g a i sum t e l now there here is =
+    subst (λ n. over-debts g a n t) (turn i) λ o. is (o i) ∙ ap (λ n. n + g e.amount (specs.loan (o i) l)) (now o)
+      ∙ sym (sum_next g (map specs.entry a.portfolio.debts) (specs.loans o a.loans) i (specs.entry e) (specs.loan (o i) l)
+        (map_there specs.entry a.portfolio.debts i e there) (loan_at o a.loans i l here))
+
+pub held_next : (g : ℕ → Collateral → ℕ) (a : ledger-Standing) (i sum t : ℕ) (e : ledger-Entry) (c : ledger-Collateral)
+    → over-held g a i sum
+    → get_elem? a.portfolio.held i ≡ Some e
+    → get_elem? a.collateral i ≡ Some c
+    → t ≡ sum + g e.amount (specs.collateral c)
+    → over-held g a (i + 1) t
+held_next g a i sum t e c now there here is =
+    subst (λ n. over-held g a n t) (turn i) (is ∙ ap (λ n. n + g e.amount (specs.collateral c)) now
+      ∙ sym (sum_next g (map specs.entry a.portfolio.held) (map specs.collateral a.collateral) i (specs.entry e)
+        (specs.collateral c) (map_there specs.entry a.portfolio.held i e there) (map_there specs.collateral a.collateral i c here)))
+
+-- `burden`
+
+pub ledger-impl-Standing-burden-overflow_add-sum {𝓁} : ledger-impl-Standing-burden-overflow_add-sum-goal {𝓁}
+ledger-impl-Standing-burden-overflow_add-sum known =
+    omega (known.requires.spare, known.owed.ensures.value,
+      (owed_width known.element-self-loans.value.pool.index known.element-self-portfolio-debts.value.amount
+        (omega known.ranges-self-loans.value-pool-index) (omega known.ranges-self-portfolio-debts-amount.value)).1)
+
+pub ledger-impl-Standing-burden-cost-requires {𝓁} : ledger-impl-Standing-burden-cost-requires-goal {𝓁}
+ledger-impl-Standing-burden-cost-requires known =
+    let (sound, high, last) = known.requires.unnamed-1 _ _ known.element-self-loans.is in
+    let l : ledger-Loan = known.element-self-loans.value in
+    let price : known.if-whole.price ≡ priced known.args.whole l = elim known.if-whole.branch [
+      | inl way ↦ rw (way.if-whole.is, way.price-is) refl
+      | inr way ↦ rw (way.if-whole.is, way.price-is) refl
+    ] in
+    let fits : priced known.args.whole l < PRICE-BOUND = priced_small known.args.whole l high last in
+    (rw known.owed.ensures.value
+      (cost_small known.args.spare _ (priced known.args.whole l) l known.requires.spare
+        known.ranges-self-portfolio-debts-amount.value sound fits).0, rw price fits)
+
+pub ledger-impl-Standing-burden-weighted-requires {𝓁} : ledger-impl-Standing-burden-weighted-requires-goal {𝓁}
+ledger-impl-Standing-burden-weighted-requires known =
+    let (sound, high, last) = known.requires.unnamed-1 _ _ known.element-self-loans.is in
+    let l : ledger-Loan = known.element-self-loans.value in
+    let price : known.if-whole.price ≡ priced known.args.whole l = elim known.if-whole.branch [
+      | inl way ↦ rw (way.if-whole.is, way.price-is) refl
+      | inr way ↦ rw (way.if-whole.is, way.price-is) refl
+    ] in
+    rw (known.cost.ensures.value, known.owed.ensures.value, price)
+      (omega (cost_small known.args.spare known.element-self-portfolio-debts.value.amount (priced known.args.whole l) l
+        known.requires.spare known.ranges-self-portfolio-debts-amount.value sound
+        (priced_small known.args.whole l high last)).1)
+
+-- The term of this debt
+burden_is : (o : specs.Outside) (whole : Bool) (spare s : ℕ) (l : ledger-Loan) {owed price cost weighted : ℕ}
+    → ¬ (s ≡ 0)
+    → owed ≡ owedAt l.pool.index s
+    → price ≡ priced whole l
+    → cost ≡ ceilDiv ((owed + spare) * price) PRICE-ONE
+    → weighted ≡ ceilDiv (cost * l.pool.terms.weight) BPS
+    → weighted ≡ weighs whole spare s (specs.loan o l)
+burden_is o whole spare s l some-debt a p b c =
+    let more : eqb s 0 ≡ false = grind_qf some-debt in
+    rw (weighs_as o whole spare s l, more) (rw (sym a, sym p, sym b) c)
+
+cost_is : (o : specs.Outside) (s : ℕ) (l : ledger-Loan) {owed cost : ℕ}
+    → ¬ (s ≡ 0)
+    → owed ≡ owedAt l.pool.index s
+    → cost ≡ ceilDiv (owed * l.price.last) PRICE-ONE
+    → cost ≡ whole-term s (specs.loan o l)
+cost_is o s l {owed} some-debt a b =
+    let more : eqb s 0 ≡ false = grind_qf some-debt in
+    let none-more : owed + 0 ≡ owed = omega in
+    rw more (rw (sym a, none-more) b)
+
+pub ledger-impl-Standing-burden-overflow_add-sum-then-shares-ne0 {𝓁} :
+    ledger-impl-Standing-burden-overflow_add-sum-then-shares-ne0-goal {𝓁}
+ledger-impl-Standing-burden-overflow_add-sum-then-shares-ne0 known =
+    let (sound, high, last) = known.requires.unnamed-1 _ _ known.element-self-loans.is in
+    let l : ledger-Loan = known.element-self-loans.value in
+    let s : ℕ = known.element-self-portfolio-debts.value.amount in
+    let price : known.if-whole.price ≡ priced known.args.whole l = elim known.if-whole.branch [
+      | inl way ↦ rw (way.if-whole.is, way.price-is) refl
+      | inr way ↦ rw (way.if-whole.is, way.price-is) refl
+    ] in
+    let before : known.loop-i.sum ≤ known.loop-i.i * MOST-WEIGHED =
+      debts_small (weighs known.args.whole known.args.spare) MOST-WEIGHED known.args.self.now known.loop-i.i known.loop-i.sum
+        (λ o j e l at-e at-l.
+          let (sound, high, last) = known.requires.unnamed-1 j l at-l in
+          weighs_small o known.args.whole known.args.spare e.amount l known.requires.spare
+            (known.ranges.self-portfolio-debts-items-amount j e at-e) sound high last
+            (known.ranges.self-loans-items-pool-terms-weight j l at-l))
+        known.loop-i.invariant.1 in
+    let term : known.weighted.result ≡ weighs known.args.whole known.args.spare s (specs.loan specs.nothing l) =
+      burden_is specs.nothing known.args.whole known.args.spare s l known.if-shares-ne0.is known.owed.ensures.value price
+        known.cost.ensures.value known.weighted.ensures.value in
+    let one : weighs known.args.whole known.args.spare s (specs.loan specs.nothing l) ≤ MOST-WEIGHED =
+      weighs_small specs.nothing known.args.whole known.args.spare s l known.requires.spare
+        known.ranges-self-portfolio-debts-amount.value sound high last known.ranges-self-loans.value-pool-terms-weight in
+    omega (before, term, one, known.loop-i-test.is)
+
+pub ledger-impl-Standing-burden-loop-i-preserved {𝓁} : ledger-impl-Standing-burden-loop-i-preserved-goal {𝓁}
+ledger-impl-Standing-burden-loop-i-preserved known =
+    rw known.i.is
+      (omega known.loop-i-test.is,
+        debts_next (weighs known.args.whole known.args.spare) known.args.self.now known.loop-i.i known.loop-i.sum
+          known.if-shares-ne0.sum known.element-self-portfolio-debts.value known.element-self-loans.value
+          known.loop-i.invariant.1 known.element-self-portfolio-debts.is known.element-self-loans.is
+          (λ o. elim known.if-shares-ne0.branch [
+            | inl way ↦
+              let l : ledger-Loan = known.element-self-loans.value in
+              let price : way.if-whole.price ≡ priced known.args.whole l = elim way.if-whole.branch [
+                | inl way ↦ rw (way.if-whole.is, way.price-is) refl
+                | inr way ↦ rw (way.if-whole.is, way.price-is) refl
+              ] in
+              way.sum-is ∙ way.sum.is ∙ ap (λ n. known.loop-i.sum + n)
+                (burden_is o known.args.whole known.args.spare known.element-self-portfolio-debts.value.amount l
+                  way.if-shares-ne0.is way.owed.ensures.value price way.cost.ensures.value way.weighted.ensures.value)
+            | inr way ↦ way.sum-is ∙ with-none o way.if-shares-ne0.is
+          ]))
+  where
+    l : ledger-Loan
+    l = known.element-self-loans.value
+
+    with-none : (o : specs.Outside) → {s : ℕ}
+        → s ≡ 0
+        → known.loop-i.sum
+          ≡ known.loop-i.sum + weighs known.args.whole known.args.spare s (specs.loan o l)
+    with-none o {s} h =
+        rw (weighs_as o known.args.whole known.args.spare s l) (rw h omega)
+
+-- `costs`
+
+pub ledger-impl-Standing-costs-cost-requires {𝓁} : ledger-impl-Standing-costs-cost-requires-goal {𝓁}
+ledger-impl-Standing-costs-cost-requires known =
+    let (sound, _, last) = known.requires _ _ known.element-self-loans.is in
+    let l : ledger-Loan = known.element-self-loans.value in
+    let small : _ = cost_small 0 known.element-self-portfolio-debts.value.amount l.price.last l omega
+      known.ranges-self-portfolio-debts-amount.value sound last in
+    (rw known.owed.ensures.value (omega small.0), last)
+
+pub ledger-impl-Standing-costs-overflow_add-costs {𝓁} : ledger-impl-Standing-costs-overflow_add-costs-goal {𝓁}
+ledger-impl-Standing-costs-overflow_add-costs known =
+    let (sound, _, last) = known.requires _ _ known.element-self-loans.is in
+    let l : ledger-Loan = known.element-self-loans.value in
+    let s : ℕ = known.element-self-portfolio-debts.value.amount in
+    let before : known.loop-i.costs ≤ known.loop-i.i * MOST-WORTH =
+      debts_small whole-term MOST-WORTH known.args.self.now known.loop-i.i known.loop-i.costs
+        (λ o j e l at-e at-l.
+          let (sound, _, last) = known.requires j l at-l in
+          whole_term_small o e.amount l (known.ranges.self-portfolio-debts-items-amount j e at-e) sound last)
+        known.loop-i.invariant.1 in
+    let term : known.cost.result ≡ whole-term s (specs.loan specs.nothing l) =
+      cost_is specs.nothing s l known.if-shares-ne0.is known.owed.ensures.value known.cost.ensures.value in
+    let one : whole-term s (specs.loan specs.nothing l) ≤ MOST-WORTH =
+      whole_term_small specs.nothing s l known.ranges-self-portfolio-debts-amount.value sound last in
+    omega (before, term, one, known.loop-i-test.is)
+
+pub ledger-impl-Standing-costs-loop-i-preserved {𝓁} : ledger-impl-Standing-costs-loop-i-preserved-goal {𝓁}
+ledger-impl-Standing-costs-loop-i-preserved known =
+    rw known.i.is
+      (omega known.loop-i-test.is,
+        debts_next whole-term known.args.self.now known.loop-i.i known.loop-i.costs known.if-shares-ne0.costs
+          known.element-self-portfolio-debts.value known.element-self-loans.value known.loop-i.invariant.1
+          known.element-self-portfolio-debts.is known.element-self-loans.is
+          (λ o. elim known.if-shares-ne0.branch [
+            | inl way ↦ way.costs-is ∙ way.costs.is ∙ ap (λ n. known.loop-i.costs + n)
+              (cost_is o known.element-self-portfolio-debts.value.amount known.element-self-loans.value
+                way.if-shares-ne0.is way.owed.ensures.value way.cost.ensures.value)
+            | inr way ↦ way.costs-is ∙ with-none way.if-shares-ne0.is
+          ]))
+  where
+    with-none : {s x : ℕ} → s ≡ 0 → known.loop-i.costs ≡ known.loop-i.costs + cond (eqb s 0) 0 x
+    with-none h = rw h omega
+
+-- `last_proceeds`
+
+shown_small : (live : Bool) (a : ℕ) (c : ledger-Collateral)
+    → a < 2 ^ 64
+    → c.price.low < 2 ^ 64
+    → c.price.last_low < 2 ^ 64
+    → shown-term live a (specs.collateral c) ≤ MOST-WEIGHED
+shown_small live a c fits low last =
+    (proceeds_width _ c.weights.bonus
+      (value_width (cond (live && not c.price.fresh) c.price.low c.price.last_low) a (go (live && not c.price.fresh)) (omega fits)).1).1
+  where
+    go : (x : Bool) → cond x c.price.low c.price.last_low ≤ U64MAX
+    go true = omega low
+    go false = omega last
+
+pub ledger-impl-Standing-last_proceeds-overflow_add-proceeds-2 {𝓁} : ledger-impl-Standing-last_proceeds-overflow_add-proceeds-2-goal {𝓁}
+ledger-impl-Standing-last_proceeds-overflow_add-proceeds-2 known =
+    let a : ℕ = known.element-self-portfolio-held.value.amount in
+    let c : ledger-Collateral = known.element-self-collateral.value in
+    let before : known.loop-i.proceeds ≤ known.loop-i.i * MOST-WEIGHED =
+      held_small (shown-term known.args.live) MOST-WEIGHED known.args.self.now known.loop-i.i known.loop-i.proceeds
+        (λ j e c at-e at-c.
+          shown_small known.args.live e.amount c (known.ranges.self-portfolio-held-items-amount j e at-e)
+            (known.ranges.self-collateral-items-price-low j c at-c) (known.ranges.self-collateral-items-price-last_low j c at-c))
+        known.loop-i.invariant.1 in
+    let one : known.loss_value.result * BPS / (BPS + c.weights.bonus) ≤ MOST-WEIGHED =
+      rw known.loss_value.ensures.value
+        (shown_small known.args.live a c known.ranges-self-portfolio-held-amount.value
+          known.ranges-self-collateral.held-price-low known.ranges-self-collateral.held-price-last_low) in
+    omega (before, one, known.loop-i-test.is)
+
+pub ledger-impl-Standing-last_proceeds-loop-i-preserved {𝓁} : ledger-impl-Standing-last_proceeds-loop-i-preserved-goal {𝓁}
+ledger-impl-Standing-last_proceeds-loop-i-preserved known =
+    rw known.i.is
+      (omega known.loop-i-test.is,
+        held_next (shown-term known.args.live) known.args.self.now known.loop-i.i known.loop-i.proceeds known.proceeds.result
+          known.element-self-portfolio-held.value known.element-self-collateral.value known.loop-i.invariant.1
+          known.element-self-portfolio-held.is known.element-self-collateral.is
+          (rw (sym known.loss_value.ensures.value) known.proceeds.is))
+
+-- `proceeds`
+
+abbrev bonus_of : Bool → ledger-Collateral → ℕ
+bonus_of least c = cond least c.weights.least_bonus c.weights.bonus
+
+brings_as : (least : Bool) (a : ℕ) (c : ledger-Collateral)
+    → brings least a (specs.collateral c) ≡ value c.price.low a * BPS / (BPS + bonus_of least c)
+brings_as true a c = refl
+brings_as false a c = refl
+
+brings_small : (least : Bool) (a : ℕ) (c : ledger-Collateral)
+    → a < 2 ^ 64
+    → c.price.low < 2 ^ 64
+    → brings least a (specs.collateral c) ≤ MOST-WEIGHED
+brings_small least a c fits low =
+    subst (λ n. n ≤ MOST-WEIGHED) (sym (brings_as least a c))
+      (proceeds_width _ (bonus_of least c) (value_width c.price.low a (omega low) (omega fits)).1).1
+
+pub ledger-impl-Standing-proceeds-overflow_add-proceeds-2 {𝓁} : ledger-impl-Standing-proceeds-overflow_add-proceeds-2-goal {𝓁}
+ledger-impl-Standing-proceeds-overflow_add-proceeds-2 known =
+    let before : known.loop-i.proceeds ≤ known.loop-i.i * MOST-WEIGHED =
+      held_small (brings known.args.least) MOST-WEIGHED known.args.self.now known.loop-i.i known.loop-i.proceeds
+        (λ j e c at-e at-c.
+          brings_small known.args.least e.amount c (known.ranges.self-portfolio-held-items-amount j e at-e)
+            (known.ranges.self-collateral-items-price-low j c at-c))
+        known.loop-i.invariant.1 in
+    let one : known.value.result * BPS / (BPS + known.if-least.bonus) ≤ MOST-WEIGHED =
+      rw known.value.ensures.value
+        (proceeds_width _ known.if-least.bonus
+          (value_width known.element-self-collateral.value.price.low known.element-self-portfolio-held.value.amount
+            (omega known.ranges-self-collateral.held-price-low) (omega known.ranges-self-portfolio-held-amount.value)).1).1 in
+    omega (before, one, known.loop-i-test.is)
+
+pub ledger-impl-Standing-proceeds-loop-i-preserved {𝓁} : ledger-impl-Standing-proceeds-loop-i-preserved-goal {𝓁}
+ledger-impl-Standing-proceeds-loop-i-preserved known =
+    let c : ledger-Collateral = known.element-self-collateral.value in
+    let bonus : known.if-least.bonus ≡ bonus_of known.args.least c = elim known.if-least.branch [
+      | inl way ↦ rw (way.if-least.is, way.bonus-is) refl
+      | inr way ↦ rw (way.if-least.is, way.bonus-is) refl
+    ] in
+    rw known.i.is
+      (omega known.loop-i-test.is,
+        held_next (brings known.args.least) known.args.self.now known.loop-i.i known.loop-i.proceeds known.proceeds.result
+          known.element-self-portfolio-held.value c known.loop-i.invariant.1
+          known.element-self-portfolio-held.is known.element-self-collateral.is
+          (rw (brings_as known.args.least known.element-self-portfolio-held.value.amount c)
+            (rw (sym known.value.ensures.value, sym bonus) known.proceeds.is)))
+
+pub ledger-impl-Standing-proceeds-returns-clause-small {𝓁} : ledger-impl-Standing-proceeds-returns-clause-small-goal {𝓁}
+ledger-impl-Standing-proceeds-returns-clause-small known =
+    let all : known.loop-i.proceeds ≤ known.loop-i.i * MOST-WORTH =
+      held_small (brings known.args.least) MOST-WORTH known.args.self.now known.loop-i.i known.loop-i.proceeds
+        (λ j e c at-e at-c.
+          subst (λ n. n ≤ MOST-WORTH) (sym (brings_as known.args.least e.amount c))
+            (no-more _ (bonus_of known.args.least c)
+              (value_width c.price.low e.amount (omega (known.ranges.self-collateral-items-price-low j c at-c))
+                (omega (known.ranges.self-portfolio-held-items-amount j e at-e))).1))
+        known.loop-i.invariant.1 in
+    omega (all, known.loop-i.invariant.0)
+  where
+    no-more : (worth bonus : ℕ) → worth ≤ MOST-WORTH → worth * BPS / (BPS + bonus) ≤ MOST-WORTH
+    no-more worth bonus h = div_small (worth * BPS) (BPS + bonus) MOST-WORTH (omega (h, mul-le-mul_right MOST-WORTH (plus bonus)))
+      where
+        plus : (b : ℕ) → BPS ≤ BPS + b
+        plus b = omega
+
+pub ledger-impl-Standing-credit-overflow_add-credit {𝓁} : ledger-impl-Standing-credit-overflow_add-credit-goal {𝓁}
+ledger-impl-Standing-credit-overflow_add-credit known =
+    omega (before, one, known.loop-i-test.is)
+  where
+    either : (initial sure : Bool) (a : ℕ) (c : ledger-Collateral)
+        → a < 2 ^ 64
+        → c.price.low < 2 ^ 64
+        → c.weights.initial < 2 ^ 16
+        → c.weights.maintenance < 2 ^ 16
+        → counted initial sure a (specs.collateral c) ≤ MOST-WEIGHED
+    either true true a c fits low w v = (credit_width _ c.weights.initial (sure_small a c fits low) (omega w)).1
+    either false true a c fits low w v = (credit_width _ c.weights.maintenance (sure_small a c fits low) (omega v)).1
+    either true false a c fits low w v =
+        (credit_width _ c.weights.initial (value_width c.price.low a (omega low) (omega fits)).1 (omega w)).1
+    either false false a c fits low w v =
+        (credit_width _ c.weights.maintenance (value_width c.price.low a (omega low) (omega fits)).1 (omega v)).1
+
+    before : known.loop-i.credit ≤ known.loop-i.i * MOST-WEIGHED
+    before =
+        held_small (counted known.args.initial known.args.sure) MOST-WEIGHED known.args.self.now known.loop-i.i
+          known.loop-i.credit
+          (λ j e c at-e at-c. either known.args.initial known.args.sure e.amount c
+            (known.ranges.self-portfolio-held-items-amount j e at-e)
+            (known.ranges.self-collateral-items-price-low j c at-c)
+            (known.ranges.self-collateral-items-weights-initial j c at-c)
+            (known.ranges.self-collateral-items-weights-maintenance j c at-c))
+          known.loop-i.invariant.1
+
+    worth : known.if-sure.value ≤ MOST-WORTH
+    worth = elim known.if-sure.branch [
+      | inl way ↦ rw (way.value-is, way.sure_value-value.ensures.value)
+        (sure_small known.element-self-portfolio-held.value.amount known.element-self-collateral.value
+          known.ranges-self-portfolio-held-amount.value known.ranges-self-collateral.value-price-low)
+      | inr way ↦ rw (way.value-is, way.value-value.ensures.value)
+        (value_width known.element-self-collateral.value.price.low known.element-self-portfolio-held.value.amount
+          (omega known.ranges-self-collateral.value-price-low) (omega known.ranges-self-portfolio-held-amount.value)).1
+    ]
+
+    light : known.if-initial.weight < 2 ^ 16
+    light = elim known.if-initial.branch [
+      | inl way ↦ rw way.weight-is known.ranges-self-collateral.value-weights-initial
+      | inr way ↦ rw way.weight-is known.ranges-self-collateral.value-weights-maintenance
+    ]
+
+    one : known.if-sure.value * known.if-initial.weight / BPS ≤ MOST-WEIGHED
+    one = (credit_width _ known.if-initial.weight worth (omega light)).1
+
+pub ledger-impl-Standing-credit-loop-i-preserved {𝓁} : ledger-impl-Standing-credit-loop-i-preserved-goal {𝓁}
+ledger-impl-Standing-credit-loop-i-preserved known =
+    rw known.i.is
+      (omega known.loop-i-test.is,
+        held_next (counted known.args.initial known.args.sure) known.args.self.now known.loop-i.i known.loop-i.credit
+          known.credit.result known.element-self-portfolio-held.value known.element-self-collateral.value
+          known.loop-i.invariant.1 known.element-self-portfolio-held.is known.element-self-collateral.is
+          (known.credit.is ∙ ap (λ n. known.loop-i.credit + n) term))
+  where
+    a : ℕ
+    a = known.element-self-portfolio-held.value.amount
+
+    c : ledger-Collateral
+    c = known.element-self-collateral.value
+
+    split : (initial sure : Bool)
+        → cond sure (sure-value a (specs.collateral c)) (value c.price.low a)
+          * cond initial c.weights.initial c.weights.maintenance / BPS
+        ≡ counted initial sure a (specs.collateral c)
+    split true true = refl
+    split true false = refl
+    split false true = refl
+    split false false = refl
+
+    worth : known.if-sure.value ≡ cond known.args.sure (sure-value a (specs.collateral c)) (value c.price.low a)
+    worth = elim known.if-sure.branch [
+      | inl way ↦ rw (way.if-sure.is, way.value-is, way.sure_value-value.ensures.value) refl
+      | inr way ↦ rw (way.if-sure.is, way.value-is, way.value-value.ensures.value) refl
+    ]
+
+    weight : known.if-initial.weight ≡ cond known.args.initial c.weights.initial c.weights.maintenance
+    weight = elim known.if-initial.branch [
+      | inl way ↦ rw (way.if-initial.is, way.weight-is) refl
+      | inr way ↦ rw (way.if-initial.is, way.weight-is) refl
+    ]
+
+    term : known.if-sure.value * known.if-initial.weight / 10000 ≡ counted known.args.initial known.args.sure a (specs.collateral c)
+    term = rw (worth, weight) (split known.args.initial known.args.sure)

@@ -1,0 +1,163 @@
+-- Parts of this are Rattle's, from its bootstrap/proof/src/Machine/Commands/Ending.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- What commands leave in memory, and the system calls that some of them use.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use stored
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use bytes_of_low_part, word_bytes-suc
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Processor use reads, writes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleMini.Code use Code, size_of
+from RattleMiniProof.Machine.Commands.Written use Written, is_written, nothing_written, written_more
+from RattleMiniProof.Machine.Meaning use AllIn, joined, written
+from RattleMiniProof.Machine.Placed use At, past
+from RattleMiniProof.Solana.Running use
+    AllowsCall, From, Goal, GoesOn, Linked, Runner, World, assume_valid, forget_instruction, may_read,
+    rights_of, run_counted, same_address
+from RattleMiniProof.Solana.Slots use size_of_slot, slot_is
+from RattleMiniProof.Solana.Station use IsAside, IsAt, Station
+from RattleMiniProof.Solana.Steps use allows, may_write
+use Solana.Isa as I
+from Solana.Store use fill_hash, move_hash
+use SolanaMachine.Machine as M
+from SolanaMachine.Machine use
+    Answers, Core, Slot, asks, fills_bytes, moves_bytes, operation_of, outcome, perform, slot_at
+from std.Bool use cond, false, true
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ---- Stored words, as bytes that are written (as in Rattle's `RattleMiniProof.Machine.Commands.Ending`)
+
+pub stored_is_written : (count address word : ℕ) (bytes : ℕ → ℕ) (a : ℕ)
+    → stored count address word bytes a ≡ written address count (word_bytes word) bytes a
+stored_is_written count address word bytes a =
+    ap (λ start. stored count start word bytes a) {x = address} {y = address + 0} (omega only)
+    ∙ is_written
+        (written_more (nothing_written address 0 0 (word_bytes word) bytes (omega only)) 0 count
+          word 0 count (omega only) λ i _. ap (word_bytes word) (omega only))
+        a
+
+pub low_bytes : (low high i : ℕ) → i < 8 → word_bytes low i ≡ word_bytes (joined low high) (0 + i)
+low_bytes low high i inside =
+    bytes_of_low_part 8 low (joined low high) (omega only) i inside
+    ∙ ap (word_bytes (joined low high)) (omega only)
+
+pub high_bytes :
+    (low high i : ℕ) → low < 2 ^ 64 → word_bytes high i ≡ word_bytes (joined low high) (8 + i)
+high_bytes low high i is_word =
+    let n = joined low high in
+    let shifted : high ≡ n / 256 / 256 / 256 / 256 / 256 / 256 / 256 / 256 = omega only is_word in
+    ap (λ it. word_bytes it i) shifted
+    ∙ rw (← word_bytes-suc, ← word_bytes-suc, ← word_bytes-suc, ← word_bytes-suc, ← word_bytes-suc,
+          ← word_bytes-suc, ← word_bytes-suc, ← word_bytes-suc)
+        (ap (word_bytes n) (omega only))
+
+-- ---- The end of a command
+
+pub record Kept (s t : Core) : Type 0 where
+  pub registers : (r : ℕ) → 8 < r → t.register r ≡ s.register r
+  pub calls : t.calls ≡ s.calls
+
+pub kept_then : {s t u : Core} → Kept s t → Kept t u → Kept s u
+kept_then first second = record {
+  registers = λ r high. second.registers r high ∙ first.registers r high;
+  calls = second.calls ∙ first.calls;
+}
+
+mod _ {linked : Linked} {runner : Runner linked} {w : World runner} (station : Station runner w) where
+  -- A place that the command may write has its new bytes now, and nothing else changed.
+  pub ends : {bytes : ℕ → ℕ} (target size : ℕ) (wanted new result : ℕ → ℕ) (u t : Core)
+      → IsAt station.frame bytes u
+      → Kept u t
+      → ((a : ℕ) → t.bytes a ≡ written target size wanted u.bytes a)
+      → AllIn station.rights.may_write target size
+      → ((i : ℕ) → i < size → wanted i ≡ new i)
+      → ((a : ℕ) → result a ≡ written target size new bytes a)
+      → IsAt station.frame result t
+  ends {bytes} target size wanted new result u t at kept whole all same is_result = record {
+    pointer = kept.registers 9 omega ∙ at.pointer;
+    has_bytes = λ a aside.
+        by_test (in_range (range target size) a)
+          (λ inside.
+            whole a
+            ∙ ap (λ test. cond test (wanted (a - target)) (u.bytes a)) inside
+            ∙ same (a - target) (grind_qf only inside)
+            ∙ sym (is_result a ∙ ap (λ test. cond test (new (a - target)) (bytes a)) inside))
+          λ is_outside.
+            whole a
+            ∙ ap (λ test. cond test (wanted (a - target)) (u.bytes a)) is_outside
+            ∙ at.has_bytes a aside
+            ∙ sym (is_result a ∙ ap (λ test. cond test (new (a - target)) (bytes a)) is_outside);
+  }
+
+  -- What the code finds where the command may read
+  pub finds : {bytes : ℕ → ℕ} {u : Core} (source size i : ℕ)
+      → IsAt station.frame bytes u
+      → AllIn station.rights.may_read source size
+      → i < size
+      → u.bytes (source + i) ≡ bytes (source + i)
+  finds source _ i at all inside =
+      at.has_bytes (source + i)
+        (station.reads (source + i) (all _ (omega only) (omega only inside))).1
+
+  pub can_write : (start size : ℕ) → AllIn station.rights.may_write start size → AllIn (may_write w) start size
+  can_write start size all a above below = (station.writes a (all a above below)).0
+
+  pub can_read : (start size : ℕ) → AllIn station.rights.may_read start size → AllIn (may_read w) start size
+  can_read start size all a above below = (station.reads a (all a above below)).0
+
+-- ---- System calls
+
+mod _ {linked : Linked} {runner : Runner linked} {goal : Goal runner} {w : World runner}
+    {pc : ℕ} {s : Core} where
+  asks_for : (hash : ℕ) → At linked.text (I.system_call hash) pc → hash < 2 ^ 32
+      → outcome linked.text pc s ≡ asks hash (pc + 8)
+  unfolding outcome I.system_call operation_of
+  asks_for hash at small =
+      ap (λ (it : Slot).
+            perform (operation_of it.operation) it (slot_at linked.text (pc + 8)).number (pc + 8) s)
+          (slot_is 0x85 0 0 0 hash at omega)
+      ∙ ap (λ n. asks n (pc + 8)) (omega only small)
+
+  answered : (hash : ℕ) (call : M.SystemCall)
+      → At linked.text (I.system_call hash) pc
+      → hash < 2 ^ 32
+      → (M.system_call_of hash ≡ call) × ((t : Core) → M.MayAnswer call s t → Answers call s t)
+      → (IsWellFormed runner.setting w.memory s.bytes → AllowsCall (rights_of w) hash s)
+      → ((t : Core) → Answers call s t → From goal w (past (I.system_call hash) pc) t)
+      → From goal w pc s
+  unfolding I.system_call
+  answered hash call at small is may rest = assume_valid λ valid.
+      let known = asks_for hash at small in
+      run_counted
+        (subst⁻¹ (GoesOn (rights_of w) s _) known (may valid.well_formed))
+        λ counter after went.
+          let there = subst (λ how. M.Goes how s counter after) known went in
+          forget_instruction (
+            same_address (sym (there.0 ∙ ap (pc +◌) (sym (size_of_slot 0x85 0 0 0 hash)))) (
+              rest after (is.1 after (subst (λ it. M.MayAnswer it s after) is.0 there.1))))
+
+  pub step_move :
+      At linked.text (I.system_call move_hash) pc
+      → AllIn (may_read w) (s.register 2) (s.register 3)
+      → AllIn (may_write w) (s.register 1) (s.register 3)
+      → ((t : Core) → Answers moves_bytes s t → From goal w (past (I.system_call move_hash) pc) t)
+      → From goal w pc s
+  unfolding M.system_call_of
+  step_move at can_read can_write =
+      answered move_hash moves_bytes at omega (refl, λ _ it. it) λ well_formed.
+        (allows w well_formed (some (reads (range (s.register 2) (s.register 3)))) can_read,
+          allows w well_formed (some (writes (range (s.register 1) (s.register 3)))) can_write)
+
+  pub step_fill :
+      At linked.text (I.system_call fill_hash) pc
+      → AllIn (may_write w) (s.register 1) (s.register 3)
+      → ((t : Core) → Answers fills_bytes s t → From goal w (past (I.system_call fill_hash) pc) t)
+      → From goal w pc s
+  unfolding M.system_call_of
+  step_fill at can_write =
+      answered fill_hash fills_bytes at omega (refl, λ _ it. it) λ well_formed.
+        allows w well_formed (some (writes (range (s.register 1) (s.register 3)))) can_write

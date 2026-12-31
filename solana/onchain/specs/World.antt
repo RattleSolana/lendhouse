@@ -1,0 +1,85 @@
+-- What a program's system calls say about the memory that it shares with Solana: its input and its heap.
+--
+-- On Solana, `pread64(_, buffer, size, address)` and `pwrite64(_, bytes, size, address)` read and write at an address,
+-- and `write(hash, words, size)` copies the words to the start of the heap, takes the first five as arguments and
+-- makes the call with this hash. ../../machine/src/Story.antt has the same meaning, over the machine.
+--
+-- What Solana's own calls leave in memory isn't known here. So `answers` stands for it: `answers k` is the memory
+-- after the call number k. A claim holds for all `answers`, and says what it needs of them.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.std.specs.System.Io use Exchange
+from RattleGuarantees.Calls use is_named
+from solana.Bytes use field
+from native.Bool use leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- The byte at each address
+abbrev pub World : Type 0
+World = ℕ → ℕ
+
+abbrev pub HEAP : ℕ
+HEAP = 0x300000000
+
+abbrev pub INPUT : ℕ
+INPUT = 0x400000000
+
+abbrev pub read : World → (size address : ℕ) → List ℕ
+read w zero _ = []
+read w (suc size) address = w address ∷ read w size (suc address)
+
+-- The number in the 8 bytes from there on, lowest first
+abbrev pub number : World → ℕ → ℕ
+number w address = field 8 0 (read w 8 address)
+
+abbrev pub put : (address : ℕ) → List ℕ → World → World
+put address bytes w at =
+    cond (leb address at && ltb at (address + length bytes)) (get_or bytes (at - address) 0) (w at)
+
+-- One of Solana's own calls. `words` is what was sent for its arguments, and `before` the memory that it found.
+pub record Ask : Type 0 where
+  pub hash : ℕ
+  pub words : List ℕ
+  pub before : World
+
+pub record State : Type 0 where
+  pub world : World
+  pub asked : List Ask
+
+abbrev pub begin : World → State
+begin w = record { world = w; asked = [] }
+
+abbrev pub argument : ℕ → Exchange → ℕ
+argument i call = get_or call.request.arguments i 0
+
+abbrev pub sent : Exchange → List ℕ
+sent call = get_or call.request.sent 0 []
+
+abbrev pub got : Exchange → List ℕ
+got call = get_or call.received 0 []
+
+abbrev pub ask : Exchange → World → Ask
+ask call w = record { hash = argument 0 call; words = sent call; before = put HEAP (sent call) w }
+
+-- What a call does to the memory
+abbrev pub step : (answers : ℕ → World) → State → Exchange → State
+step answers s call =
+    cond (is_named "write" call.request.name)
+      (record { world = answers (length s.asked); asked = s.asked ++ [ ask call s.world ] })
+      (cond (is_named "pwrite64" call.request.name) (record s { world = put (argument 2 call) (sent call) s.world }) s)
+
+abbrev pub run : (answers : ℕ → World) → State → List Exchange → State
+run answers s [] = s
+run answers s (call ∷ calls) = run answers (step answers s call) calls
+
+-- A read gives what is there.
+abbrev pub ReadsWell : State → Exchange → Type 0
+ReadsWell s call =
+    is_named "pread64" call.request.name ≡ true
+    → got call ≡ read s.world (argument 1 call) (argument 2 call)
+
+abbrev pub Honest : (answers : ℕ → World) → State → List Exchange → Type 0
+Honest answers s [] = Unit {0}
+Honest answers s (call ∷ calls) = ReadsWell s call × Honest answers (step answers s call) calls

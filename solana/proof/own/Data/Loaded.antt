@@ -1,0 +1,37 @@
+-- Parts of this are Rattle's, from its bootstrap/proof/src/Data/Loaded.antt, and changed (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- Where items are in the machine's memory.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use StaticId
+from RattleMini.Item use Item, Places
+from RattleMiniProof.Data.Given use IsGiven, address_in
+from RattleMiniProof.Host use IsAt
+from std.Bool use Bool, true
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+mod _ (base : ℕ) (places : Places) where
+  pub is_at_address : (item : Item)
+      → is_some (places item) ≡ true
+      → IsAt base places item (address_in base places item)
+  is_at_address item =
+      elim (places item)
+        as (λ found.
+          is_some found ≡ true
+          → (offset : ℕ) × (found ≡ some offset)
+            × (elim found [ some n ↦ base + n | none ↦ 0 ] ≡ base + offset)) [
+              | some offset ↦ λ _. (offset, refl, refl)
+              | none ↦ λ never. absurd (cc only never)
+            ]
+
+  pub is_mapped : {known : (address : ℕ) → Option ℕ} {program : Program} {is_listed : StaticId → Bool}
+      → IsGiven known base places program is_listed
+      → (item : Item)
+      → is_some (places item) ≡ true
+      → (0 < address_in base places item) × (address_in base places item + 8 < 2 ^ 47)
+  is_mapped given item placed =
+      let (offset, found, is_at) = is_at_address item placed in
+      omega only (is_at, given.is_there item offset found, given.is_above_null)

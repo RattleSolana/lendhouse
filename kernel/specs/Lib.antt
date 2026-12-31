@@ -1,0 +1,193 @@
+-- What the kernel's values stand for in the model
+--
+-- The kernel sees no quotes and no vaults: a price has been worked out before, and the program around it moves what
+-- they count. So these take them as an `Outside`. A vault has what the kernel counts and a surplus, from
+-- donations, that no operation changes.
+pub mod Facts
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.kernel.types use
+    ledger-Standing, ledger-Collateral, ledger-Deal, ledger-Entry, ledger-Limits, ledger-Listing, ledger-Loan, ledger-Payment,
+    ledger-Pool, ledger-Portfolio, ledger-Price, ledger-Quote, ledger-Track, ledger-Trade
+from RattleGenerated.Prelude use None, Option, Some
+from lendhouse.Breaker use Track
+from lendhouse.Local use Collateral, Loan, Price
+from lendhouse.Standing use Standing, Trade
+from lendhouse.Spec use
+    BPS, Entry, Listing, MAX-INDEX, MAX-RESERVE, ONE, PRICE-BOUND, Payment, Pool, Portfolio, Quote, Terms
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option as Maybe, none, some
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+pub record Outside : Type 0 where
+  pub quote : Quote
+  pub surplus : ℕ
+
+-- A quote that the kernel could read. One that it couldn't isn't formed.
+abbrev pub quote : ledger-Quote → Quote
+quote q = record { formed = true; low = q.low; high = q.high; time = q.time; settled = q.settled }
+
+abbrev pub track : ledger-Track → Track
+track t = record {
+  low = t.low;
+  high = t.high;
+  time = t.time;
+  settled = t.settled;
+  refLow = t.ref_low;
+  refHigh = t.ref_high;
+  refTime = t.ref_time;
+  band = t.band;
+  steady = t.steady;
+}
+
+abbrev pub entry : ledger-Entry → Entry
+entry e = record { asset = e.asset; amount = e.amount }
+
+abbrev pub portfolio : ledger-Portfolio → Portfolio
+portfolio p = record { held = map entry p.held; debts = map entry p.debts; flag = p.flag }
+
+abbrev pub listing : Outside → ledger-Listing → Listing
+listing o l = record {
+  quote = o.quote;
+  maxPrice = l.limits.max_price;
+  maxAge = l.limits.max_age;
+  expiry = l.limits.expiry;
+  initial = l.weights.initial;
+  maintenance = l.weights.maintenance;
+  bonus = l.weights.bonus;
+  leastBonus = l.weights.least_bonus;
+  cap = l.cap;
+  total = l.total;
+  vault = l.total + o.surplus;
+}
+
+abbrev pub pool : Outside → ledger-Pool → Pool
+pool o p = record {
+  quote = o.quote;
+  maxPrice = p.limits.max_price;
+  maxAge = p.limits.max_age;
+  expiry = p.limits.expiry;
+  weight = p.terms.weight;
+  base = p.terms.curve.base;
+  kink = p.terms.curve.kink;
+  slope1 = p.terms.curve.slope_1;
+  slope2 = p.terms.curve.slope_2;
+  debtCap = p.terms.debt_cap;
+  lossLimit = p.terms.loss_limit;
+  minDebt = p.terms.min_debt;
+  cut = p.terms.cut;
+  outflow = p.terms.outflow;
+  window = p.terms.window;
+  cash = p.cash;
+  performing = p.performing;
+  flagged = p.flagged;
+  lost = p.lost;
+  reserve = p.reserve;
+  index = p.index;
+  shares = p.shares;
+  lastTime = p.last_time;
+  room = p.room;
+  vault = p.cash + o.surplus;
+}
+
+abbrev pub price : ledger-Price → Price
+price p = record {
+  fresh = p.fresh;
+  low = p.low;
+  high = p.high;
+  within-limit = p.within_limit;
+  sale = p.sale;
+  last = p.last;
+  last-low = p.last_low;
+}
+
+abbrev pub collateral : ledger-Collateral → Collateral
+collateral c = record {
+  initial = c.weights.initial;
+  maintenance = c.weights.maintenance;
+  bonus = c.weights.bonus;
+  least-bonus = c.weights.least_bonus;
+  price = price c.price;
+}
+
+abbrev pub loan : Outside → ledger-Loan → Loan
+loan o l = record { pool = pool o l.pool; price = price l.price }
+
+-- `o` says what is outside of the pool of each place.
+abbrev pub loans : (ℕ → Outside) → List ledger-Loan → List Loan
+loans o [] = []
+loans o (l ∷ ls) = loan (o zero) l ∷ loans (λ i. o (suc i)) ls
+
+abbrev pub standing : (ℕ → Outside) → ledger-Standing → Standing
+standing o a = record {
+  portfolio = portfolio a.portfolio;
+  collateral = map collateral a.collateral;
+  loans = loans o a.loans;
+}
+
+abbrev pub payment : ledger-Payment → Payment
+payment p = record { cleared = p.cleared; cost = p.cost }
+
+abbrev pub deal : ledger-Deal → Terms
+deal d = record { most = d.most; bonus = d.bonus }
+
+abbrev pub trade : ledger-Trade → Trade
+trade t = record { cost = t.cost; seized = t.seized }
+
+-- What the arithmetic of a pool relies on
+pub record Sound (p : ledger-Pool) : Type 0 where
+  pub kink : (0 < p.terms.curve.kink) × (p.terms.curve.kink < BPS)
+  pub index : (ONE ≤ p.index) × (p.index ≤ MAX-INDEX)
+  pub cut : p.terms.cut ≤ 5000
+  pub window : 0 < p.terms.window
+  pub reserve : p.reserve ≤ MAX-RESERVE
+
+-- The debt shares of portfolios with a flag, or without
+abbrev pub bucket : Bool → ledger-Pool → ℕ
+bucket flag p = cond flag p.flagged p.performing
+
+-- The pools have the debts of this portfolio, and their totals fit. A standing of a reachable world is like that.
+abbrev pub Backed : ledger-Standing → Type 0
+Backed a =
+    (i : ℕ) (e : ledger-Entry) (l : ledger-Loan)
+    → get_elem? a.portfolio.debts i ≡ some e
+    → get_elem? a.loans i ≡ some l
+    → 0 < e.amount
+    → (e.amount ≤ bucket a.portfolio.flag l.pool) × (l.pool.performing + l.pool.flagged < 2 ^ 64)
+
+-- The collateral at this place: its price isn't 0 if it is fresh, since such a quote is malformed.
+abbrev pub Priced : ledger-Standing → ℕ → Type 0
+Priced a i =
+    (c : ledger-Collateral)
+    → get_elem? a.collateral i ≡ some c
+    → c.price.fresh ≡ true
+    → 0 < c.price.sale
+
+-- A refusal. The model never accepts what one of these says of.
+abbrev pub Refuses : {A : Type 0} → Maybe A → Type 0
+Refuses {A} answer = (a : A) → answer ≡ some a → ⊥
+
+-- What the tests of a standing rely on. Without it, a debt's cost might not fit into 128 bits.
+abbrev pub Ready : ledger-Standing → Type 0
+Ready a =
+    (i : ℕ) (l : ledger-Loan)
+    → get_elem? a.loans i ≡ some l
+    → Sound l.pool × (l.price.high < PRICE-BOUND) × (l.price.last < PRICE-BOUND)
+
+-- A test of local-healthy's kind, of a standing
+abbrev pub test : (List Entry → List Collateral → List Entry → List Loan → Bool) → Standing → Bool
+test f a = f a.portfolio.held a.collateral a.portfolio.debts a.loans
+
+-- Where a pool's price and tokens are read from isn't in the kernel's `Standing`: `q` has the
+-- quotes, and `s` the surpluses.
+abbrev pub read-standing : (ℕ → Quote) → ledger-Standing → (ℕ → ℕ) → Standing
+read-standing q a s = standing (λ i. record { quote = q i; surplus = s i }) a
+
+-- Where nothing outside matters
+abbrev pub nothing : Outside
+nothing = record { quote = record { formed = false; low = 0; high = 0; time = 0; settled = false }; surplus = 0 }
+

@@ -1,0 +1,51 @@
+-- How the chain's accounts are those of the memory that Solana shares with a program: what it gives the program at the
+-- start, and what it takes from it at the end. This is assumed of Solana, for each run.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.onchain.specs.Input use Head, accounts, program
+from Rattle.onchain.specs.World use INPUT, World, number, read
+from solana.Chain use Chain, Key, Stored
+from native.Bool use leb, ltb
+from native.List use get_elem?, length
+from std.Bool use cond
+from std.List use []
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- The account that the memory has at `start`. ../specs/Input.antt has the layout.
+abbrev pub held : World → (start : ℕ) → Stored
+held w start = record {
+  owner = read w 32 (start + 40);
+  funded = ltb 0 (number w (start + 72));
+  bytes = read w (number w (start + 80)) (start + 88);
+}
+
+-- `S` is the chain before, and `w` the memory at the start.
+pub record Given (id : Key) (S : Chain) (w : World) : Type 0 where
+  pub runs : program w ≡ id
+  pub each : (i : ℕ) (h : Head) → get_elem? (accounts w) i ≡ some h → S h.key ≡ held w h.place.start
+  -- An account that is given twice stands there once.
+  pub once : (i j : ℕ) (h h' : Head)
+      → get_elem? (accounts w) i ≡ some h
+      → get_elem? (accounts w) j ≡ some h'
+      → h.key ≡ h'.key
+      → h.place.start ≡ h'.place.start
+
+-- The memory of the accounts is as it was.
+abbrev pub Quiet : (before after : World) → Type 0
+Quiet before after = (address : ℕ) → INPUT ≤ address → after address ≡ before address
+
+-- `S'` is the chain after, and `last` the memory then.
+pub record Left (S S' : Chain) (w last : World) : Type 0 where
+  pub each : (i : ℕ) (h : Head) → get_elem? (accounts w) i ≡ some h → S' h.key ≡ held last h.place.start
+  -- What isn't given can't be changed.
+  pub others : (k : Key)
+      → ((i : ℕ) (h : Head) → get_elem? (accounts w) i ≡ some h → h.key ≡ k → ⊥)
+      → S' k ≡ S k
+
+-- An account as a program sees it that reads at most `limit` bytes of each: with all of its data, or without any
+abbrev pub cut_to : (limit : ℕ) → Stored → Stored
+cut_to limit a = record a { bytes = cond (leb (length a.bytes) limit) a.bytes [] }
+
+abbrev pub shown_to : (limit : ℕ) → Chain → Chain
+shown_to limit S k = cut_to limit (S k)

@@ -1,0 +1,57 @@
+-- The old texts are Rattle's, from the file with this name in its bootstrap/proof (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- and the new ones are changes of them. ../tree.py applies them.
+
+==== What can't be compiled has no code here, so there is no stub to prove. The position isn't needed.
+from RattleMini.Control use function_code, or_stub
+---- becomes
+==== 
+from RattleMini.Statements.Calls use or_invalid, prologue, stub
+---- becomes
+from RattleMini.Statements.Calls use or_invalid
+from Solana.Calls use prologue
+==== 
+    Entered, Planned, activation_of, outermost, prologue_runs, stub_runs
+---- becomes
+    Entered, Planned, activation_of, outermost, prologue_runs
+==== 
+    (is_at : host.chip.program_counter start.cpu.registers ≡ linked.start + offset) where
+---- becomes
+    (is_at : start.cpu.registers.counter ≡ linked.start + offset) where
+==== 
+  stub_simulates : At linked.text (stub host.places offset) (linked.start + offset) → Simulates
+…
+  mod _ (planned : Planned host site start is_entry) where
+---- becomes
+  mod _ (planned : Planned host site start is_entry) where
+==== 
+    first_code = prologue host.places planned.plan (length planned.f.parameters) offset
+---- becomes
+    first_code = prologue host.places planned.plan (length planned.f.parameters)
+==== 
+            (host.setting.program.functions site.callee.id)
+            site.callee offset)
+          (linked.start + offset)
+---- becomes
+            (host.setting.program.functions site.callee.id)
+            site.callee)
+          (linked.start + offset)
+==== 
+              λ context. compiled_in host.setting.program.declarations host.places context f offset)
+---- becomes
+              λ context. compiled_in host.setting.program.declarations host.places context f)
+==== 
+  own_entry_simulates :
+…
+pub simulates :
+---- becomes
+pub simulates :
+==== 
+        (function_code host.setting.program.declarations host.places host.setting.program.functions
+          site.callee offset)
+---- becomes
+        (compiled host.setting.program.declarations host.places
+          (host.setting.program.functions site.callee.id) site.callee)
+==== 
+    own_entry_simulates host site start
+---- becomes
+    compiled_simulates host site start

@@ -1,0 +1,51 @@
+//! The accounts of the token program
+
+use crate::bytes::{holds_key, read_u32, read_u64, Key};
+
+ghost { from solana.Bytes use bytes-of as bytes_of, field, piece };
+ghost { from native.List use length };
+ghost { from std.List use ◌∷◌ };
+
+pub const TOKEN_SIZE: usize = 165;
+
+/// The token program: `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`
+pub const TOKEN_PROGRAM: Key = [
+    6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237, 95, 91, 55,
+    145, 58, 140, 245, 133, 126, 255, 0, 169,
+];
+
+pub fn token_amount(raw: &[u8]) -> u64
+    requires { length raw.now ≡ types.token-TOKEN_SIZE }
+    ensures { result ≡ field 8 64 raw.now }
+{
+    read_u64(raw, 64)
+}
+
+/// Whether a token account belongs to `authority`, works, and gives nobody else any right to it
+pub fn safe_vault(raw: &[u8], authority: &Key) -> bool
+    requires { length raw.now ≡ types.token-TOKEN_SIZE }
+    ensures {
+        result ≡ true
+        → (piece 32 32 raw.now ≡ authority.now)
+          × (field 1 108 raw.now ≡ 1)
+          × (field 4 72 raw.now ≡ 0)
+          × (field 4 129 raw.now ≡ 0)
+    }
+    ensures met {
+        piece 32 32 raw.now ≡ authority.now
+        → field 1 108 raw.now ≡ 1
+        → field 4 72 raw.now ≡ 0
+        → field 4 129 raw.now ≡ 0
+        → result ≡ true
+    }
+{
+    holds_key(raw, 32, authority) && raw[108] == 1 && read_u32(raw, 72) == 0 && read_u32(raw, 129) == 0
+}
+
+/// What the token program is asked for: a `Transfer` of `amount` atoms
+pub fn transfer_data(amount: u64) -> [u8; 9]
+    ensures { result ≡ 3 ∷ bytes_of 8 amount }
+{
+    let bytes = amount.to_le_bytes();
+    [3, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]
+}

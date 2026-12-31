@@ -1,0 +1,108 @@
+-- What ../src/program.rt finds in the account, shows to the kernel, and stores
+from RattleGenerated.Prelude use ThisTarget
+mod Program ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kernel.specs as kernel
+from Rattle.minimal.crate.contracts use program-NOTHING_OWED-value
+use Rattle.minimal.specs as specs
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.kernel.specs.Facts use accrued_sound, ok_same
+from Rattle.kernel.types use ledger-Listing, ledger-Loan, ledger-Pool, ledger-PRICE_BOUND
+from Rattle.minimal.crate.needs use
+    program-byte-returns-goal, program-own_seat-returns-goal, program-save-returns-goal, program-seat-returns-goal,
+    program-standing-returns-goal, program-until_now-returns-goal
+from Rattle.minimal.types use layout-Seat, program-Flow
+from lendhouse.Lists use some_injective
+from lendhouse.Settings use settings
+from lendhouse.Spec use Listing, Pool, Quote, accruePool, update
+from lendhouse.Standing use local-redeem, local-supply
+from minimal.Book use Seat, head-in, no-collateral, no-loan, quote-in, seat-in, seat-of, shown
+from minimal.Turns use Turn, asker, seat
+from minimal.Writing use Rewrites, counted_is, seat_read, then_seat, with-count, with-total
+from native.List use get_elem?
+from solana.Bytes use piece
+from solana.Chain use Key
+from solana.Loops use byte_in
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub program-byte-returns {𝓁} : program-byte-returns-goal {𝓁}
+program-byte-returns known = sym (byte_in known.args.at known.element-data.value known.args.data.now known.element-data.is)
+
+pub program-seat-returns {𝓁} : program-seat-returns-goal {𝓁}
+unfolding head-in
+program-seat-returns known s is =
+    let fine = known.check.ensures.ok known.in_ok-check.is in
+    let count = known.read_u64-count.ensures.value in
+    rw (sym (ok_same is)) (grind_qf fine, subst (λ n. known.args.place < n) count (grind_qf fine), known.read_seat.ensures.value)
+
+pub program-own_seat-returns {𝓁} : program-own_seat-returns-goal {𝓁}
+program-own_seat-returns known s is =
+    let (few, there, seat) = known.seat-seat.ensures.value _ known.in_ok-seat.is in
+    let who : (seat-in known.args.raw.now known.args.place).who ≡ known.args.who.now =
+      ap (λ (s : minimal.Book.Seat). s.who) (seat_read known.args.raw.now known.args.place)
+        ∙ subst (λ at. piece at 32 known.args.raw.now ≡ known.args.who.now) known.seat_start.ensures.value
+          (known.holds_key.ensures.value.0 (known.check.ensures.ok known.in_ok-check.is)) in
+    rw (sym (ok_same is)) (few, there, subst (λ who. specs.seat who known.in_ok-seat.field-0 ≡ seat-in known.args.raw.now known.args.place) who seat)
+
+-- There is no surplus, in the kernel's words or in this program's.
+pub plus_none : (n : ℕ) → n + 0 ≡ n
+plus_none n = omega
+
+pub plain : (q : Quote) (b : ledger-Pool) → kernel.pool (specs.outside q) b ≡ specs.pool q b
+plain q b = λ i. record (specs.pool q b) { vault = plus_none b.cash i }
+
+pub plain_listing : (q : Quote) (l : ledger-Listing) → kernel.listing (specs.outside q) l ≡ specs.listing q l
+plain_listing q l = λ i. record (specs.listing q l) { vault = plus_none l.total i }
+
+pub program-until_now-returns {𝓁} : program-until_now-returns-goal {𝓁}
+program-until_now-returns known new is = elim known.if-asked.branch [
+    | inl way ↦
+      let done = sym way.value-is ∙ is in
+      rw way.if-asked.is
+        (accrued_sound known.args.now known.args.pool new known.requires (way.accrue.ensures.value new kernel.nothing done), λ q.
+          sym (plain q new) ∙ way.accrue.ensures.value new (specs.outside q) done ∙ ap (accruePool known.args.now) (plain q known.args.pool))
+    | inr way ↦ rw (way.if-asked.is, sym (ok_same (sym way.value-is ∙ is))) (known.requires, λ q. refl)
+  ]
+
+abbrev Good : ledger-Loan → Type 0
+Good l = specs.Sound l.pool × (l.price.high < ledger-PRICE_BOUND) × (l.price.last < ledger-PRICE_BOUND)
+
+each : {w x y z : ledger-Loan} → Good w → Good x → Good y → Good z → (i : ℕ) (l : ledger-Loan) → get_elem? [ w, x, y, z ] i ≡ some l → Good l
+each W X Y Z zero l at = subst Good (some_injective at) W
+each W X Y Z (suc zero) l at = subst Good (some_injective at) X
+each W X Y Z (suc (suc zero)) l at = subst Good (some_injective at) Y
+each W X Y Z (suc (suc (suc zero))) l at = subst Good (some_injective at) Z
+each W X Y Z (suc (suc (suc (suc i)))) l at = absurd grind
+
+nothing {𝓁} : Good (program-NOTHING_OWED-value {𝓁})
+nothing = (record { kink = (omega, omega); index = (omega, omega); cut = omega; window = omega; reserve = omega }, omega, omega)
+
+pub program-standing-returns {𝓁} : program-standing-returns-goal {𝓁}
+unfolding shown
+program-standing-returns known = (each (known.requires.1, known.read_price-2.ensures.value.1, known.read_price-2.ensures.value.2) (nothing {𝓁}) (nothing {𝓁}) (nothing {𝓁}), λ who. λ i. record {
+    portfolio = known.portfolio.ensures.value who i;
+    collateral = [
+      record {
+        initial = known.args.listing.weights.initial;
+        maintenance = known.args.listing.weights.maintenance;
+        bonus = known.args.listing.weights.bonus;
+        least-bonus = known.args.listing.weights.least_bonus;
+        price = known.read_price.ensures.value.0 i;
+      },
+      no-collateral, no-collateral, no-collateral, no-collateral, no-collateral, no-collateral, no-collateral
+    ];
+    loans = [ record { pool = plain (quote-in 328 known.args.raw.now) known.args.pool i; price = known.read_price-2.ensures.value.0 i }, no-loan, no-loan, no-loan ];
+  })
+
+pub program-save-returns {𝓁} : program-save-returns-goal {𝓁}
+program-save-returns known =
+    let (circle, few) = known.requires in
+    let one = known.write_counts.ensures.value in
+    rw known.end-raw
+      (subst
+        (λ who. Rewrites known.borrow-write_seat.new (specs.saved known.args.total known.args.pool.now (head-in known.args.raw.old))
+          (update (seat-in known.args.raw.old) known.args.place (specs.seat who known.args.seat)))
+        (ap (λ (s : Seat). s.who) (one.seated known.args.place few)) (then_seat one known.write_seat.ensures.value))

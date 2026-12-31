@@ -1,0 +1,287 @@
+-- The data of an account, as a list of bytes: reading a field, and writing one in place
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, leb
+from native.List use drop, length, set, take
+from native.Nat use div-add-mod, pow-suc
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The `n` bytes from `place` on
+abbrev pub piece : ℕ → ℕ → List ℕ → List ℕ
+piece place n xs = take n (drop place xs)
+
+-- `xs` with `new` written over it from `place` on. What would pass the end is lost.
+abbrev pub overlay : ℕ → List ℕ → List ℕ → List ℕ
+overlay place new [] = []
+overlay zero [] (x ∷ xs) = x ∷ xs
+overlay zero (b ∷ new) (x ∷ xs) = b ∷ overlay zero new xs
+overlay (suc place) new (x ∷ xs) = x ∷ overlay place new xs
+
+pub overlay_length : (place : ℕ) (new xs : List ℕ) → length (overlay place new xs) ≡ length xs
+overlay_length place new [] = refl
+overlay_length zero [] (x ∷ xs) = refl
+overlay_length zero (b ∷ new) (x ∷ xs) = ap suc (overlay_length zero new xs)
+overlay_length (suc place) new (x ∷ xs) = ap suc (overlay_length place new xs)
+
+pub overlay_none : (place : ℕ) (xs : List ℕ) → overlay place [] xs ≡ xs
+overlay_none place [] = refl
+overlay_none zero (x ∷ xs) = refl
+overlay_none (suc place) (x ∷ xs) = ap (λ l. x ∷ l) (overlay_none place xs)
+
+-- One step of the loop that writes
+pub overlay_next : (place : ℕ) (new : List ℕ) (b : ℕ) (xs : List ℕ)
+    → set (overlay place new xs) (place + length new) b ≡ overlay place (new ++ [ b ]) xs
+overlay_next place new b [] = refl
+overlay_next zero [] b (x ∷ xs) = grind
+overlay_next zero (c ∷ new) b (x ∷ xs) =
+    let step = overlay_next zero new b xs in
+    let at : 0 + length (c ∷ new) ≡ suc (0 + length new) = omega in
+    rw at (ap (λ l. c ∷ l) step)
+overlay_next (suc place) new b (x ∷ xs) =
+    let at : suc place + length new ≡ suc (place + length new) = omega in
+    rw at (ap (λ l. x ∷ l) (overlay_next place new b xs))
+
+-- What was written is there.
+pub piece_new : (place : ℕ) (new xs : List ℕ)
+    → place + length new ≤ length xs
+    → piece place (length new) (overlay place new xs) ≡ new
+piece_new place [] xs h = refl
+piece_new place (b ∷ new) [] h = absurd (omega h)
+piece_new zero (b ∷ new) (x ∷ xs) h = ap (λ l. b ∷ l) (piece_new zero new xs (omega h))
+piece_new (suc place) (b ∷ new) (x ∷ xs) h = piece_new place (b ∷ new) xs (omega h)
+
+-- What lies before or after it is as it was.
+pub piece_before : (at n place : ℕ) (new xs : List ℕ)
+    → at + n ≤ place
+    → piece at n (overlay place new xs) ≡ piece at n xs
+piece_before at n place new [] h = refl
+piece_before zero zero place new (x ∷ xs) h = refl
+piece_before zero (suc n) zero new (x ∷ xs) h = absurd (omega h)
+piece_before zero (suc n) (suc place) new (x ∷ xs) h =
+    ap (λ l. x ∷ l) (piece_before zero n place new xs (omega h))
+piece_before (suc at) n zero new (x ∷ xs) h = absurd (omega h)
+piece_before (suc at) n (suc place) new (x ∷ xs) h = piece_before at n place new xs (omega h)
+
+pub piece_after : (at n place : ℕ) (new xs : List ℕ)
+    → place + length new ≤ at
+    → piece at n (overlay place new xs) ≡ piece at n xs
+piece_after at n place new [] h = refl
+piece_after at n zero [] (x ∷ xs) h = refl
+piece_after zero n zero (b ∷ new) (x ∷ xs) h = absurd (omega h)
+piece_after (suc at) n zero (b ∷ new) (x ∷ xs) h = piece_after at n zero new xs (omega h)
+piece_after zero n (suc place) new (x ∷ xs) h = absurd (omega h)
+piece_after (suc at) n (suc place) new (x ∷ xs) h = piece_after at n place new xs (omega h)
+
+take_inside : (n m : ℕ) (xs : List ℕ) → n ≤ m → take n (take m xs) ≡ take n xs
+take_inside zero m xs h = refl
+take_inside (suc n) zero xs h = absurd (omega h)
+take_inside (suc n) (suc m) [] h = refl
+take_inside (suc n) (suc m) (x ∷ xs) h = ap (λ l. x ∷ l) (take_inside n m xs (omega h))
+
+-- What starts alike has the same pieces there.
+pub piece_inside : (at n m : ℕ) (xs : List ℕ) → at + n ≤ m → piece at n (piece 0 m xs) ≡ piece at n xs
+piece_inside zero n m xs h = take_inside n m xs (omega h)
+piece_inside (suc at) n zero xs h = absurd (omega h)
+piece_inside (suc at) n (suc m) [] h = refl
+piece_inside (suc at) n (suc m) (x ∷ xs) h = piece_inside at n m xs (omega h)
+
+-- Numbers
+
+-- The low `count` bytes of a number, the lowest first, and back. Rattle's `core` has the same two.
+abbrev pub bytes-of : ℕ → ℕ → List ℕ
+bytes-of zero n = []
+bytes-of (suc count) n = n % 256 ∷ bytes-of count (n / 256)
+
+abbrev pub number : List ℕ → ℕ
+number [] = 0
+number (b ∷ rest) = b + 256 * number rest
+
+pub bytes_length : (count n : ℕ) → length (bytes-of count n) ≡ count
+bytes_length zero n = refl
+bytes_length (suc count) n = ap suc (bytes_length count (n / 256))
+
+pub number_bytes : (count n : ℕ) → n < 256 ^ count → number (bytes-of count n) ≡ n
+number_bytes zero n h = omega h
+number_bytes (suc count) n h =
+    let power : 256 ^ suc count ≡ 256 ^ count * 256 = pow-suc 256 count in
+    let less : n / 256 < 256 ^ count = omega (h, power) in
+    omega (number_bytes count (n / 256) less, div-add-mod n 256)
+
+-- The number in the `n` bytes from `at` on
+abbrev pub field : ℕ → ℕ → List ℕ → ℕ
+field n at xs = number (piece at n xs)
+
+pub field_new : (count at n : ℕ) (xs : List ℕ)
+    → n < 256 ^ count
+    → at + count ≤ length xs
+    → field count at (overlay at (bytes-of count n) xs) ≡ n
+field_new count at n xs small fits =
+    let long = bytes_length count n in
+    let there = piece_new at (bytes-of count n) xs (rw long fits) in
+    ap number (ap (λ k. piece at k (overlay at (bytes-of count n) xs)) (sym long) ∙ there)
+      ∙ number_bytes count n small
+
+-- Several numbers
+
+-- A number, with its place and how many bytes it takes
+pub record Write : Type 0 where
+  pub place : ℕ
+  pub width : ℕ
+  pub value : ℕ
+
+abbrev pub store : ℕ → ℕ → ℕ → Write
+store place width value = record { place = place; width = width; value = value }
+
+abbrev pub write : Write → List ℕ → List ℕ
+write w xs = overlay w.place (bytes-of w.width w.value) xs
+
+-- Writes each number at its place, in this order.
+abbrev pub write-all : List Write → List ℕ → List ℕ
+write-all [] xs = xs
+write-all (w ∷ rest) xs = write-all rest (write w xs)
+
+pub write_length : (w : Write) (xs : List ℕ) → length (write w xs) ≡ length xs
+write_length w xs = overlay_length w.place (bytes-of w.width w.value) xs
+
+pub write-all_length : (ws : List Write) (xs : List ℕ) → length (write-all ws xs) ≡ length xs
+write-all_length [] xs = refl
+write-all_length (w ∷ rest) xs = write-all_length rest (write w xs) ∙ write_length w xs
+
+-- That a write leaves these `n` bytes alone
+abbrev pub apart : ℕ → ℕ → Write → Bool
+apart at n w = leb (w.place + w.width) at || leb (at + n) w.place
+
+abbrev pub is-there : ℕ → ℕ → Write → Bool
+is-there at n w = eqb w.place at && eqb w.width n
+
+-- What the number in these `n` bytes becomes, if it was `was`
+abbrev pub becomes : ℕ → ℕ → List Write → ℕ → ℕ
+becomes at n [] was = was
+becomes at n (w ∷ rest) was = becomes at n rest (cond (is-there at n w) w.value was)
+
+-- That each write is to exactly these bytes, or leaves them alone
+abbrev pub in-place : ℕ → ℕ → List Write → Bool
+in-place at n [] = true
+in-place at n (w ∷ rest) = (is-there at n w || apart at n w) && in-place at n rest
+
+-- That each number fits in its bytes, and these in `size`
+pub data Writable (size : ℕ) : List Write → Type 0 where
+  done : Writable size []
+  fits : {w : Write} {rest : List Write}
+      → w.value < 256 ^ w.width
+      → w.place + w.width ≤ size
+      → Writable size rest
+      → Writable size (w ∷ rest)
+
+field_kept : (at n : ℕ) (w : Write) (xs : List ℕ)
+    → apart at n w ≡ true
+    → piece at n (write w xs) ≡ piece at n xs
+field_kept at n w xs h = go (grind_qf h)
+  where
+    go : (w.place + w.width ≤ at) ⊎ (at + n ≤ w.place) → piece at n (write w xs) ≡ piece at n xs
+    go (inl before) =
+        piece_after at n w.place (bytes-of w.width w.value) xs (rw (bytes_length w.width w.value) before)
+    go (inr after) = piece_before at n w.place (bytes-of w.width w.value) xs after
+
+pub field_written : {size : ℕ} (at n : ℕ) (ws : List Write) (xs : List ℕ)
+    → length xs ≡ size
+    → Writable size ws
+    → in-place at n ws ≡ true
+    → field n at (write-all ws xs) ≡ becomes at n ws (field n at xs)
+field_written at n [] xs long can h = refl
+field_written at n (w ∷ rest) xs long (fits small fit can) h =
+    field_written at n rest (write w xs) (write_length w xs ∙ long) can (grind_qf h)
+      ∙ ap (becomes at n rest) (go (is-there at n w) refl)
+  where
+    go : (c : Bool) → is-there at n w ≡ c → field n at (write w xs) ≡ cond c w.value (field n at xs)
+    go true e =
+        let same : at ≡ w.place = grind_qf in
+        let wide : n ≡ w.width = grind_qf in
+        rw (same, wide) (field_new w.width w.place w.value xs small (rw long fit))
+    go false e = ap number (field_kept at n w xs (grind_qf (h, e)))
+
+-- That no write touches these bytes
+abbrev pub untouched : ℕ → ℕ → List Write → Bool
+untouched at n [] = true
+untouched at n (w ∷ rest) = apart at n w && untouched at n rest
+
+pub piece_untouched : (at n : ℕ) (ws : List Write) (xs : List ℕ)
+    → untouched at n ws ≡ true
+    → piece at n (write-all ws xs) ≡ piece at n xs
+piece_untouched at n [] xs h = refl
+piece_untouched at n (w ∷ rest) xs h =
+    piece_untouched at n rest (write w xs) (grind_qf h) ∙ field_kept at n w xs (grind_qf h)
+
+-- Several runs of bytes, of which some are numbers
+
+pub record Patch : Type 0 where
+  pub place : ℕ
+  pub width : ℕ
+  pub bytes : List ℕ
+
+abbrev pub patch : ℕ → ℕ → List ℕ → Patch
+patch place width bytes = record { place = place; width = width; bytes = bytes }
+
+-- Writes each at its place, in this order.
+abbrev pub patch-all : List Patch → List ℕ → List ℕ
+patch-all [] xs = xs
+patch-all (p ∷ rest) xs = patch-all rest (overlay p.place p.bytes xs)
+
+-- That a patch is these `n` bytes, or leaves them alone
+abbrev pub covers : ℕ → ℕ → Patch → Bool
+covers at n p = eqb p.place at && eqb p.width n
+
+abbrev pub beside : ℕ → ℕ → Patch → Bool
+beside at n p = leb (p.place + p.width) at || leb (at + n) p.place
+
+abbrev pub patched : ℕ → ℕ → List Patch → List ℕ → List ℕ
+patched at n [] was = was
+patched at n (p ∷ rest) was = patched at n rest (cond (covers at n p) p.bytes was)
+
+abbrev pub clean : ℕ → ℕ → List Patch → Bool
+clean at n [] = true
+clean at n (p ∷ rest) = (covers at n p || beside at n p) && clean at n rest
+
+pub data Patches (size : ℕ) : List Patch → Type 0 where
+  no-patch : Patches size []
+  patches : {p : Patch} {rest : List Patch}
+      → length p.bytes ≡ p.width
+      → p.place + p.width ≤ size
+      → Patches size rest
+      → Patches size (p ∷ rest)
+
+pub patch-all_length : (ps : List Patch) (xs : List ℕ) → length (patch-all ps xs) ≡ length xs
+patch-all_length [] xs = refl
+patch-all_length (p ∷ rest) xs =
+    patch-all_length rest (overlay p.place p.bytes xs) ∙ overlay_length p.place p.bytes xs
+
+pub piece_patched : {size : ℕ} (at n : ℕ) (ps : List Patch) (xs : List ℕ)
+    → length xs ≡ size
+    → Patches size ps
+    → clean at n ps ≡ true
+    → piece at n (patch-all ps xs) ≡ patched at n ps (piece at n xs)
+piece_patched at n [] xs long can h = refl
+piece_patched at n (p ∷ rest) xs long (patches wide fit can) h =
+    piece_patched at n rest (overlay p.place p.bytes xs) (overlay_length p.place p.bytes xs ∙ long) can (grind_qf h)
+      ∙ ap (patched at n rest) (go (covers at n p) refl)
+  where
+    aside : beside at n p ≡ true → piece at n (overlay p.place p.bytes xs) ≡ piece at n xs
+    aside b = side (grind_qf b)
+      where
+        side : (p.place + p.width ≤ at) ⊎ (at + n ≤ p.place) → piece at n (overlay p.place p.bytes xs) ≡ piece at n xs
+        side (inl before) = piece_after at n p.place p.bytes xs (rw wide before)
+        side (inr after) = piece_before at n p.place p.bytes xs after
+
+    go : (c : Bool) → covers at n p ≡ c → piece at n (overlay p.place p.bytes xs) ≡ cond c p.bytes (piece at n xs)
+    go true e =
+        let same : at ≡ p.place = grind_qf in
+        let far : n ≡ length p.bytes = grind_qf (e, wide) in
+        rw (same, far) (piece_new p.place p.bytes xs (rw (wide, long) fit))
+    go false e = aside (grind_qf (h, e))
+
+abbrev pub same-bytes : List ℕ → List ℕ → Bool
+same-bytes [] [] = true
+same-bytes (x ∷ xs) (y ∷ ys) = eqb x y && same-bytes xs ys
+same-bytes _ _ = false

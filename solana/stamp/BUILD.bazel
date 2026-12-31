@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The first program for Solana with a proof down to its bytes. solana/prove.sh makes both.
+rattle_binary(
+    name = "stamp",
+    const_eval = True,
+    deps = [
+        "//solana/heapless",
+        "@rattle//library/std",
+    ],
+)

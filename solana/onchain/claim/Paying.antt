@@ -1,0 +1,176 @@
+-- From the calls that the program has made to what they did to the accounts
+
+from Keeps.Calls use AreCalls, IsCall
+from Keeps.Accounts use Quiet, held
+from Keeps.Transfers use Behaves, Its, Transfers
+from Keeps.Each use each_of, last_of, the_ask
+from Keeps.Memory use AllStand, Once, Stands, held_quiet, held_same, put_else, quietly, read_same, sending, there_is
+from Keeps.Moving use Moved, SameHead, paid_moved, same_long, same_owner, unmoved
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.onchain.specs.Paying use Settles, payment, pays
+from Rattle.onchain.specs.Calls use INVOKE, Payment, Place, Placed, invoke_words, joined
+from Rattle.onchain.specs.Input use Head, accounts, head, is_set, program_at, there, view, views
+from Rattle.onchain.specs.Steps use Answers, asking
+from Rattle.onchain.specs.World use Ask, HEAP, INPUT, State, World, number, put, read
+from SolanaMachine.Runs use Asked
+from solana.Bytes use field
+from solana.Transfer use Move
+from lendhouse.Lists use get_inside, get_last, get_left, get_there, map_back
+from solana.Chain use Derivation, Key, Sealed, TOKEN, View
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Each of the calls did what is assumed of it.
+abbrev pub Behaving : (id : Key) (derive : Derivation) (now : ℕ) (w : World) → Answers → List Ask → Type 0
+Behaving id derive now w answers asked =
+    (i : ℕ) (it : Ask) → get_elem? asked i ≡ some it → Behaves id derive now w it (answers i)
+
+pub behaving : {id : Key} {derive : Derivation} {now : ℕ} {w : World} {answers : Answers} (asked : List Ask)
+    (calls : List Asked)
+    → AreCalls answers 0 asked calls
+    → ((i : ℕ) (call : Asked) (it : Ask) (after : World)
+      → get_elem? calls i ≡ some call
+      → IsCall it after call
+      → Behaves id derive now w it after)
+    → Behaving id derive now w answers asked
+behaving {id} {derive} {now} {w} {answers} = each_of {B = Behaves id derive now w} {answers = answers}
+
+pub last_call : {id : Key} {derive : Derivation} {now : ℕ} {w : World} {answers : Answers} (hash : ℕ) (words : List (List ℕ))
+    (s : State)
+    → Behaving id derive now w answers (asking hash words answers s).asked
+    → Behaves id derive now w (the_ask hash words s) (answers (length s.asked)) × Behaving id derive now w answers s.asked
+last_call {id} {derive} {now} {w} {answers} = last_of {B = Behaves id derive now w} {answers = answers}
+
+-- ---- A transfer
+
+-- What was sent in between doesn't matter.
+pub from_there : (p : Payment) {w before before' after : World}
+    → INPUT ≤ p.from.start
+    → INPUT ≤ p.to.start
+    → INPUT ≤ p.authority.start
+    → Quiet before before'
+    → Transfers p w before' after
+    → Transfers p w before after
+from_there p {w} {before} {before'} {after} from_in to_in by_in quiet T = record {
+  others = λ a high not_from not_to.
+    T.others a high (λ its. not_from (its_too p.from a from_in its)) (λ its. not_to (its_too p.to a to_in its)) ∙ quiet a high;
+  keeps_from = λ m a closed. T.keeps_from m a (subst (Sealed TOKEN m a) (sym (held_quiet p.from.start from_in quiet)) closed);
+  keeps_to = λ m a closed. T.keeps_to m a (subst (Sealed TOKEN m a) (sym (held_quiet p.to.start to_in quiet)) closed);
+  signed = λ no m a closed.
+    let (names, signs) = T.signed no m a (subst (Sealed TOKEN m a) (sym (held_quiet p.from.start from_in quiet)) closed) in
+    (sym (read_same {w = before} {w' = before'} 32 (p.authority.start + 8) (λ b low _. quiet b (omega only (low, by_in)))) ∙ names, signs);
+}
+  where
+    its_too : (q : Place) (a : ℕ) → INPUT ≤ q.start → Its before' q a → Its before q a
+    its_too q a above (token, inside) =
+        (sym (read_same {w = before} {w' = before'} 32 (q.start + 40) (λ b low _. quiet b (omega only (low, above)))) ∙ token, inside)
+
+-- The authority of a sealed account that a transfer takes from has signed the instruction, unless the program signs.
+abbrev pub SignedFor : World → (before : World) → Option Move → Type 0
+SignedFor w before o =
+    (t : Move) (h : Head) (m a : Key)
+    → o ≡ some t
+    → get_elem? (accounts w) t.from ≡ some h
+    → t.asset ≡ none
+    → Sealed TOKEN m a (held before h.place.start)
+    → (by : Head) × (get_elem? (accounts w) t.authority ≡ some by) × (by.key ≡ a) × (by.place.signer ≡ true)
+
+pub before_that : {id : Key} {derive : Derivation} {now : ℕ} {w : World} {answers : Answers} (hs : List Head) (o : Option Move)
+    (tokens : ℕ) (s : State)
+    → Behaving id derive now w answers (pays hs tokens o answers s).asked
+    → Behaving id derive now w answers s.asked
+before_that hs none tokens s all = all
+before_that hs (some t) tokens s all = (last_call INVOKE (invoke_words (payment hs tokens t)) s all).1
+
+pub paid : {limit : ℕ} {id : Key} {derive : Derivation} {now : ℕ} {w : World} {answers : Answers} (o : Option Move) (tokens : ℕ) (s : State)
+    → 165 ≤ limit
+    → AllStand w
+    → Once w
+    → ((i : ℕ) (h : Head) → get_elem? (accounts w) i ≡ some h → Placed h.place)
+    → ((i : ℕ) (h : Head) → get_elem? (accounts w) i ≡ some h → SameHead w s.world h.place.start)
+    → ((t : Move) → o ≡ some t → (h : Head) × (get_elem? (accounts w) tokens ≡ some h) × (h.key ≡ TOKEN))
+    → Settles (accounts w) tokens o s.world (pays (accounts w) tokens o answers s).world
+    → Behaving id derive now w answers (pays (accounts w) tokens o answers s).asked
+    → Moved limit w o s.world (pays (accounts w) tokens o answers s).world
+      × SignedFor w s.world o
+paid {w = w} none tokens s big all once placed same genuine settles behaves =
+    (unmoved {w = w} {before = s.world} {after = s.world} all (λ a high. refl), λ t h m a is. absurd (grind_qf is))
+paid {id = id} {derive} {now} {w} {answers} (some t) tokens s big all once placed same genuine (from_in, to_in, by_in, S) behaves =
+    (paid_moved {w = w} {before = s.world} {after = after} {t = t} {tokens = tokens} big all once same f g f_at g_at T S, signed)
+  where
+    p : Payment
+    p = payment (accounts w) tokens t
+
+    words : List (List ℕ)
+    words = invoke_words p
+
+    after : World
+    after = answers (length s.asked)
+
+    f : Head
+    f = (get_there (accounts w) t.from from_in).0
+
+    f_at : get_elem? (accounts w) t.from ≡ some f
+    f_at = (get_there (accounts w) t.from from_in).1
+
+    g : Head
+    g = (get_there (accounts w) t.to to_in).0
+
+    g_at : get_elem? (accounts w) t.to ≡ some g
+    g_at = (get_there (accounts w) t.to to_in).1
+
+    b : Head
+    b = (get_there (accounts w) t.authority by_in).0
+
+    b_at : get_elem? (accounts w) t.authority ≡ some b
+    b_at = (get_there (accounts w) t.authority by_in).1
+
+    place_of : (i : ℕ) (h : Head) → get_elem? (accounts w) i ≡ some h → (there (accounts w) i).place ≡ h.place
+    place_of i h at = ap (λ (h : Head). h.place) (there_is (accounts w) i h at)
+
+    placed_at : (i : ℕ) (h : Head) → get_elem? (accounts w) i ≡ some h → Placed (there (accounts w) i).place
+    placed_at i h at = subst Placed (sym (place_of i h at)) (placed i h at)
+
+    key_there : (i : ℕ) (h : Head) → get_elem? (accounts w) i ≡ some h → read s.world 32 ((there (accounts w) i).place.start + 8) ≡ h.key
+    key_there i h at =
+        ap (λ (p : Place). read s.world 32 (p.start + 8)) (place_of i h at)
+          ∙ read_same {w = w} {w' = s.world} 32 (h.place.start + 8) (λ a low high. same i h at a (omega only low) (inl (omega only high)))
+          ∙ sym (ap (λ (h : Head). h.key) (all i h at).is)
+
+    call : Behaves id derive now w (the_ask INVOKE words s) after × Behaving id derive now w answers s.asked
+    call = last_call INVOKE words s behaves
+
+    sent : Quiet s.world (put HEAP (joined words) s.world)
+    sent = sending (joined words) s.world omega
+
+    T : Transfers p w s.world after
+    T =
+        let (h, at, key) = genuine t refl in
+        from_there p {w = w} {before = s.world} {before' = put HEAP (joined words) s.world} {after = after}
+          (placed_at t.from f f_at).0 (placed_at t.to g g_at).0 (placed_at t.authority b b_at).0 sent
+          (call.0.transfers p refl (placed_at tokens h at, placed_at t.from f f_at, placed_at t.to g g_at, placed_at t.authority b b_at)
+            refl
+            (read_same {w = s.world} {w' = put HEAP (joined words) s.world} 32 (p.tokens.start + 8)
+              (λ a low _. sent a (omega only (low, (placed_at tokens h at).0)))
+              ∙ key_there tokens h at ∙ key))
+
+    signed : SignedFor w s.world (some t)
+    signed t' h m a is at by_actor closed =
+        let same_move : t ≡ t' = lendhouse.Lists.some_injective is in
+        let at_f : f ≡ h =
+          lendhouse.Lists.some_injective (sym f_at ∙ ap (λ (t : Move). get_elem? (accounts w) t.from) same_move ∙ at) in
+        let none_signs : p.signs ≡ false =
+          ap (λ (o : Option (ℕ × ℕ)). elim o as (λ _. Bool) [ none ↦ false | some _ ↦ true ]) (ap (λ (t : Move). t.asset) same_move ∙ by_actor) in
+        let its : Sealed TOKEN m a (held s.world p.from.start) =
+          subst (λ s0. Sealed TOKEN m a (held s.world s0))
+            (sym (ap (λ (p : Place). p.start) (place_of t.from f f_at) ∙ ap (λ (h : Head). h.place.start) at_f)) closed in
+        let (names, signs) = T.signed none_signs m a its in
+        (b, ap (λ (t : Move). get_elem? (accounts w) t.authority) (sym same_move) ∙ b_at,
+          sym (key_there t.authority b b_at) ∙ names,
+          ap (λ (h : Head). h.place.signer) (all t.authority b b_at).is
+            ∙ ap (λ (p : Place). is_set (w (p.start + 1))) (sym (place_of t.authority b b_at))
+            ∙ signs)
